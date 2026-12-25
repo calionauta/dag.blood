@@ -33,7 +33,17 @@ Instead of embedding a NATS server with 9 JetStream streams and 9 KV buckets, **
 - **Operator Web Console (`/console/`)**: Realtime **Datastar v1.0.5** hypermedia dashboard (bundle embedded directly in the native binary, zero CDN, CSP-safe `data-nonce` mode without `'unsafe-eval'`) powered by [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) (`v0.1.0`, zero-dependency ADR-conformant Datastar v1 SDK with thin HTTP adapter in `src/datastar.blood`). Includes zero-reload partial navigation (`popstate`-aware), synchronous `<title>` SSE patching, KPI sparklines, cubic-Bézier Throughput Spline/Area chart with interactive crosshair/tooltip, Run Status Donut, Latency & Step-Type bars, interactive topological SVG DAG Explorer (with `on_failure`/`compensate` bottom routing and node inspector), 4-tab Trigger & Schedule Studio, 250ms countdown bars, 1-click Approval/Reject and Task Queue Complete/Fail controls (inline Output JSON), plus Workflows, Triggers, Workers, Runs, Dead Letters, Logs, Metrics, Audit, Concurrency/Leases, Storage, and Config — with `loopback`, `basic`, `forward`, disabled-503, and read-only modes.
 - **Observability**: Prometheus metrics (`/metrics` via `pkg/metrics`), OpenAPI 3.1 (`/openapi.json` + `/docs`), SSE stream (`/events/stream`), `/health*`, `/ready`.
 - **Worker SDK**: `dagblood.worker.TaskHandler` service, `poll_once`, `drain_all`, plus HTTP bridge (`/v1/tasks/poll`, `/v1/tasks/{id}/resolve`, `/v1/tasks/{id}/heartbeat`, `/v1/tasks/{id}/logs`, `/v1/workers/register`, `/v1/tokens`).
-- **Typed Cyclic StateGraph (`dagblood.stategraph`)**: code-first state graphs over SQLite (`sg_runs`, `sg_checkpoints`) supporting explicit cycles with `max_steps` guard, compile-time reachability/dead-end validation, deterministic `step_key` idempotency, native **human-in-the-loop `.Pause` / `resume`** with 256-bit single-use transactional CAS `pause_token`, crash recovery (`continue_run`), **time-travel** (`history`, `snapshot_at`), and **non-destructive state fork** (`fork_from` with `parent_run_id` / `parent_revision` lineage).
+- **Typed Cyclic StateGraph (`pkg/stategraph` + `dagblood.stategraph`)**: standalone, embeddable Blood package (`deps: [bsqlite]`, zero HTTP/console/DAG dependencies) with a `shareable service Store` + `SqliteStore` (WAL mode, works inside `hyper-blood` multi-worker apps). Supports explicit cycles with `max_steps` guard, compile-time reachability/dead-end validation, deterministic `step_key` idempotency, native **human-in-the-loop `.Pause` / `resume`** with 256-bit single-use transactional CAS `pause_token`, crash recovery (`continue_run`), **time-travel** (`history`, `snapshot_at`), and **non-destructive state fork** (`fork_from` with `parent_run_id` / `parent_revision` lineage).
+
+### Embed only `stategraph` in another Blood service
+
+```blood
+Dep {
+    name: "stategraph"
+    source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.2.0", path: "pkg/stategraph" }
+    caps: [.Clock, .Fs, .Random, .Stdio]
+}
+```
 
 ## Quickstart
 

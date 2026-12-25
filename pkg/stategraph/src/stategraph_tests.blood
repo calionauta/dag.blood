@@ -1,0 +1,157 @@
+namespace stategraph.tests
+
+@derive(std.Json, Eq, Show)
+struct NarrativeTurnState {
+    speech: str,
+    mirror: str,
+    risk_level: str,
+    attempts: i64,
+    confirmed: bool,
+    suggested_path: str,
+}
+
+priv fn build_narrative_graph() -> stategraph.CompiledGraph fails { stategraph.GraphError } {
+    let g = stategraph.StateGraph.new("narrative_turn")
+    g.add_node("generate_mirror", "Gerar espelho", [])
+    g.add_node("check_risk_breach", "Verificar risco/breach", ["risk", "safe"])
+    g.add_node("confirm_care", "Confirmar cuidado", ["refine", "proceed"])
+    g.add_node("suggest_path", "Sugerir caminho", [])
+    g.add_edge(stategraph.START, "generate_mirror")
+    g.add_edge("generate_mirror", "check_risk_breach")
+    g.add_branch("check_risk_breach", "risk", "confirm_care")
+    g.add_branch("check_risk_breach", "safe", "suggest_path")
+    g.add_branch("confirm_care", "refine", "generate_mirror")
+    g.add_branch("confirm_care", "proceed", "suggest_path")
+    g.add_edge("suggest_path", stategraph.END)
+    g.compile()?
+}
+
+priv fn narrative_handler(ctx: stategraph.StepCtx, s: NarrativeTurnState) -> stategraph.StepOutcome<NarrativeTurnState> {
+    let ns = s.clone()
+    match ctx.node_id {
+        "generate_mirror" => {
+            ns.attempts += 1
+            if ns.attempts == 1 {
+                ns.mirror = "Rascunho inicial sensivel"
+                ns.risk_level = "high"
+            } else {
+                ns.mirror = "Espelho refinado e acolhedor"
+                ns.risk_level = "none"
+            }
+            .Next { state: ns, branch: "" }
+        }
+        "check_risk_breach" => {
+            if ns.risk_level == "high" { .Next { state: ns, branch: "risk" } }
+            else { .Next { state: ns, branch: "safe" } }
+        }
+        "confirm_care" => match ctx.resume_answer {
+            .None => .Pause { state: ns, reason: "risk_review_required", prompt_json: "{\"question\":\"Refinar ou prosseguir?\"}" }
+            .Some(ans) => {
+                ns.confirmed = true
+                if ans.contains("refine") { .Next { state: ns, branch: "refine" } }
+                else { .Next { state: ns, branch: "proceed" } }
+            }
+        }
+        "suggest_path" => {
+            ns.suggested_path = if ns.attempts >= 2 { "deck:reautoria" } else { "deck:cuidado-direto" }
+            .Next { state: ns, branch: "" }
+        }
+        _ => .Done { state: ns }
+    }
+}
+
+priv fn always_loop_handler(_ctx: stategraph.StepCtx, s: NarrativeTurnState) -> stategraph.StepOutcome<NarrativeTurnState> {
+    .Next { state: s.clone(), branch: "refine" }
+}
+
+test "pkg/stategraph topology validation allows cycles and rejects invalid graphs" {
+    let valid = build_narrative_graph()?
+    assert valid.name == "narrative_turn"
+
+    let g1 = stategraph.StateGraph.new("deadcycle")
+    g1.add_node("a", "A", ["loop", "exit"])
+    g1.add_node("trap", "Trap", [])
+    g1.add_edge(stategraph.START, "a")
+    g1.add_branch("a", "loop", "trap")
+    g1.add_branch("a", "exit", stategraph.END)
+    g1.add_edge("trap", "trap")
+    let r1: Option<stategraph.CompiledGraph> = try g1.compile()
+    assert r1 is .None
+}
+
+test "pkg/stategraph standalone SqliteStore cyclic HITL CAS time-travel and fork" {
+    provide { std.sys.Host, stategraph.SqliteStore("/tmp/stategraph-pkg-hitl.db") } {
+        let g = build_narrative_graph()?
+        let ts = std.sys.Clock.now()
+        let rid = "pkg-turn-$ts"
+        let fid = "pkg-fork-$ts"
+        let init = NarrativeTurnState {
+            speech: "Sinto um peso grande hoje.",
+            mirror: "",
+            risk_level: "",
+            attempts: 0,
+            confirmed: false,
+            suggested_path: "",
+        }
+        let res1 = stategraph.start<NarrativeTurnState>(g, rid, init, 20, 1_000, narrative_handler)?
+        let .Paused { revision: pause_rev, node_id, pause_token, state: pstate, .. } = res1 else {
+            assert false
+            return
+        }
+        assert node_id == "confirm_care" && pause_rev == 3 && pstate.attempts == 1
+
+        let wrong_res: Option<stategraph.RunResult<NarrativeTurnState>> = try stategraph.resume<NarrativeTurnState>(
+            g, rid, "bad-token", "{\"decision\":\"refine\"}", 20, 1_010, narrative_handler,
+        )
+        assert wrong_res is .None
+
+        let res2 = stategraph.resume<NarrativeTurnState>(
+            g, rid, pause_token, "{\"decision\":\"refine\"}", 20, 1_020, narrative_handler,
+        )?
+        let .Completed { revision: final_rev, state: fstate, .. } = res2 else {
+            assert false
+            return
+        }
+        assert fstate.attempts == 2 && fstate.confirmed && fstate.suggested_path == "deck:reautoria"
+
+        let double_res: Option<stategraph.RunResult<NarrativeTurnState>> = try stategraph.resume<NarrativeTurnState>(
+            g, rid, pause_token, "{\"decision\":\"proceed\"}", 20, 1_030, narrative_handler,
+        )
+        assert double_res is .None
+
+        let hist = stategraph.history<NarrativeTurnState>(rid)?
+        assert hist.len() == (final_rev + 1).to_u64()
+
+        let fork_ck = stategraph.fork_from<NarrativeTurnState>(rid, pause_rev, fid, .None, "suggest_path", 1_040)?
+        assert fork_ck.parent_run_id == rid && fork_ck.parent_revision == pause_rev
+        let fork_res = stategraph.continue_run<NarrativeTurnState>(g, fid, 20, 1_050, narrative_handler)?
+        let .Completed { state: fk_state, .. } = fork_res else {
+            assert false
+            return
+        }
+        assert fk_state.attempts == 1 && fk_state.suggested_path == "deck:cuidado-direto"
+
+        let orig = stategraph.snapshot_at<NarrativeTurnState>(rid, final_rev)?
+        assert orig.state.attempts == 2 && orig.state.suggested_path == "deck:reautoria"
+    }
+}
+
+test "pkg/stategraph max_steps cycle guard" {
+    provide { std.sys.Host, stategraph.SqliteStore("/tmp/stategraph-pkg-guard.db") } {
+        let loop_g = stategraph.StateGraph.new("guard")
+        loop_g.add_node("a", "A", ["refine", "stop"])
+        loop_g.add_edge(stategraph.START, "a")
+        loop_g.add_branch("a", "refine", "a")
+        loop_g.add_branch("a", "stop", stategraph.END)
+        let lg = loop_g.compile()?
+        let mid = NarrativeTurnState { speech: "", mirror: "", risk_level: "", attempts: 0, confirmed: false, suggested_path: "" }
+        let lid = "pkg-loop-${std.sys.Clock.now()}"
+        let kind = try {
+            let _ = stategraph.start<NarrativeTurnState>(lg, lid, mid, 4, 2_000, always_loop_handler)?
+            "ok"
+        } catch {
+            stategraph.GraphError { kind, .. } => if kind is .MaxStepsExceeded { "max_steps" } else { "other" }
+        }
+        assert kind == "max_steps"
+    }
+}

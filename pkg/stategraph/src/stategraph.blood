@@ -1,0 +1,601 @@
+namespace stategraph
+
+pub const START: str = "__start__"
+pub const END: str = "__end__"
+
+pub struct NodeSpec {
+    pub id: str,
+    pub label: str,
+    pub branches: Vec<str>,
+}
+
+pub struct EdgeSpec {
+    pub source: str,
+    pub branch: str,
+    pub target: str,
+}
+
+/// Graph builder supporting cycles, conditional branches, HITL pauses, and durable time-travel.
+pub struct StateGraph {
+    pub name: str,
+    pub nodes: Vec<NodeSpec>,
+    pub edges: Vec<EdgeSpec>,
+}
+
+pub struct CompiledGraph {
+    pub name: str,
+    priv nodes: Vec<NodeSpec>,
+    priv edges: Vec<EdgeSpec>,
+}
+
+pub fn StateGraph.new(name: str) -> StateGraph {
+    StateGraph { name: name.clone(), nodes: [], edges: [] }
+}
+
+pub fn StateGraph.add_node(mut g: StateGraph, id: str, label: str, branches: Vec<str>) {
+    let copied: Vec<str> = []
+    for b in branches { copied.push(b.clone()) }
+    g.nodes.push(NodeSpec { id: id.clone(), label: label.clone(), branches: copied })
+}
+
+pub fn StateGraph.add_edge(mut g: StateGraph, source: str, target: str) {
+    g.edges.push(EdgeSpec { source: source.clone(), branch: "", target: target.clone() })
+}
+
+pub fn StateGraph.add_branch(mut g: StateGraph, source: str, branch: str, target: str) {
+    g.edges.push(EdgeSpec { source: source.clone(), branch: branch.clone(), target: target.clone() })
+}
+
+priv fn str_contains(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn find_edge_target(edges: Vec<EdgeSpec>, source: str, branch: str) -> Option<str> {
+    for e in edges {
+        if e.source == source && e.branch == branch {
+            return .Some(e.target.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_node(nodes: Vec<NodeSpec>, id: str) -> Option<NodeSpec> {
+    for n in nodes {
+        if n.id == id {
+            let bs: Vec<str> = []
+            for b in n.branches { bs.push(b.clone()) }
+            return .Some(NodeSpec { id: n.id.clone(), label: n.label.clone(), branches: bs })
+        }
+    }
+    .None
+}
+
+priv fn reachable_nodes(edges: Vec<EdgeSpec>, reverse: bool) -> Vec<str> {
+    let seen: Vec<str> = [if reverse { END.clone() } else { START.clone() }]
+    let i: u64 = 0
+    while i < seen.len() {
+        let cur = seen[i].clone()
+        for e in edges {
+            let a = if reverse { e.target.clone() } else { e.source.clone() }
+            let b = if reverse { e.source.clone() } else { e.target.clone() }
+            if a == cur && !str_contains(seen, b) {
+                seen.push(b)
+            }
+        }
+        i += 1
+    }
+    seen
+}
+
+/// Validate topology and compile the graph.
+/// Cycles are explicitly allowed; unreachable nodes and inescapable dead-end cycles are rejected.
+pub fn StateGraph.compile(g: StateGraph) -> CompiledGraph fails { GraphError } {
+    if g.name.trim().is_empty() {
+        fail GraphError { kind: .Topology, message: "graph name must not be empty" }
+    }
+    let all_ids: Vec<str> = [START.clone(), END.clone()]
+    for n in g.nodes {
+        if n.id.trim().is_empty() || str_contains(all_ids, n.id) {
+            fail GraphError { kind: .Topology, message: "invalid or duplicate node id '${n.id}'" }
+        }
+        all_ids.push(n.id.clone())
+        let seen_b: Vec<str> = []
+        for b in n.branches {
+            if b.trim().is_empty() || str_contains(seen_b, b) {
+                fail GraphError { kind: .Topology, message: "invalid or duplicate branch '$b' on node '${n.id}'" }
+            }
+            seen_b.push(b.clone())
+            if find_edge_target(g.edges, n.id, b) is .None {
+                fail GraphError { kind: .Topology, message: "missing edge for branch '$b' on node '${n.id}'" }
+            }
+        }
+        if seen_b.is_empty() && find_edge_target(g.edges, n.id, "") is .None {
+            fail GraphError { kind: .Topology, message: "missing outgoing edge from node '${n.id}'" }
+        }
+    }
+
+    if find_edge_target(g.edges, START, "") is .None {
+        fail GraphError { kind: .Topology, message: "missing outgoing edge from START" }
+    }
+
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if !str_contains(all_ids, e.source) || !str_contains(all_ids, e.target) {
+            fail GraphError { kind: .Topology, message: "edge references unknown node '${e.source}' -> '${e.target}'" }
+        }
+        if e.source == END || e.target == START {
+            fail GraphError { kind: .Topology, message: "illegal edge '${e.source}' -> '${e.target}'" }
+        }
+        if e.source == START && !e.branch.is_empty() {
+            fail GraphError { kind: .Topology, message: "START must have a single unconditional edge" }
+        }
+        if find_node(g.nodes, e.source) is .Some(ns) {
+            let ok_branch = if ns.branches.is_empty() {
+                e.branch.is_empty()
+            } else {
+                str_contains(ns.branches, e.branch)
+            }
+            if !ok_branch {
+                fail GraphError { kind: .Topology, message: "unexpected branch '${e.branch}' on node '${e.source}'" }
+            }
+        }
+        for j in 0..i {
+            let prev = g.edges[j]
+            if prev.source == e.source && prev.branch == e.branch {
+                fail GraphError { kind: .Topology, message: "ambiguous duplicate edge from '${e.source}' on branch '${e.branch}'" }
+            }
+        }
+    }
+
+    let fwd = reachable_nodes(g.edges, false)
+    let bwd = reachable_nodes(g.edges, true)
+    for id in all_ids {
+        if !str_contains(fwd, id) {
+            fail GraphError { kind: .Topology, message: "unreachable node '$id' from START" }
+        }
+        if !str_contains(bwd, id) {
+            fail GraphError { kind: .Topology, message: "dead-end node or cycle '$id' cannot reach END" }
+        }
+    }
+
+    let out_nodes: Vec<NodeSpec> = []
+    for n in g.nodes {
+        let bs: Vec<str> = []
+        for b in n.branches { bs.push(b.clone()) }
+        out_nodes.push(NodeSpec { id: n.id.clone(), label: n.label.clone(), branches: bs })
+    }
+    let out_edges: Vec<EdgeSpec> = []
+    for e in g.edges {
+        out_edges.push(EdgeSpec { source: e.source.clone(), branch: e.branch.clone(), target: e.target.clone() })
+    }
+    CompiledGraph { name: g.name.clone(), nodes: out_nodes, edges: out_edges }
+}
+
+/// Execution context passed to each node invocation.
+@derive(Eq, Show)
+pub struct StepCtx {
+    pub run_id: str,
+    pub revision: i64,
+    pub node_id: str,
+    pub step_key: str,
+    pub resume_answer: Option<str>,
+}
+
+/// Outcome returned by a typed node handler.
+@derive(Eq, Show)
+pub enum StepOutcome<S> {
+    Next { state: S, branch: str = "" },
+    Pause { state: S, reason: str, prompt_json: str = "{}" },
+    Done { state: S },
+}
+
+/// Typed immutable checkpoint snapshot returned by `history`, `snapshot_at`, and `fork_from`.
+@derive(Eq, Show)
+pub struct Checkpoint<S> {
+    pub run_id: str,
+    pub revision: i64,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub node_id: str,
+    pub next_node_id: str,
+    pub branch: str,
+    pub status: str,
+    pub step_key: str,
+    pub state: S,
+    pub pause_token: str,
+    pub pause_reason: str,
+    pub pause_prompt_json: str,
+    pub resume_answer_json: str,
+    pub created_at_ms: i64,
+}
+
+/// Terminal or parked result returned by `start`, `resume`, and `continue_run`.
+@derive(Eq, Show)
+pub enum RunResult<S> {
+    Completed { run_id: str, revision: i64, state: S },
+    Paused {
+        run_id: str,
+        revision: i64,
+        node_id: str,
+        pause_token: str,
+        reason: str,
+        prompt_json: str,
+        state: S,
+    },
+}
+
+/// Deterministic idempotency key for a specific `(run_id, revision, node_id)`.
+pub fn make_step_key(run_id: str, revision: i64, node_id: str) -> str {
+    "${run_id}:rev${revision}:${node_id}"
+}
+
+priv fn gen_pause_token() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    std.text.to_hex(raw)
+}
+
+priv fn decode_state<S: std.Json>(raw: str) -> S fails { GraphError } {
+    try { std.json.decode<S>(raw)? } catch {
+        _ => fail GraphError { kind: .CodecError, message: "failed to decode state JSON" }
+    }
+}
+
+priv fn row_to_typed<S: std.Json>(row: CheckpointRecord) -> Checkpoint<S> fails { GraphError } {
+    let st = decode_state<S>(row.state_json)?
+    Checkpoint {
+        run_id: row.run_id.clone(),
+        revision: row.revision,
+        parent_run_id: row.parent_run_id.clone(),
+        parent_revision: row.parent_revision,
+        node_id: row.node_id.clone(),
+        next_node_id: row.next_node_id.clone(),
+        branch: row.branch.clone(),
+        status: row.status.clone(),
+        step_key: row.step_key.clone(),
+        state: st,
+        pause_token: row.pause_token.clone(),
+        pause_reason: row.pause_reason.clone(),
+        pause_prompt_json: row.pause_prompt_json.clone(),
+        resume_answer_json: row.resume_answer_json.clone(),
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+priv fn resolve_next_target(g: CompiledGraph, node_id: str, branch: str) -> str fails { GraphError } {
+    match find_edge_target(g.edges, node_id, branch) {
+        .Some(t) => t,
+        .None => fail GraphError { kind: .UnknownBranch, message: "no edge from '$node_id' for branch '$branch'" },
+    }
+}
+
+priv fn drive_run<S: std.Json>(
+    g: CompiledGraph,
+    run_id: str,
+    max_steps: u64,
+    now_ms: i64,
+    handler: fn(StepCtx, S) -> StepOutcome<S>,
+) -> RunResult<S> needs { Store, std.sys.Random } fails { GraphError } {
+    let steps_taken: u64 = 0
+    loop {
+        let .Some(latest) = Store.load_latest_checkpoint(run_id)? else {
+            fail GraphError { kind: .RunNotFound, message: "run '$run_id' has no checkpoints" }
+        }
+        if latest.status == "completed" {
+            let st = decode_state<S>(latest.state_json)?
+            return .Completed { run_id: run_id.clone(), revision: latest.revision, state: st }
+        }
+        if latest.status == "paused" {
+            let st = decode_state<S>(latest.state_json)?
+            return .Paused {
+                run_id: run_id.clone(),
+                revision: latest.revision,
+                node_id: latest.node_id.clone(),
+                pause_token: latest.pause_token.clone(),
+                reason: latest.pause_reason.clone(),
+                prompt_json: latest.pause_prompt_json.clone(),
+                state: st,
+            }
+        }
+        let target = latest.next_node_id.clone()
+        if target == END || target.is_empty() {
+            let st = decode_state<S>(latest.state_json)?
+            Store.update_run_head(run_id, "completed", latest.revision, END, now_ms)?
+            return .Completed { run_id: run_id.clone(), revision: latest.revision, state: st }
+        }
+        if steps_taken >= max_steps {
+            fail GraphError { kind: .MaxStepsExceeded, message: "run '$run_id' exceeded max_steps ($max_steps) at node '$target'" }
+        }
+        if find_node(g.nodes, target) is .None {
+            fail GraphError { kind: .UnknownNode, message: "unknown node '$target' in graph '${g.name}'" }
+        }
+
+        let current_state = decode_state<S>(latest.state_json)?
+        let next_rev = latest.revision + 1
+        let step_key = make_step_key(run_id, next_rev, target)
+        let resume_ans: Option<str> = if latest.resume_answer_json.is_empty() {
+            .None
+        } else {
+            .Some(latest.resume_answer_json.clone())
+        }
+        let ctx = StepCtx {
+            run_id: run_id.clone(),
+            revision: next_rev,
+            node_id: target.clone(),
+            step_key: step_key.clone(),
+            resume_answer: resume_ans,
+        }
+        let outcome = handler(ctx, current_state)
+        steps_taken += 1
+
+        match outcome {
+            .Next { state, branch } => {
+                let state_json = std.json.encode<S>(state)
+                let next_node = resolve_next_target(g, target, branch)?
+                let next_status = if next_node == END { "completed" } else { "running" }
+                Store.append_checkpoint(CheckpointRecord {
+                    run_id: run_id.clone(),
+                    revision: next_rev,
+                    parent_run_id: run_id.clone(),
+                    parent_revision: latest.revision,
+                    node_id: target.clone(),
+                    next_node_id: next_node.clone(),
+                    branch: branch.clone(),
+                    status: next_status.clone(),
+                    step_key,
+                    state_json,
+                    pause_token: "",
+                    pause_reason: "",
+                    pause_prompt_json: "",
+                    resume_answer_json: "",
+                    error_text: "",
+                    created_at_ms: now_ms,
+                })?
+                Store.update_run_head(run_id, next_status, next_rev, next_node.clone(), now_ms)?
+                if next_node == END {
+                    return .Completed { run_id: run_id.clone(), revision: next_rev, state }
+                }
+            }
+            .Pause { state, reason, prompt_json } => {
+                let state_json = std.json.encode<S>(state)
+                let tok = gen_pause_token()
+                Store.append_checkpoint(CheckpointRecord {
+                    run_id: run_id.clone(),
+                    revision: next_rev,
+                    parent_run_id: run_id.clone(),
+                    parent_revision: latest.revision,
+                    node_id: target.clone(),
+                    next_node_id: target.clone(),
+                    branch: "",
+                    status: "paused",
+                    step_key,
+                    state_json,
+                    pause_token: tok.clone(),
+                    pause_reason: reason.clone(),
+                    pause_prompt_json: prompt_json.clone(),
+                    resume_answer_json: "",
+                    error_text: "",
+                    created_at_ms: now_ms,
+                })?
+                Store.update_run_head(run_id, "paused", next_rev, target.clone(), now_ms)?
+                return .Paused {
+                    run_id: run_id.clone(),
+                    revision: next_rev,
+                    node_id: target,
+                    pause_token: tok,
+                    reason,
+                    prompt_json,
+                    state,
+                }
+            }
+            .Done { state } => {
+                let state_json = std.json.encode<S>(state)
+                Store.append_checkpoint(CheckpointRecord {
+                    run_id: run_id.clone(),
+                    revision: next_rev,
+                    parent_run_id: run_id.clone(),
+                    parent_revision: latest.revision,
+                    node_id: target.clone(),
+                    next_node_id: END,
+                    branch: "",
+                    status: "completed",
+                    step_key,
+                    state_json,
+                    pause_token: "",
+                    pause_reason: "",
+                    pause_prompt_json: "",
+                    resume_answer_json: "",
+                    error_text: "",
+                    created_at_ms: now_ms,
+                })?
+                Store.update_run_head(run_id, "completed", next_rev, END, now_ms)?
+                return .Completed { run_id: run_id.clone(), revision: next_rev, state }
+            }
+        }
+    }
+}
+
+/// Start a new durable cyclic StateGraph run from `START`, persisting revision 0 and every step.
+pub fn start<S: std.Json>(
+    g: CompiledGraph,
+    run_id: str,
+    initial: S,
+    max_steps: u64,
+    now_ms: i64,
+    handler: fn(StepCtx, S) -> StepOutcome<S>,
+) -> RunResult<S> needs { Store, std.sys.Random } fails { GraphError } {
+    if Store.load_run(run_id)? is .Some(_) {
+        fail GraphError { kind: .RunExists, message: "run '$run_id' already exists" }
+    }
+    let first_node = resolve_next_target(g, START, "")?
+    let init_json = std.json.encode<S>(initial)
+    Store.insert_run(RunRecord {
+        id: run_id.clone(),
+        graph_name: g.name.clone(),
+        status: "running",
+        current_revision: 0,
+        current_node: first_node.clone(),
+        parent_run_id: "",
+        parent_revision: -1,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    })?
+    Store.append_checkpoint(CheckpointRecord {
+        run_id: run_id.clone(),
+        revision: 0,
+        parent_run_id: "",
+        parent_revision: -1,
+        node_id: START,
+        next_node_id: first_node.clone(),
+        branch: "",
+        status: "running",
+        step_key: make_step_key(run_id, 0, START),
+        state_json: init_json,
+        pause_token: "",
+        pause_reason: "",
+        pause_prompt_json: "",
+        resume_answer_json: "",
+        error_text: "",
+        created_at_ms: now_ms,
+    })?
+    drive_run<S>(g, run_id, max_steps, now_ms, handler)?
+}
+
+/// Resume a paused HITL run using its single-use 256-bit `pause_token` via atomic CAS.
+pub fn resume<S: std.Json>(
+    g: CompiledGraph,
+    run_id: str,
+    pause_token: str,
+    answer_json: str,
+    max_steps: u64,
+    now_ms: i64,
+    handler: fn(StepCtx, S) -> StepOutcome<S>,
+) -> RunResult<S> needs { Store, std.sys.Random } fails { GraphError } {
+    let .Some(run) = Store.load_run(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
+    }
+    if run.status != "paused" {
+        fail GraphError { kind: .NotPaused, message: "run '$run_id' is '${run.status}', not paused" }
+    }
+    let .Some(ck) = Store.load_checkpoint(run_id, run.current_revision)? else {
+        fail GraphError { kind: .RevisionNotFound, message: "missing checkpoint rev ${run.current_revision} for '$run_id'" }
+    }
+    if ck.pause_token != pause_token {
+        fail GraphError { kind: .PauseTokenMismatch, message: "invalid or already consumed pause token for '$run_id'" }
+    }
+    let next_rev = ck.revision + 1
+    let step_key = make_step_key(run_id, next_rev, ck.node_id)
+    let won = Store.claim_pause_resume(
+        run_id,
+        pause_token,
+        ck.revision,
+        next_rev,
+        ck.node_id,
+        ck.state_json,
+        answer_json,
+        step_key,
+        now_ms,
+    )?
+    if !won {
+        fail GraphError { kind: .PauseTokenMismatch, message: "pause token for '$run_id' was already consumed concurrently" }
+    }
+    drive_run<S>(g, run_id, max_steps, now_ms, handler)?
+}
+
+/// Continue a run from its last persisted `running` checkpoint (crash recovery or after `fork_from`).
+pub fn continue_run<S: std.Json>(
+    g: CompiledGraph,
+    run_id: str,
+    max_steps: u64,
+    now_ms: i64,
+    handler: fn(StepCtx, S) -> StepOutcome<S>,
+) -> RunResult<S> needs { Store, std.sys.Random } fails { GraphError } {
+    let .Some(run) = Store.load_run(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
+    }
+    if run.status == "paused" {
+        fail GraphError { kind: .NotPaused, message: "run '$run_id' is paused; call resume() with pause_token" }
+    }
+    drive_run<S>(g, run_id, max_steps, now_ms, handler)?
+}
+
+/// Return all immutable checkpoint revisions for `run_id` in ascending order (time-travel inspection).
+pub fn history<S: std.Json>(run_id: str) -> Vec<Checkpoint<S>> needs { Store } fails { GraphError } {
+    let rows = Store.list_checkpoints(run_id)?
+    let out: Vec<Checkpoint<S>> = []
+    for r in rows {
+        out.push(row_to_typed<S>(r)?)
+    }
+    out
+}
+
+/// Return a single immutable checkpoint snapshot at `(run_id, revision)`.
+pub fn snapshot_at<S: std.Json>(run_id: str, revision: i64) -> Checkpoint<S> needs { Store } fails { GraphError } {
+    let .Some(r) = Store.load_checkpoint(run_id, revision)? else {
+        fail GraphError { kind: .RevisionNotFound, message: "run '$run_id' has no revision $revision" }
+    }
+    row_to_typed<S>(r)?
+}
+
+/// Fork a new independent run from `(source_run_id, revision)` preserving lineage (`parent_run_id`, `parent_revision`).
+/// Original run history and state remain untouched. Call `continue_run` to execute the forked branch.
+pub fn fork_from<S: std.Json>(
+    source_run_id: str,
+    revision: i64,
+    new_run_id: str,
+    override_state: Option<S>,
+    override_next_node: str,
+    now_ms: i64,
+) -> Checkpoint<S> needs { Store } fails { GraphError } {
+    let .Some(src_run) = Store.load_run(source_run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "source run '$source_run_id' not found" }
+    }
+    let .Some(src_ck) = Store.load_checkpoint(source_run_id, revision)? else {
+        fail GraphError { kind: .RevisionNotFound, message: "source run '$source_run_id' has no revision $revision" }
+    }
+    if Store.load_run(new_run_id)? is .Some(_) {
+        fail GraphError { kind: .RunExists, message: "target run '$new_run_id' already exists" }
+    }
+    let state_json = match override_state {
+        .Some(st) => std.json.encode<S>(st)
+        .None => src_ck.state_json.clone()
+    }
+    let next_node = if override_next_node.trim().is_empty() {
+        src_ck.next_node_id.clone()
+    } else {
+        override_next_node.trim().clone()
+    }
+    let fork_row = CheckpointRecord {
+        run_id: new_run_id.clone(),
+        revision: 0,
+        parent_run_id: source_run_id.clone(),
+        parent_revision: revision,
+        node_id: src_ck.node_id.clone(),
+        next_node_id: next_node.clone(),
+        branch: "",
+        status: "running",
+        step_key: make_step_key(new_run_id, 0, next_node),
+        state_json,
+        pause_token: "",
+        pause_reason: "",
+        pause_prompt_json: "",
+        resume_answer_json: "",
+        error_text: "",
+        created_at_ms: now_ms,
+    }
+    Store.insert_run(RunRecord {
+        id: new_run_id.clone(),
+        graph_name: src_run.graph_name.clone(),
+        status: "running",
+        current_revision: 0,
+        current_node: next_node,
+        parent_run_id: source_run_id.clone(),
+        parent_revision: revision,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    })?
+    Store.append_checkpoint(fork_row)?
+    row_to_typed<S>(fork_row)?
+}
