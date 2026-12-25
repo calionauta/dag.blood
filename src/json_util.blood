@@ -1,0 +1,739 @@
+namespace dagblood.json
+
+/// Dynamic JSON value tree for arbitrary workflow inputs, outputs,
+/// dotpath extraction, `skip_if` evaluation, and JSON schema validation.
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Int(i64),
+    Str(str),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(str, JsonVal)>),
+}
+
+/// Error raised when parsing invalid JSON.
+@derive(Eq, Show)
+pub struct JsonError {
+    pub message: str,
+}
+
+/// Escape a string for safe embedding inside double quotes in JSON.
+pub fn escape_str(s: str) -> str {
+    let out = std.text.Builder.new()
+    let raw = std.bytes.of_str(s)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            8 => out.push_str("\\b")
+            12 => out.push_str("\\f")
+            c if c < 32 => {
+                let hi = hex_digit(c >> 4)
+                let lo = hex_digit(c & 0x0f)
+                out.push_str("\\u00")
+                out.push_byte(hi)
+                out.push_byte(lo)
+            }
+            c if c < 128 => out.push_byte(c)
+            _ => {
+                let start = i
+                i += 1
+                while i < n && (bytes[i] & 0xc0u8) == 0x80u8 {
+                    i += 1
+                }
+                out.push_utf8_lossy(bytes[start..i])
+                continue
+            }
+        }
+        i += 1
+    }
+    out.finish()
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+/// Quote a string as a JSON string literal.
+pub fn quote(s: str) -> str {
+    "\"${escape_str(s)}\""
+}
+
+/// Serialize a `JsonVal` back to compact JSON text.
+pub fn JsonVal.to_json(v: JsonVal) -> str {
+    let out = std.text.Builder.new()
+    write_json(v, mut out)
+    out.finish()
+}
+
+priv fn write_json(v: JsonVal, mut out: std.text.Builder) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_str("$n")
+        .Num(f) => out.push_str("$f")
+        .Str(s) => {
+            out.push_byte('"')
+            out.push_str(escape_str(s))
+            out.push_byte('"')
+        }
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_json(items[i].dup(), mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj(entries) => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_byte('"')
+                out.push_str(escape_str(entries[i].0))
+                out.push_str("\":")
+                write_json(entries[i].1.dup(), mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn JsonVal.dup(v: JsonVal) -> JsonVal {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Num(f) => .Num(f)
+        .Str(s) => .Str(s.clone())
+        .Arr(items) => {
+            let out: Vec<JsonVal> = []
+            for item in items {
+                out.push(item.dup())
+            }
+            .Arr(move out)
+        }
+        .Obj(entries) => {
+            let out: Vec<(str, JsonVal)> = []
+            for entry in entries {
+                out.push((entry.0.clone(), entry.1.dup()))
+            }
+            .Obj(move out)
+        }
+    }
+}
+
+priv fn skip_ws(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let pos = start
+    while pos < n {
+        let b = src[pos]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u32()) }
+    else { .None }
+}
+
+priv fn parse_hex4(src: [u8], pos: u64) -> u32 fails { JsonError } {
+    if pos + 4 > src.len() {
+        fail JsonError { message: "truncated \\u escape" }
+    }
+    let acc: u32 = 0
+    for i in 0..4u64 {
+        let .Some(d) = hex_val(src[pos + i]) else {
+            fail JsonError { message: "invalid hex digit in \\u escape" }
+        }
+        acc = (acc << 4) | d
+    }
+    acc
+}
+
+priv fn parse_str_raw(src: [u8], start: u64) -> (str, u64) fails { JsonError } {
+    let n = src.len()
+    if start >= n || src[start] != '"' {
+        fail JsonError { message: "expected '\"'" }
+    }
+    let out = std.text.Builder.new()
+    let pos = start + 1
+    while pos < n {
+        let b = src[pos]
+        if b == '"' {
+            return (out.finish(), pos + 1)
+        }
+        if b == '\\' {
+            pos += 1
+            if pos >= n {
+                fail JsonError { message: "unterminated escape sequence" }
+            }
+            let esc = src[pos]
+            match esc {
+                '"' => { out.push_byte('"'); pos += 1 }
+                '\\' => { out.push_byte('\\'); pos += 1 }
+                '/' => { out.push_byte('/'); pos += 1 }
+                'b' => { out.push_byte(8); pos += 1 }
+                'f' => { out.push_byte(12); pos += 1 }
+                'n' => { out.push_byte('\n'); pos += 1 }
+                'r' => { out.push_byte('\r'); pos += 1 }
+                't' => { out.push_byte('\t'); pos += 1 }
+                'u' => {
+                    let hi = parse_hex4(src, pos + 1)?
+                    pos += 5
+                    if hi >= 0xd800 && hi <= 0xdbff {
+                        if pos + 6 <= n && src[pos] == '\\' && src[pos + 1] == 'u' {
+                            let lo = parse_hex4(src, pos + 2)?
+                            if lo >= 0xdc00 && lo <= 0xdfff {
+                                pos += 6
+                                let cp = 0x10000u32 + (((hi - 0xd800u32) << 10) | (lo - 0xdc00u32))
+                                out.push_scalar(cp)
+                            } else {
+                                out.push_scalar(0xfffdu32)
+                            }
+                        } else {
+                            out.push_scalar(0xfffdu32)
+                        }
+                    } else if hi >= 0xdc00 && hi <= 0xdfff {
+                        out.push_scalar(0xfffdu32)
+                    } else {
+                        out.push_scalar(hi)
+                    }
+                }
+                _ => fail JsonError { message: "invalid escape sequence" }
+            }
+        } else if b < 128 {
+            out.push_byte(b)
+            pos += 1
+        } else {
+            let s0 = pos
+            pos += 1
+            while pos < n && (src[pos] & 0xc0u8) == 0x80u8 {
+                pos += 1
+            }
+            out.push_utf8_lossy(src[s0..pos])
+        }
+    }
+    fail JsonError { message: "unterminated string" }
+}
+
+priv fn parse_num(src: str, bytes: [u8], start: u64) -> (JsonVal, u64) fails { JsonError } {
+    let n = bytes.len()
+    let pos = start
+    let is_float = false
+    if pos < n && bytes[pos] == '-' { pos += 1 }
+    if pos >= n {
+        fail JsonError { message: "unexpected end in number" }
+    }
+    while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+        pos += 1
+    }
+    if pos < n && bytes[pos] == '.' {
+        is_float = true
+        pos += 1
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1
+        }
+    }
+    if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        is_float = true
+        pos += 1
+        if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') {
+            pos += 1
+        }
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1
+        }
+    }
+    let slice = src[start..pos]
+    if !is_float {
+        let parsed_int = try { std.num.parse_i64(slice)? } catch {
+            _ => {
+                let f = try { std.num.parse_f64(slice)? } catch {
+                    _ => fail JsonError { message: "invalid number: $slice" }
+                }
+                return (.Num(f), pos)
+            }
+        }
+        return (.Int(parsed_int), pos)
+    }
+    let f = try { std.num.parse_f64(slice)? } catch {
+        _ => fail JsonError { message: "invalid number: $slice" }
+    }
+    (.Num(f), pos)
+}
+
+priv fn parse_val(src: str, bytes: [u8], start: u64, depth: u64) -> (JsonVal, u64) fails { JsonError } {
+    if depth > 64 {
+        fail JsonError { message: "JSON nesting depth exceeded" }
+    }
+    let n = bytes.len()
+    let pos = skip_ws(bytes, start)
+    if pos >= n {
+        fail JsonError { message: "unexpected end of JSON" }
+    }
+    let b = bytes[pos]
+    match b {
+        '"' => {
+            let (s, next) = parse_str_raw(bytes, pos)?
+            (.Str(s), next)
+        }
+        '{' => {
+            pos = skip_ws(bytes, pos + 1)
+            let entries: Vec<(str, JsonVal)> = []
+            if pos < n && bytes[pos] == '}' {
+                return (.Obj(move entries), pos + 1)
+            }
+            loop {
+                pos = skip_ws(bytes, pos)
+                let (key, after_key) = parse_str_raw(bytes, pos)?
+                pos = skip_ws(bytes, after_key)
+                if pos >= n || bytes[pos] != ':' {
+                    fail JsonError { message: "expected ':' after object key" }
+                }
+                let (val, after_val) = parse_val(src, bytes, pos + 1, depth + 1)?
+                entries.push((key, move val))
+                pos = skip_ws(bytes, after_val)
+                if pos >= n {
+                    fail JsonError { message: "unterminated object" }
+                }
+                if bytes[pos] == ',' {
+                    pos += 1
+                    continue
+                }
+                if bytes[pos] == '}' {
+                    break (.Obj(move entries), pos + 1)
+                }
+                fail JsonError { message: "expected ',' or '}' in object" }
+            }
+        }
+        '[' => {
+            pos = skip_ws(bytes, pos + 1)
+            let items: Vec<JsonVal> = []
+            if pos < n && bytes[pos] == ']' {
+                return (.Arr(move items), pos + 1)
+            }
+            loop {
+                let (val, after_val) = parse_val(src, bytes, pos, depth + 1)?
+                items.push(move val)
+                pos = skip_ws(bytes, after_val)
+                if pos >= n {
+                    fail JsonError { message: "unterminated array" }
+                }
+                if bytes[pos] == ',' {
+                    pos += 1
+                    continue
+                }
+                if bytes[pos] == ']' {
+                    break (.Arr(move items), pos + 1)
+                }
+                fail JsonError { message: "expected ',' or ']' in array" }
+            }
+        }
+        't' => {
+            if pos + 4 <= n && src[pos..pos + 4] == "true" {
+                (.Bool(true), pos + 4)
+            } else {
+                fail JsonError { message: "invalid literal" }
+            }
+        }
+        'f' => {
+            if pos + 5 <= n && src[pos..pos + 5] == "false" {
+                (.Bool(false), pos + 5)
+            } else {
+                fail JsonError { message: "invalid literal" }
+            }
+        }
+        'n' => {
+            if pos + 4 <= n && src[pos..pos + 4] == "null" {
+                (.Null, pos + 4)
+            } else {
+                fail JsonError { message: "invalid literal" }
+            }
+        }
+        _ => {
+            if b == '-' || (b >= '0' && b <= '9') {
+                parse_num(src, bytes, pos)?
+            } else {
+                fail JsonError { message: "unexpected token in JSON" }
+            }
+        }
+    }
+}
+
+/// Parse a JSON string into a `JsonVal`.
+pub fn parse(src: str) -> JsonVal fails { JsonError } {
+    let raw = std.bytes.of_str(src)
+    let bytes = raw.view_of()
+    let (val, pos) = parse_val(src, bytes, 0, 0)?
+    let end = skip_ws(bytes, pos)
+    if end != bytes.len() {
+        fail JsonError { message: "trailing characters after JSON value" }
+    }
+    move val
+}
+
+/// Look up an object field by key (last match wins for duplicate keys).
+pub fn JsonVal.get(v: JsonVal, key: str) -> Option<JsonVal> {
+    match v {
+        .Obj(entries) => {
+            let found: Option<JsonVal> = .None
+            for entry in entries {
+                if entry.0 == key {
+                    found = .Some(entry.1.dup())
+                }
+            }
+            found
+        }
+        _ => .None
+    }
+}
+
+/// Extract a string field value if present and a string.
+pub fn JsonVal.get_str(v: JsonVal, key: str) -> Option<str> {
+    match v.get(key) {
+        .Some(.Str(s)) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn JsonVal.str_or(v: JsonVal, key: str, fallback: str) -> str {
+    v.get_str(key) ?? fallback
+}
+
+pub fn JsonVal.get_i64(v: JsonVal, key: str) -> Option<i64> {
+    match v.get(key) {
+        .Some(.Int(n)) => .Some(n)
+        .Some(.Num(f)) => .Some(f.to_i64())
+        _ => .None
+    }
+}
+
+pub fn JsonVal.i64_or(v: JsonVal, key: str, fallback: i64) -> i64 {
+    v.get_i64(key) ?? fallback
+}
+
+pub fn JsonVal.get_f64(v: JsonVal, key: str) -> Option<f64> {
+    match v.get(key) {
+        .Some(.Num(f)) => .Some(f)
+        .Some(.Int(n)) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+pub fn JsonVal.get_bool(v: JsonVal, key: str) -> Option<bool> {
+    match v.get(key) {
+        .Some(.Bool(b)) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn JsonVal.bool_or(v: JsonVal, key: str, fallback: bool) -> bool {
+    v.get_bool(key) ?? fallback
+}
+
+pub fn JsonVal.as_str(v: JsonVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn JsonVal.as_i64(v: JsonVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        .Num(f) => .Some(f.to_i64())
+        _ => .None
+    }
+}
+
+pub fn JsonVal.as_f64(v: JsonVal) -> Option<f64> {
+    match v {
+        .Num(f) => .Some(f)
+        .Int(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+pub fn JsonVal.as_bool(v: JsonVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn JsonVal.is_null(v: JsonVal) -> bool {
+    v is .Null
+}
+
+/// Traverse a `JsonVal` using a dotted path like `a.b.0.name`.
+pub fn get_path(root: JsonVal, path: str) -> Option<JsonVal> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return .Some(root.dup())
+    }
+    let parts = trimmed.split(".")
+    let cur = root.dup()
+    for part in parts {
+        match cur {
+            .Obj(entries) => {
+                let found: Option<JsonVal> = .None
+                for entry in entries {
+                    if entry.0 == part {
+                        found = .Some(entry.1.dup())
+                    }
+                }
+                let .Some(next) = found else { return .None }
+                cur = move next
+            }
+            .Arr(items) => {
+                let idx_opt: Option<u64> = try std.num.parse_u64(part)
+                let .Some(idx) = idx_opt else { return .None }
+                let .Some(next) = items.get_view(idx) else { return .None }
+                cur = next.dup()
+            }
+            _ => return .None
+        }
+    }
+    .Some(move cur)
+}
+
+/// Evaluate a dotted path lookup directly against a JSON string.
+pub fn dotpath_get(json_str: str, path: str) -> Option<JsonVal> {
+    let val = try { parse(json_str)? } catch { _ => return .None }
+    get_path(val, path)
+}
+
+/// Check if an operator string is a valid `skip_if` operator.
+pub fn is_valid_op(op: str) -> bool {
+    match op {
+        "==" | "!=" | "<" | ">" | "<=" | ">=" => true
+        _ => false
+    }
+}
+
+/// Evaluate a `skip_if` comparison against a parent step's JSON output.
+pub fn eval_cond(parent_json: str, field: str, op: str, expected_json: str) -> bool {
+    let actual_opt = dotpath_get(parent_json, field)
+    let expected = try { parse(expected_json)? } catch { _ => return false }
+    let .Some(actual) = actual_opt else {
+        return match (op, expected) {
+            ("==", .Null) => true
+            ("!=", .Null) => false
+            ("!=", _) => true
+            _ => false
+        }
+    }
+    compare_vals(actual, op, expected)
+}
+
+priv fn compare_vals(actual: JsonVal, op: str, expected: JsonVal) -> bool {
+    if (actual.as_f64() is .Some(a)) && (expected.as_f64() is .Some(b)) {
+        return match op {
+            "==" => a == b
+            "!=" => a != b
+            "<" => a < b
+            ">" => a > b
+            "<=" => a <= b
+            ">=" => a >= b
+            _ => false
+        }
+    }
+    match (actual, expected) {
+        (.Str(a), .Str(b)) => match op {
+            "==" => a == b
+            "!=" => a != b
+            "<" => a < b
+            ">" => a > b
+            "<=" => a <= b
+            ">=" => a >= b
+            _ => false
+        }
+        (.Bool(a), .Bool(b)) => match op {
+            "==" => a == b
+            "!=" => a != b
+            _ => false
+        }
+        (.Null, .Null) => match op {
+            "==" => true
+            "!=" => false
+            _ => false
+        }
+        _ => op == "!="
+    }
+}
+
+/// Validate a JSON payload against a lightweight JSON Schema (`type`, `required`, `properties`),
+/// matching `dagnats/dag/schema.go`.
+pub fn validate_schema(schema_json: str, data_json: str) -> Result<(), str> {
+    let schema = try { parse(schema_json)? } catch {
+        JsonError { message } => return .Err("invalid schema: $message")
+    }
+    let data = try { parse(data_json)? } catch {
+        JsonError { message } => return .Err("invalid data: $message")
+    }
+    validate_node(schema, data, "")
+}
+
+priv fn json_type_name(v: JsonVal) -> str {
+    match v {
+        .Null => "null"
+        .Bool(_) => "boolean"
+        .Int(_) | .Num(_) => "number"
+        .Str(_) => "string"
+        .Arr(_) => "array"
+        .Obj(_) => "object"
+    }
+}
+
+priv fn is_whole_number(v: JsonVal) -> bool {
+    match v {
+        .Int(_) => true
+        .Num(f) => f == f && f.trunc() == f
+        _ => false
+    }
+}
+
+priv fn validate_node(schema: JsonVal, data: JsonVal, path: str) -> Result<(), str> {
+    let label = if path.is_empty() { "(root)" } else { path }
+    if schema.get_str("type") is .Some(expected) {
+        if expected == "integer" {
+            if !is_whole_number(data) {
+                return .Err("$label: expected type \"integer\", got \"${json_type_name(data)}\"")
+            }
+        } else {
+            let actual = json_type_name(data)
+            if actual != expected {
+                return .Err("$label: expected type \"$expected\", got \"$actual\"")
+            }
+        }
+    }
+    if data is .Obj(_) {
+        if schema.get("required") is .Some(.Arr(reqs)) {
+            for r in reqs {
+                if r is .Str(k) {
+                    if data.get(k) is .None {
+                        return .Err("$label: missing required field \"$k\"")
+                    }
+                }
+            }
+        }
+        if schema.get("properties") is .Some(.Obj(props)) {
+            for entry in props {
+                let key = entry.0
+                let prop_schema = entry.1.dup()
+                if data.get(key) is .Some(val) {
+                    let child_path = if path.is_empty() { key } else { "$path.$key" }
+                    match validate_node(prop_schema, val, child_path) {
+                        .Ok(()) => ()
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Helper to build a JSON object string from string key/raw-json-value pairs.
+pub fn obj_from_raw(pairs: Vec<(str, str)>) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('{')
+    for i in 0..pairs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_str(escape_str(pairs[i].0))
+        out.push_str("\":")
+        out.push_str(pairs[i].1)
+    }
+    out.push_byte('}')
+    out.finish()
+}
+
+/// Build a JSON array of quoted strings.
+pub fn str_array_json(xs: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(quote(xs[i]))
+    }
+    out.push_byte(']')
+    out.finish()
+}
+
+/// Build a JSON array from raw JSON element strings.
+pub fn raw_array_json(xs: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(xs[i])
+    }
+    out.push_byte(']')
+    out.finish()
+}
+
+/// Build a JSON object from `(str, str)` string key-value pairs.
+pub fn str_map_json(pairs: Vec<(str, str)>) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('{')
+    for i in 0..pairs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(quote(pairs[i].0))
+        out.push_byte(':')
+        out.push_str(quote(pairs[i].1))
+    }
+    out.push_byte('}')
+    out.finish()
+}
+
+/// Parse a JSON string array into `Vec<str>`.
+pub fn parse_str_array(json_str: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_str.trim().is_empty() {
+        return move out
+    }
+    let val = try { parse(json_str)? } catch { _ => return move out }
+    if val is .Arr(items) {
+        for item in items {
+            if item is .Str(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    move out
+}
+
+/// Parse a JSON string-to-string object into `Vec<(str, str)>`.
+pub fn parse_str_map(json_str: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if json_str.trim().is_empty() {
+        return move out
+    }
+    let val = try { parse(json_str)? } catch { _ => return move out }
+    if val is .Obj(entries) {
+        for entry in entries {
+            match entry.1 {
+                .Str(s) => out.push((entry.0.clone(), s.clone()))
+                other => out.push((entry.0.clone(), other.to_json()))
+            }
+        }
+    }
+    move out
+}

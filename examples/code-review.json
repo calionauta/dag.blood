@@ -1,0 +1,73 @@
+{
+  "name": "code-review-pipeline",
+  "version": "1.0.0",
+  "timeout": "30m",
+  "default_retry": {
+    "max_attempts": 2,
+    "strategy": "fixed",
+    "initial_delay": "5s",
+    "max_delay": "5s"
+  },
+  "concurrency": {
+    "max_runs": 3,
+    "max_steps": 2
+  },
+  "steps": [
+    {
+      "id": "fetch-diff",
+      "task": "git.fetch-diff",
+      "timeout": "2m",
+      "type": "normal"
+    },
+    {
+      "id": "lint",
+      "task": "lint.run",
+      "timeout": "5m",
+      "type": "normal",
+      "depends_on": ["fetch-diff"],
+      "worker_group": "lint-workers"
+    },
+    {
+      "id": "review-loop",
+      "task": "agent.code-review",
+      "timeout": "15m",
+      "type": "agent_loop",
+      "depends_on": ["fetch-diff"],
+      "config": {
+        "max_iterations": 10,
+        "max_duration": "10m",
+        "loop_delay": "2s"
+      },
+      "retry": {
+        "max_attempts": 3,
+        "strategy": "exponential",
+        "initial_delay": "2s",
+        "max_delay": "30s",
+        "multiplier": 2.0
+      }
+    },
+    {
+      "id": "post-results",
+      "task": "github.post-comment",
+      "timeout": "1m",
+      "type": "normal",
+      "depends_on": ["lint", "review-loop"],
+      "skip_if": {
+        "step_id": "lint",
+        "field": "issues_found",
+        "op": "==",
+        "value": 0
+      },
+      "on_failure": "notify-failure",
+      "metadata": {
+        "channel": "pull-requests"
+      }
+    },
+    {
+      "id": "notify-failure",
+      "task": "notify.slack",
+      "timeout": "30s",
+      "type": "normal"
+    }
+  ]
+}

@@ -1,0 +1,154 @@
+namespace dagblood.datastar
+
+/// Patch mode supported by Datastar v1 `datastar-patch-elements` SSE events.
+pub enum PatchMode {
+    Outer,
+    Inner,
+    Replace,
+    Prepend,
+    Append,
+    Before,
+    After,
+    Remove,
+}
+
+pub fn PatchMode.as_str(m: PatchMode) -> str {
+    match m {
+        .Outer => "outer"
+        .Inner => "inner"
+        .Replace => "replace"
+        .Prepend => "prepend"
+        .Append => "append"
+        .Before => "before"
+        .After => "after"
+        .Remove => "remove"
+    }
+}
+
+/// Optional metadata lines for `datastar-patch-elements`.
+pub struct PatchElementsOptions {
+    pub selector: str = "",
+    pub mode: PatchMode = .Outer,
+    pub namespace_str: str = "",
+    pub use_view_transition: bool = false,
+}
+
+/// First-principles SSE event writer implementing the Datastar v1 protocol.
+/// Emits `datastar-patch-elements` and `datastar-patch-signals` events cleanly
+/// over a single non-blocking HTTP response (zero external dependencies).
+pub struct SseWriter {
+    priv buf: std.text.Builder,
+}
+
+pub fn SseWriter.new() -> SseWriter {
+    SseWriter { buf: std.text.Builder.new() }
+}
+
+pub fn SseWriter.retry_ms(mut w: SseWriter, ms: i64) {
+    w.buf.push_str("retry: $ms\n\n")
+}
+
+/// Emit a `datastar-patch-elements` SSE event with full multiline splitting.
+pub fn SseWriter.patch_elements(mut w: SseWriter, html_str: str, opts: PatchElementsOptions) {
+    w.buf.push_str("event: datastar-patch-elements\n")
+    if !opts.selector.is_empty() {
+        w.buf.push_str("data: selector ${opts.selector}\n")
+    }
+    let mode_s = opts.mode.as_str()
+    if mode_s != "outer" {
+        w.buf.push_str("data: mode $mode_s\n")
+    }
+    if !opts.namespace_str.is_empty() {
+        w.buf.push_str("data: namespace ${opts.namespace_str}\n")
+    }
+    if opts.use_view_transition {
+        w.buf.push_str("data: useViewTransition true\n")
+    }
+    if !(opts.mode is .Remove) {
+        let lines = html_str.split("\n")
+        for raw_line in lines {
+            let line = if raw_line.ends_with("\r") {
+                raw_line[0..raw_line.len() - 1].clone()
+            } else {
+                raw_line.clone()
+            }
+            w.buf.push_str("data: elements $line\n")
+        }
+    }
+    w.buf.push_str("\n")
+}
+
+/// Morph the outer HTML of matching element(s) by ID.
+pub fn SseWriter.patch_elements_outer(mut w: SseWriter, html_str: str) {
+    w.patch_elements(html_str, PatchElementsOptions {})
+}
+
+/// Morph the inner HTML of the target selector.
+pub fn SseWriter.patch_elements_inner(mut w: SseWriter, selector: str, html_str: str) {
+    w.patch_elements(html_str, PatchElementsOptions {
+        selector: selector.clone(),
+        mode: .Inner,
+    })
+}
+
+/// Remove element(s) matching the CSS selector from the DOM.
+pub fn SseWriter.remove_elements(mut w: SseWriter, selector: str) {
+    w.patch_elements("", PatchElementsOptions {
+        selector: selector.clone(),
+        mode: .Remove,
+    })
+}
+
+/// Emit a `datastar-patch-signals` SSE event.
+pub fn SseWriter.patch_signals(mut w: SseWriter, signals_json: str, only_if_missing: bool) {
+    w.buf.push_str("event: datastar-patch-signals\n")
+    if only_if_missing {
+        w.buf.push_str("data: onlyIfMissing true\n")
+    }
+    let lines = signals_json.split("\n")
+    for raw_line in lines {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0..raw_line.len() - 1].clone()
+        } else {
+            raw_line.clone()
+        }
+        w.buf.push_str("data: signals $line\n")
+    }
+    w.buf.push_str("\n")
+}
+
+pub fn SseWriter.finish(move w: SseWriter) -> str {
+    w.buf.finish()
+}
+
+/// Convert accumulated SSE events into a non-blocking HTTP 200 SSE response.
+pub fn SseWriter.into_response(move w: SseWriter) -> http.Response {
+    let body = w.buf.finish()
+    http.Response.text(200, move body)
+        .with_content_type("text/event-stream; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Accel-Buffering", "no")
+}
+
+/// Returns true when the incoming request carries `Datastar-Request: true`.
+pub fn is_datastar_request(req: http.Request) -> bool {
+    match req.header("Datastar-Request") {
+        .Some(v) => v.trim() == "true"
+        .None => false
+    }
+}
+
+/// Extract Datastar JSON signals from query param (`datastar`) on GET/DELETE
+/// or from the JSON request body on POST/PUT/PATCH.
+pub fn read_signals_json(method: http.Method, query: str, body: str) -> str {
+    let from_query = match method {
+        .Get | .Delete | .Head => true
+        _ => false
+    }
+    if from_query {
+        let q = dagblood.html.query_param(query, "datastar") ?? ""
+        if q.trim().is_empty() { "{}" } else { q }
+    } else {
+        if body.trim().is_empty() { "{}" } else { body.clone() }
+    }
+}

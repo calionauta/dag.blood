@@ -1,0 +1,143 @@
+namespace dagblood.worker
+
+/// Context delivered to a worker task handler (mirrors `worker.TaskContext` in dagnats).
+pub struct TaskContext {
+    pub task_queue_id: i64,
+    pub task_id: str,
+    pub run_id: str,
+    pub step_id: str,
+    pub workflow_name: str,
+    pub attempt: i64,
+    pub iteration: i64,
+    pub dispatch_nonce: str,
+    pub input_json: str,
+    pub metadata_json: str,
+    pub checkpoint_data: str,
+    pub agent_loop: bool,
+    pub state_max_bytes: u64,
+}
+
+/// Outcome returned by a worker task handler.
+pub enum TaskOutcome {
+    Complete { output_json: str },
+    Fail { error: str },
+    Continue {
+        output_json: str,
+        state: Option<str> = .None,
+        delay_ms: i64 = 0,
+        until_ms: i64 = 0,
+        wait_input: bool = false,
+    },
+}
+
+/// Blood service interface for task handlers (replaces closure maps cleanly).
+pub service TaskHandler {
+    fn handle(task_name: str, ctx: TaskContext) -> TaskOutcome;
+}
+
+/// Worker polling configuration.
+pub struct WorkerConfig {
+    pub worker_id: str,
+    pub task_names: Vec<str> = [],
+    pub worker_groups: Vec<str> = [],
+    pub lease_ms: i64 = 30_000,
+}
+
+/// Parse a `TaskContext` from a queued `TaskRow`.
+pub fn task_context_from_row(row: dagblood.store.TaskRow) -> TaskContext {
+    let parsed = try { dagblood.json.parse(row.payload_json)? } catch { _ => .Null }
+    let workflow_name = parsed.str_or("workflow_name", "")
+    let input_json = match parsed.get("input") {
+        .Some(v) => v.to_json()
+        .None => "{}"
+    }
+    let metadata_json = match parsed.get("metadata") {
+        .Some(v) => v.to_json()
+        .None => "{}"
+    }
+    let checkpoint_data = parsed.str_or("state", "")
+    let agent_loop = parsed.bool_or("agent_loop", false)
+    let state_max_bytes = parsed.i64_or("state_max_bytes", dagblood.dag.LOOP_STATE_MAX_BYTES_DEFAULT.to_i64()).to_u64()
+    TaskContext {
+        task_queue_id: row.id,
+        task_id: "${row.run_id}.${row.step_id}",
+        run_id: row.run_id.clone(),
+        step_id: row.step_id.clone(),
+        workflow_name,
+        attempt: row.attempt,
+        iteration: row.iteration,
+        dispatch_nonce: row.dispatch_nonce.clone(),
+        input_json,
+        metadata_json,
+        checkpoint_data,
+        agent_loop,
+        state_max_bytes,
+    }
+}
+
+/// Poll SQLite once, execute the claimed task through `TaskHandler`, and commit its outcome.
+/// Returns `true` if a task was claimed and executed.
+pub fn poll_once(
+    cfg: WorkerConfig,
+    now_ms: i64,
+) -> bool needs { sql.Db, std.sys.Random, TaskHandler } fails { sql.Error } {
+    let groups_json = dagblood.json.str_array_json(cfg.worker_groups)
+    let tasks_json = dagblood.json.str_array_json(cfg.task_names)
+    dagblood.store.upsert_worker(cfg.worker_id, groups_json, tasks_json, 0, now_ms)?
+    let claimed_opt = dagblood.store.claim_next_task(cfg.worker_id, cfg.task_names, cfg.worker_groups, cfg.lease_ms, now_ms)?
+    let .Some(row) = claimed_opt else { return false }
+
+    let ctx = task_context_from_row(row)
+    let outcome = TaskHandler.handle(row.task_name, ctx)
+    match outcome {
+        .Complete { output_json } => {
+            let _ = dagblood.engine.complete_step(row.run_id, row.step_id, row.dispatch_nonce, output_json, now_ms)?
+        }
+        .Fail { error } => {
+            let _ = dagblood.engine.fail_step(row.run_id, row.step_id, row.dispatch_nonce, error, now_ms)?
+        }
+        .Continue { output_json, state, delay_ms, until_ms, wait_input } => {
+            let _ = dagblood.engine.continue_agent_loop(
+                row.run_id,
+                row.step_id,
+                row.dispatch_nonce,
+                output_json,
+                state,
+                delay_ms,
+                until_ms,
+                wait_input,
+                now_ms,
+            )?
+        }
+    }
+    true
+}
+
+/// Drain up to `max_tasks` ready tasks + timer ticks deterministically (ideal for demos & tests).
+pub fn drain_all(
+    cfg: WorkerConfig,
+    max_steps: u64,
+    start_ms: i64,
+    tick_step_ms: i64 = 100,
+) -> u64 needs { sql.Db, std.sys.Random, TaskHandler } fails { sql.Error } {
+    let executed: u64 = 0
+    let now = start_ms
+    loop (i: u64 = 0) {
+        if i >= max_steps { break }
+        let did_work = poll_once(cfg, now)?
+        if did_work {
+            executed += 1u64
+            continue(i + 1u64)
+        }
+        let ticked = dagblood.engine.tick_once(now)?
+        if ticked > 0 {
+            continue(i + 1u64)
+        }
+        now += tick_step_ms
+        // Stop once no active runs or pending timers remain
+        let active = sql"SELECT count(*) FROM runs WHERE status IN (${"scheduled"}, ${"queued"}, ${"running"}, ${"compensating"})".scalar<i64>()?
+        if active == 0 { break }
+        continue(i + 1u64)
+    }
+    executed
+}

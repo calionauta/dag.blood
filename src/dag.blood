@@ -1,0 +1,806 @@
+namespace dagblood.dag
+
+/// Execution semantics for a DAG step (all 10 dagnats step types).
+@derive(Copy, Eq, Show)
+pub enum StepType {
+    Normal,
+    AgentLoop,
+    SubWorkflow,
+    Agent,
+    Map,
+    Sleep,
+    WaitForEvent,
+    Approval,
+    Planner,
+    Respond,
+}
+
+pub fn StepType.as_str(t: StepType) -> str {
+    match t {
+        .Normal => "normal"
+        .AgentLoop => "agent_loop"
+        .SubWorkflow => "sub_workflow"
+        .Agent => "agent"
+        .Map => "map"
+        .Sleep => "sleep"
+        .WaitForEvent => "wait_for_event"
+        .Approval => "approval"
+        .Planner => "planner"
+        .Respond => "respond"
+    }
+}
+
+pub fn StepType.parse(s: str) -> Option<StepType> {
+    match s {
+        "" | "normal" => .Some(.Normal)
+        "agent_loop" => .Some(.AgentLoop)
+        "sub_workflow" => .Some(.SubWorkflow)
+        "agent" => .Some(.Agent)
+        "map" => .Some(.Map)
+        "sleep" => .Some(.Sleep)
+        "wait_for_event" => .Some(.WaitForEvent)
+        "approval" => .Some(.Approval)
+        "planner" => .Some(.Planner)
+        "respond" => .Some(.Respond)
+        _ => .None
+    }
+}
+
+/// Whether a step type dispatches work to a worker queue.
+pub fn StepType.requires_task(t: StepType) -> bool {
+    match t {
+        .Normal | .AgentLoop | .Agent | .Map | .Planner => true
+        .Sleep | .WaitForEvent | .Approval | .SubWorkflow | .Respond => false
+    }
+}
+
+/// Retry backoff algorithm.
+@derive(Copy, Eq, Show)
+pub enum RetryStrategy {
+    Fixed,
+    Linear,
+    Exponential,
+}
+
+pub fn RetryStrategy.as_str(s: RetryStrategy) -> str {
+    match s {
+        .Fixed => "fixed"
+        .Linear => "linear"
+        .Exponential => "exponential"
+    }
+}
+
+pub fn RetryStrategy.parse(s: str) -> Option<RetryStrategy> {
+    match s {
+        "" | "fixed" => .Some(.Fixed)
+        "linear" => .Some(.Linear)
+        "exponential" => .Some(.Exponential)
+        _ => .None
+    }
+}
+
+pub const RETRY_ATTEMPT_COUNT_MAX: i64 = 100_000
+pub const RETRY_MULTIPLIER_MAX: f64 = 100.0
+pub const MAX_TASK_CONCURRENCY: i64 = 1_000
+pub const MAX_CANCEL_ON: u64 = 5
+pub const MAX_LABELS: u64 = 16
+pub const MAX_LABEL_VALUE_LEN: u64 = 256
+pub const LOOP_STATE_MAX_BYTES_DEFAULT: u64 = 262_144
+
+/// Structured retry policy for a step or workflow default.
+@derive(Copy, Eq, Show)
+pub struct RetryPolicy {
+    pub max_attempts: i64,
+    pub strategy: RetryStrategy = .Fixed,
+    pub initial_delay_ms: i64 = 0,
+    pub max_delay_ms: i64 = 0,
+    pub multiplier: f64 = 0.0,
+}
+
+/// Calculate the backoff delay in milliseconds before the next retry attempt.
+/// `attempt` is 1-based (first retry = attempt 1).
+pub fn compute_retry_delay_ms(policy: RetryPolicy, attempt: i64) -> i64 {
+    if attempt < 1 || policy.initial_delay_ms <= 0 {
+        return 0
+    }
+    let delay: i64 = match policy.strategy {
+        .Fixed => policy.initial_delay_ms
+        .Linear => {
+            try { policy.initial_delay_ms.checked_mul(attempt)? } catch { _ => std.i64.MAX }
+        }
+        .Exponential => {
+            let mult = if policy.multiplier == 0.0 { 2.0 } else { policy.multiplier }
+            let acc: f64 = policy.initial_delay_ms.to_f64()
+            let i: i64 = 1
+            while i < attempt {
+                acc = acc * mult
+                if policy.max_delay_ms > 0 && acc >= policy.max_delay_ms.to_f64() {
+                    return policy.max_delay_ms
+                }
+                if acc > 9_000_000_000_000.0 {
+                    break
+                }
+                i += 1
+            }
+            acc.to_i64()
+        }
+    }
+    if policy.max_delay_ms > 0 && delay > policy.max_delay_ms {
+        policy.max_delay_ms
+    } else {
+        delay
+    }
+}
+
+/// Concurrency limits for a workflow definition.
+@derive(Copy, Eq, Show)
+pub struct ConcurrencyLimit {
+    pub max_runs: i64 = 0,
+    pub max_steps: i64 = 0,
+}
+
+/// Conditional skip rule based on a parent step's JSON output.
+pub struct ParentCond {
+    pub step_id: str,
+    pub field: str,
+    pub op: str,
+    pub value_json: str,
+}
+
+pub fn ParentCond.dup(c: ParentCond) -> ParentCond {
+    ParentCond {
+        step_id: c.step_id.clone(),
+        field: c.field.clone(),
+        op: c.op.clone(),
+        value_json: c.value_json.clone(),
+    }
+}
+
+/// Global per-task-type rate limit.
+@derive(Copy, Eq, Show)
+pub struct RateLimit {
+    pub limit: i64,
+    pub period_ms: i64,
+}
+
+/// Per-key rate limit evaluated via dotpath against step input.
+pub struct KeyedRateLimit {
+    pub key: str,
+    pub limit: i64,
+    pub period_ms: i64,
+    pub units: i64 = 1,
+}
+
+pub fn KeyedRateLimit.dup(r: KeyedRateLimit) -> KeyedRateLimit {
+    KeyedRateLimit {
+        key: r.key.clone(),
+        limit: r.limit,
+        period_ms: r.period_ms,
+        units: r.units,
+    }
+}
+
+/// Config for `agent_loop` steps.
+@derive(Copy, Eq, Show)
+pub struct AgentLoopConfig {
+    pub max_iterations: i64,
+    pub max_duration_ms: i64 = 0,
+    pub loop_delay_ms: i64 = 0,
+    pub budget_warn_at: i64 = 0,
+    pub budget_force_at: i64 = 0,
+}
+
+/// Config for `map` fan-out steps.
+pub struct MapConfig {
+    pub items_path: str = "",
+}
+
+/// Config for `sleep` steps (exactly one of duration_ms, cron, until_input_path).
+pub struct SleepConfig {
+    pub duration_ms: i64 = 0,
+    pub cron: str = "",
+    pub until_input_path: str = "",
+    pub cron_timezone: str = "",
+    pub cron_timezone_input_path: str = "",
+}
+
+/// Config for `sub_workflow` steps.
+pub struct SubWorkflowConfig {
+    pub workflow: str,
+    pub input_path: str = "",
+}
+
+/// Config for `wait_for_event` steps.
+pub struct WaitForEventConfig {
+    pub signal: str,
+    pub timeout_ms: i64 = 0,
+}
+
+/// Config for `approval` steps.
+pub struct ApprovalConfig {
+    pub timeout_ms: i64 = 0,
+    pub subject: str = "",
+    pub description: str = "",
+}
+
+/// Config for `respond` steps (Durable HTTP Endpoints, ADR-013).
+pub struct RespondConfig {
+    pub status: i64 = 200,
+    pub content_type: str = "application/json",
+    pub body_from: str = "",
+    pub body_literal: str = "",
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// Inline trigger declaration inside a workflow JSON definition.
+pub struct TriggerDef {
+    pub id: str = "",
+    pub kind: str,
+    pub config_json: str = "{}",
+    pub enabled: bool = true,
+}
+
+pub fn TriggerDef.dup(t: TriggerDef) -> TriggerDef {
+    TriggerDef {
+        id: t.id.clone(),
+        kind: t.kind.clone(),
+        config_json: t.config_json.clone(),
+        enabled: t.enabled,
+    }
+}
+
+/// One step definition inside a workflow DAG.
+pub struct StepDef {
+    pub id: str,
+    pub task: str = "",
+    pub depends_on: Vec<str> = [],
+    pub retries: i64 = 0,
+    pub timeout_ms: i64 = 0,
+    pub step_type: StepType = .Normal,
+    pub config_json: str = "",
+    pub skip_if: Option<ParentCond> = .None,
+    pub metadata: Vec<(str, str)> = [],
+    pub retry: Option<RetryPolicy> = .None,
+    pub worker_group: str = "",
+    pub on_failure: str = "",
+    pub compensate: str = "",
+    pub rate_limit: Option<RateLimit> = .None,
+    pub keyed_rate_limit: Option<KeyedRateLimit> = .None,
+    pub max_task_concurrency: i64 = 0,
+    pub singleton: bool = false,
+    pub sticky: bool = false,
+    pub priority: i64 = 0,
+    pub required_capabilities: Vec<str> = [],
+    pub output_schema_json: str = "",
+}
+
+pub fn StepDef.dup(s: StepDef) -> StepDef {
+    let deps: Vec<str> = []
+    for d in s.depends_on { deps.push(d.clone()) }
+    let meta: Vec<(str, str)> = []
+    for m in s.metadata { meta.push((m.0.clone(), m.1.clone())) }
+    let caps: Vec<str> = []
+    for c in s.required_capabilities { caps.push(c.clone()) }
+    let skip: Option<ParentCond> = match s.skip_if {
+        .Some(c) => .Some(c.dup())
+        .None => .None
+    }
+    let krl: Option<KeyedRateLimit> = match s.keyed_rate_limit {
+        .Some(r) => .Some(r.dup())
+        .None => .None
+    }
+    StepDef {
+        id: s.id.clone(),
+        task: s.task.clone(),
+        depends_on: move deps,
+        retries: s.retries,
+        timeout_ms: s.timeout_ms,
+        step_type: s.step_type,
+        config_json: s.config_json.clone(),
+        skip_if: move skip,
+        metadata: move meta,
+        retry: s.retry,
+        worker_group: s.worker_group.clone(),
+        on_failure: s.on_failure.clone(),
+        compensate: s.compensate.clone(),
+        rate_limit: s.rate_limit,
+        keyed_rate_limit: move krl,
+        max_task_concurrency: s.max_task_concurrency,
+        singleton: s.singleton,
+        sticky: s.sticky,
+        priority: s.priority,
+        required_capabilities: move caps,
+        output_schema_json: s.output_schema_json.clone(),
+    }
+}
+
+/// Complete workflow DAG definition.
+pub struct WorkflowDef {
+    pub name: str,
+    pub version: str = "1.0",
+    pub timeout_ms: i64 = 0,
+    pub default_retry: Option<RetryPolicy> = .None,
+    pub concurrency: ConcurrencyLimit = ConcurrencyLimit {},
+    pub cancel_on: Vec<str> = [],
+    pub labels: Vec<(str, str)> = [],
+    pub triggers: Vec<TriggerDef> = [],
+    pub steps: Vec<StepDef> = [],
+    pub priority: i64 = 0,
+}
+
+pub fn WorkflowDef.dup(wf: WorkflowDef) -> WorkflowDef {
+    let cancel_on: Vec<str> = []
+    for s in wf.cancel_on { cancel_on.push(s.clone()) }
+    let labels: Vec<(str, str)> = []
+    for l in wf.labels { labels.push((l.0.clone(), l.1.clone())) }
+    let triggers: Vec<TriggerDef> = []
+    for t in wf.triggers { triggers.push(t.dup()) }
+    let steps: Vec<StepDef> = []
+    for st in wf.steps { steps.push(st.dup()) }
+    WorkflowDef {
+        name: wf.name.clone(),
+        version: wf.version.clone(),
+        timeout_ms: wf.timeout_ms,
+        default_retry: wf.default_retry,
+        concurrency: wf.concurrency,
+        cancel_on: move cancel_on,
+        labels: move labels,
+        triggers: move triggers,
+        steps: move steps,
+        priority: wf.priority,
+    }
+}
+
+/// Resolve the effective retry policy for a step:
+/// step.retry > wf.default_retry > legacy step.retries > None.
+pub fn resolve_retry_policy(wf: WorkflowDef, step: StepDef) -> Option<RetryPolicy> {
+    if step.retry is .Some(r) {
+        return .Some(r)
+    }
+    if wf.default_retry is .Some(r) {
+        return .Some(r)
+    }
+    if step.retries > 0 {
+        return .Some(RetryPolicy {
+            max_attempts: step.retries,
+            strategy: .Fixed,
+            initial_delay_ms: 5_000,
+            max_delay_ms: 5_000,
+            multiplier: 0.0,
+        })
+    }
+    .None
+}
+
+/// Find a step definition by ID inside a workflow.
+pub fn WorkflowDef.find_step(wf: WorkflowDef, step_id: str) -> Option<StepDef> {
+    for st in wf.steps {
+        if st.id == step_id {
+            return .Some(st.clone())
+        }
+    }
+    .None
+}
+
+/// Compute a deterministic BLAKE3 hex hash for a workflow definition JSON.
+pub fn def_hash(def_json: str) -> str {
+    let raw = std.bytes.of_str(def_json)
+    let digest = std.hash.blake3(raw.view_of())
+    dagblood.html.to_hex(digest)
+}
+
+/// Parse a duration JSON field which may be a Go duration string ("5m") or integer ms.
+priv fn parse_duration_field(obj: dagblood.json.JsonVal, key: str) -> i64 fails { dagblood.json.JsonError } {
+    match obj.get(key) {
+        .None | .Some(.Null) => 0
+        .Some(.Int(n)) => n
+        .Some(.Num(f)) => f.to_i64()
+        .Some(.Str(s)) => {
+            if s.trim().is_empty() {
+                0
+            } else {
+                try { dagblood.duration.parse_ms(s)? } catch {
+                    dagblood.duration.DurationError { message } => fail dagblood.json.JsonError { message: "field '$key': $message" }
+                }
+            }
+        }
+        _ => fail dagblood.json.JsonError { message: "field '$key' must be a duration string or integer ms" }
+    }
+}
+
+priv fn parse_retry_policy(v: dagblood.json.JsonVal) -> RetryPolicy fails { dagblood.json.JsonError } {
+    let max_attempts = v.i64_or("max_attempts", 0)
+    let strat_str = v.str_or("strategy", "fixed")
+    let .Some(strategy) = RetryStrategy.parse(strat_str) else {
+        fail dagblood.json.JsonError { message: "unknown retry strategy: $strat_str" }
+    }
+    let initial_delay_ms = parse_duration_field(v, "initial_delay")?
+    let max_delay_ms = parse_duration_field(v, "max_delay")?
+    let multiplier = v.get_f64("multiplier") ?? 0.0
+    RetryPolicy {
+        max_attempts,
+        strategy,
+        initial_delay_ms,
+        max_delay_ms,
+        multiplier,
+    }
+}
+
+pub fn parse_agent_loop_config(config_json: str) -> AgentLoopConfig fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse(config_json)?
+    AgentLoopConfig {
+        max_iterations: v.i64_or("max_iterations", 0),
+        max_duration_ms: parse_duration_field(v, "max_duration")?,
+        loop_delay_ms: parse_duration_field(v, "loop_delay")?,
+        budget_warn_at: v.i64_or("budget_warn_at", 0),
+        budget_force_at: v.i64_or("budget_force_at", 0),
+    }
+}
+
+pub fn parse_map_config(config_json: str) -> MapConfig fails { dagblood.json.JsonError } {
+    if config_json.trim().is_empty() {
+        return MapConfig {}
+    }
+    let v = dagblood.json.parse(config_json)?
+    MapConfig { items_path: v.str_or("items_path", "") }
+}
+
+pub fn parse_sleep_config(config_json: str) -> SleepConfig fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse(config_json)?
+    SleepConfig {
+        duration_ms: parse_duration_field(v, "duration")?,
+        cron: v.str_or("cron", ""),
+        until_input_path: v.str_or("until_input_path", ""),
+        cron_timezone: v.str_or("cron_timezone", ""),
+        cron_timezone_input_path: v.str_or("cron_timezone_input_path", ""),
+    }
+}
+
+pub fn parse_sub_workflow_config(config_json: str) -> SubWorkflowConfig fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse(config_json)?
+    SubWorkflowConfig {
+        workflow: v.str_or("workflow", ""),
+        input_path: v.str_or("input_path", ""),
+    }
+}
+
+pub fn parse_wait_for_event_config(config_json: str) -> WaitForEventConfig fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse(config_json)?
+    WaitForEventConfig {
+        signal: v.str_or("signal", v.str_or("event", "")),
+        timeout_ms: parse_duration_field(v, "timeout")?,
+    }
+}
+
+pub fn parse_approval_config(config_json: str) -> ApprovalConfig fails { dagblood.json.JsonError } {
+    if config_json.trim().is_empty() {
+        return ApprovalConfig {}
+    }
+    let v = dagblood.json.parse(config_json)?
+    ApprovalConfig {
+        timeout_ms: parse_duration_field(v, "timeout")?,
+        subject: v.str_or("subject", ""),
+        description: v.str_or("description", ""),
+    }
+}
+
+pub fn parse_respond_config(config_json: str) -> RespondConfig fails { dagblood.json.JsonError } {
+    if config_json.trim().is_empty() {
+        return RespondConfig {}
+    }
+    let v = dagblood.json.parse(config_json)?
+    let headers: Vec<(str, str)> = []
+    if v.get("headers") is .Some(.Obj(entries)) {
+        for e in entries {
+            match e.1 {
+                .Str(s) => headers.push((e.0.clone(), s.clone()))
+                other => headers.push((e.0.clone(), other.to_json()))
+            }
+        }
+    }
+    let body_lit = match v.get("body") {
+        .Some(.Str(s)) => s.clone()
+        .Some(other) => other.to_json()
+        .None => ""
+    }
+    RespondConfig {
+        status: v.i64_or("status", 200),
+        content_type: v.str_or("content_type", "application/json"),
+        body_from: v.str_or("body_from", ""),
+        body_literal: body_lit,
+        headers: move headers,
+    }
+}
+
+/// Parse a `WorkflowDef` from JSON text.
+pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse(raw)?
+    if !(v is .Obj(_)) {
+        fail dagblood.json.JsonError { message: "workflow definition must be a JSON object" }
+    }
+    let name = v.str_or("name", "")
+    let version = v.str_or("version", "1.0")
+    let timeout_ms = parse_duration_field(v, "timeout")?
+    let priority = v.i64_or("priority", 0)
+
+    let default_retry: Option<RetryPolicy> = match v.get("default_retry") {
+        .Some(rv) if !(rv is .Null) => .Some(parse_retry_policy(rv)?)
+        _ => .None
+    }
+
+    let concurrency = match v.get("concurrency") {
+        .Some(cv) if cv is .Obj(_) => ConcurrencyLimit {
+            max_runs: cv.i64_or("max_runs", 0),
+            max_steps: cv.i64_or("max_steps", 0),
+        }
+        _ => ConcurrencyLimit {}
+    }
+
+    let cancel_on: Vec<str> = []
+    if v.get("cancel_on") is .Some(.Arr(items)) {
+        for item in items {
+            if item is .Str(s) { cancel_on.push(s.clone()) }
+        }
+    }
+
+    let labels: Vec<(str, str)> = []
+    if v.get("labels") is .Some(.Obj(entries)) {
+        for e in entries {
+            match e.1 {
+                .Str(s) => labels.push((e.0.clone(), s.clone()))
+                other => labels.push((e.0.clone(), other.to_json()))
+            }
+        }
+    }
+
+    let triggers: Vec<TriggerDef> = []
+    if v.get("triggers") is .Some(.Arr(items)) {
+        for item in items {
+            if item is .Obj(_) {
+                let kind = item.str_or("kind", item.str_or("type", ""))
+                let id = item.str_or("id", "")
+                let enabled = item.bool_or("enabled", true)
+                let cfg = match item.get("config") {
+                    .Some(c) if !(c is .Null) => c.to_json()
+                    _ => item.to_json()
+                }
+                triggers.push(TriggerDef { id, kind, config_json: cfg, enabled })
+            }
+        }
+    }
+
+    let steps: Vec<StepDef> = []
+    if v.get("steps") is .Some(.Arr(items)) {
+        for item in items {
+            if !(item is .Obj(_)) {
+                fail dagblood.json.JsonError { message: "each step must be a JSON object" }
+            }
+            steps.push(parse_step_val(item)?)
+        }
+    }
+
+    WorkflowDef {
+        name,
+        version,
+        timeout_ms,
+        default_retry,
+        concurrency,
+        cancel_on: move cancel_on,
+        labels: move labels,
+        triggers: move triggers,
+        steps: move steps,
+        priority,
+    }
+}
+
+pub fn parse_step_json(raw: str) -> StepDef fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse(raw)?
+    parse_step_val(v)?
+}
+
+priv fn parse_step_val(item: dagblood.json.JsonVal) -> StepDef fails { dagblood.json.JsonError } {
+    let id = item.str_or("id", "")
+    let task = item.str_or("task", "")
+    let type_str = item.str_or("type", "normal")
+    let .Some(step_type) = StepType.parse(type_str) else {
+        fail dagblood.json.JsonError { message: "step '$id': unknown type '$type_str'" }
+    }
+    let depends_on: Vec<str> = []
+    if item.get("depends_on") is .Some(.Arr(arr)) {
+        for d in arr {
+            if d is .Str(s) { depends_on.push(s.clone()) }
+        }
+    }
+    let retries = item.i64_or("retries", 0)
+    let timeout_ms = parse_duration_field(item, "timeout")?
+    let config_json = match item.get("config") {
+        .Some(c) if !(c is .Null) => c.to_json()
+        _ => ""
+    }
+    let skip_if: Option<ParentCond> = match item.get("skip_if") {
+        .Some(sc) if sc is .Obj(_) => .Some(ParentCond {
+            step_id: sc.str_or("step_id", ""),
+            field: sc.str_or("field", ""),
+            op: sc.str_or("op", ""),
+            value_json: match sc.get("value") {
+                .Some(vv) => vv.to_json()
+                .None => "null"
+            },
+        })
+        _ => .None
+    }
+    let metadata: Vec<(str, str)> = []
+    if item.get("metadata") is .Some(.Obj(entries)) {
+        for e in entries {
+            match e.1 {
+                .Str(s) => metadata.push((e.0.clone(), s.clone()))
+                other => metadata.push((e.0.clone(), other.to_json()))
+            }
+        }
+    }
+    let retry: Option<RetryPolicy> = match item.get("retry") {
+        .Some(rv) if !(rv is .Null) => .Some(parse_retry_policy(rv)?)
+        _ => .None
+    }
+    let rate_limit: Option<RateLimit> = match item.get("rate_limit") {
+        .Some(rl) if rl is .Obj(_) => .Some(RateLimit {
+            limit: rl.i64_or("limit", 0),
+            period_ms: parse_duration_field(rl, "period")?,
+        })
+        _ => .None
+    }
+    let keyed_rate_limit: Option<KeyedRateLimit> = match item.get("keyed_rate_limit") {
+        .Some(rl) if rl is .Obj(_) => .Some(KeyedRateLimit {
+            key: rl.str_or("key", ""),
+            limit: rl.i64_or("limit", 0),
+            period_ms: parse_duration_field(rl, "period")?,
+            units: rl.i64_or("units", 1),
+        })
+        _ => .None
+    }
+    let required_capabilities: Vec<str> = []
+    if item.get("required_capabilities") is .Some(.Arr(arr)) {
+        for c in arr {
+            if c is .Str(s) { required_capabilities.push(s.clone()) }
+        }
+    }
+    let output_schema_json = match item.get("output_schema") {
+        .Some(s) if !(s is .Null) => s.to_json()
+        _ => ""
+    }
+    StepDef {
+        id,
+        task,
+        depends_on: move depends_on,
+        retries,
+        timeout_ms,
+        step_type,
+        config_json,
+        skip_if: move skip_if,
+        metadata: move metadata,
+        retry,
+        worker_group: item.str_or("worker_group", ""),
+        on_failure: item.str_or("on_failure", ""),
+        compensate: item.str_or("compensate", ""),
+        rate_limit,
+        keyed_rate_limit: move keyed_rate_limit,
+        max_task_concurrency: item.i64_or("max_task_concurrency", 0),
+        singleton: item.bool_or("singleton", false),
+        sticky: item.bool_or("sticky", false),
+        priority: item.i64_or("priority", 0),
+        required_capabilities: move required_capabilities,
+        output_schema_json,
+    }
+}
+
+/// Fluent builder for programmatic workflow construction (mirrors `dag.NewWorkflow` in Go).
+pub struct WorkflowBuilder {
+    pub wf: WorkflowDef,
+}
+
+pub fn WorkflowBuilder.new(name: str, version: str = "1.0") -> WorkflowBuilder {
+    WorkflowBuilder { wf: WorkflowDef { name: name.clone(), version: version.clone() } }
+}
+
+pub fn WorkflowBuilder.with_timeout_ms(move b: WorkflowBuilder, timeout_ms: i64) -> WorkflowBuilder {
+    b.wf.timeout_ms = timeout_ms
+    move b
+}
+
+pub fn WorkflowBuilder.with_concurrency(move b: WorkflowBuilder, max_runs: i64, max_steps: i64) -> WorkflowBuilder {
+    b.wf.concurrency = ConcurrencyLimit { max_runs, max_steps }
+    move b
+}
+
+pub fn WorkflowBuilder.add_step(move b: WorkflowBuilder, move step: StepDef) -> WorkflowBuilder {
+    b.wf.steps.push(move step)
+    move b
+}
+
+pub fn WorkflowBuilder.task(move b: WorkflowBuilder, id: str, task: str, depends_on: Vec<str> = []) -> WorkflowBuilder {
+    b.wf.steps.push(StepDef { id: id.clone(), task: task.clone(), depends_on: depends_on.clone(), step_type: .Normal })
+    move b
+}
+
+pub fn WorkflowBuilder.agent_loop(
+    move b: WorkflowBuilder,
+    id: str,
+    task: str,
+    max_iterations: i64,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = "{\"max_iterations\":$max_iterations}"
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        task: task.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .AgentLoop,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.build(move b: WorkflowBuilder) -> WorkflowDef fails { ValidationError } {
+    validate(b.wf)?
+    move b.wf
+}
+
+/// Serialize a `WorkflowDef` to canonical JSON (used by builder & API).
+pub fn WorkflowDef.to_json(wf: WorkflowDef) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"name\":")
+    out.push_str(dagblood.json.quote(wf.name))
+    out.push_str(",\"version\":")
+    out.push_str(dagblood.json.quote(wf.version))
+    if wf.timeout_ms > 0 {
+        out.push_str(",\"timeout\":")
+        out.push_str(dagblood.json.quote(dagblood.duration.format_ms(wf.timeout_ms)))
+    }
+    if wf.concurrency.max_runs > 0 || wf.concurrency.max_steps > 0 {
+        out.push_str(",\"concurrency\":{\"max_runs\":${wf.concurrency.max_runs},\"max_steps\":${wf.concurrency.max_steps}}")
+    }
+    if !wf.cancel_on.is_empty() {
+        out.push_str(",\"cancel_on\":")
+        out.push_str(dagblood.json.str_array_json(wf.cancel_on))
+    }
+    out.push_str(",\"steps\":[")
+    for i in 0..wf.steps.len() {
+        if i > 0 { out.push_byte(',') }
+        let st = wf.steps[i]
+        out.push_str("{\"id\":")
+        out.push_str(dagblood.json.quote(st.id))
+        out.push_str(",\"type\":")
+        out.push_str(dagblood.json.quote(st.step_type.as_str()))
+        if !st.task.is_empty() {
+            out.push_str(",\"task\":")
+            out.push_str(dagblood.json.quote(st.task))
+        }
+        if !st.depends_on.is_empty() {
+            out.push_str(",\"depends_on\":")
+            out.push_str(dagblood.json.str_array_json(st.depends_on))
+        }
+        if st.timeout_ms > 0 {
+            out.push_str(",\"timeout\":")
+            out.push_str(dagblood.json.quote(dagblood.duration.format_ms(st.timeout_ms)))
+        }
+        if !st.config_json.is_empty() {
+            out.push_str(",\"config\":")
+            out.push_str(st.config_json)
+        }
+        if !st.worker_group.is_empty() {
+            out.push_str(",\"worker_group\":")
+            out.push_str(dagblood.json.quote(st.worker_group))
+        }
+        if !st.on_failure.is_empty() {
+            out.push_str(",\"on_failure\":")
+            out.push_str(dagblood.json.quote(st.on_failure))
+        }
+        if !st.compensate.is_empty() {
+            out.push_str(",\"compensate\":")
+            out.push_str(dagblood.json.quote(st.compensate))
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.finish()
+}

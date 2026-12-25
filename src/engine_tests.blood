@@ -1,0 +1,129 @@
+namespace dagblood.tests
+
+test "engine normal dag skip_if retry dlq and replay" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        dagblood.store.migrate()?
+        let def = "{\"name\":\"ci\",\"version\":\"1.0\",\"steps\":[{\"id\":\"lint\",\"task\":\"ci.lint\",\"retry\":{\"max_attempts\":1,\"strategy\":\"fixed\",\"initial_delay\":\"10ms\"}},{\"id\":\"fix\",\"task\":\"ci.fix\",\"depends_on\":[\"lint\"],\"skip_if\":{\"step_id\":\"lint\",\"field\":\"issues\",\"op\":\"==\",\"value\":0}},{\"id\":\"notify\",\"task\":\"ci.notify\",\"depends_on\":[\"lint\",\"fix\"]}]}"
+        let reg = dagblood.engine.register_workflow(def, "test", 1_000)?
+        assert reg is .Ok(_)
+
+        let started = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "ci", input_json: "{\"pr\":42}" }, 1_000)?
+        let .Ok(run) = started else { assert false; return }
+
+        // First attempt fails -> retry scheduled
+        let .Some(t1) = dagblood.store.claim_next_task("w1", [], [], 5_000, 1_000)? else { assert false; return }
+        assert t1.task_name == "ci.lint"
+        assert dagblood.engine.fail_step(run.id, "lint", t1.dispatch_nonce, "transient", 1_005)? is .Ok(())
+        let _ = dagblood.engine.tick_once(1_050)?
+
+        // Stale nonce must be rejected (ADR-025 fencing)
+        let .Some(t2) = dagblood.store.claim_next_task("w1", [], [], 5_000, 1_050)? else { assert false; return }
+        assert dagblood.engine.complete_step(run.id, "lint", t1.dispatch_nonce, "{\"issues\":0}", 1_060)? is .Err(_)
+
+        // Valid completion skips `fix` via skip_if and dispatches `notify`
+        assert dagblood.engine.complete_step(run.id, "lint", t2.dispatch_nonce, "{\"issues\":0}", 1_065)? is .Ok(())
+        let fix_status = sql"SELECT status FROM step_states WHERE run_id = ${run.id} AND step_id = ${"fix"}".scalar<str>()?
+        assert fix_status == "skipped"
+
+        let .Some(t3) = dagblood.store.claim_next_task("w1", [], [], 5_000, 1_070)? else { assert false; return }
+        assert t3.task_name == "ci.notify"
+        assert dagblood.engine.complete_step(run.id, "notify", t3.dispatch_nonce, "{\"sent\":true}", 1_080)? is .Ok(())
+        let final_status = sql"SELECT status FROM runs WHERE id = ${run.id}".scalar<str>()?
+        assert final_status == "completed"
+    }
+}
+
+test "engine agent_loop checkpoint map sleep approval sub_workflow planner respond and saga" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        dagblood.store.migrate()?
+
+        // 1. Agent loop with checkpoint & durable input wait
+        let loop_wf = "{\"name\":\"loopwf\",\"steps\":[{\"id\":\"loop1\",\"task\":\"agent.step\",\"type\":\"agent_loop\",\"config\":{\"max_iterations\":2}}]}"
+        assert dagblood.engine.register_workflow(loop_wf, "test", 2_000)? is .Ok(_)
+        let .Ok(lrun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "loopwf" }, 2_000)? else { assert false; return }
+        let .Some(lt1) = dagblood.store.claim_next_task("w1", [], [], 5_000, 2_000)? else { assert false; return }
+        assert dagblood.engine.continue_agent_loop(lrun.id, "loop1", lt1.dispatch_nonce, "{\"step\":1}", .Some("ckpt-v1"), 0, 0, true, 2_010)? is .Ok(())
+        assert dagblood.engine.send_agent_input(lrun.id, "loop1", "{\"msg\":\"go\"}", 2_020)? is .Ok(())
+        let .Some(lt2) = dagblood.store.claim_next_task("w1", [], [], 5_000, 2_020)? else { assert false; return }
+        assert lt2.iteration == 1
+        assert dagblood.engine.continue_agent_loop(lrun.id, "loop1", lt2.dispatch_nonce, "{\"done\":true}", .Some("ckpt-v2"), 0, 0, false, 2_030)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${lrun.id}".scalar<str>()? == "completed"
+
+        // 2. Map fan-out/fan-in
+        let map_wf = "{\"name\":\"mapwf\",\"steps\":[{\"id\":\"fan\",\"task\":\"item.proc\",\"type\":\"map\",\"config\":{\"items_path\":\"items\"}}]}"
+        assert dagblood.engine.register_workflow(map_wf, "test", 3_000)? is .Ok(_)
+        let .Ok(mrun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "mapwf", input_json: "{\"items\":[1,2]}" }, 3_000)? else { assert false; return }
+        let .Some(mt1) = dagblood.store.claim_next_task("w1", [], [], 5_000, 3_000)? else { assert false; return }
+        let .Some(mt2) = dagblood.store.claim_next_task("w1", [], [], 5_000, 3_000)? else { assert false; return }
+        assert dagblood.engine.complete_step(mrun.id, mt1.step_id, mt1.dispatch_nonce, "{\"ok\":1}", 3_010)? is .Ok(())
+        assert dagblood.engine.complete_step(mrun.id, mt2.step_id, mt2.dispatch_nonce, "{\"ok\":2}", 3_010)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${mrun.id}".scalar<str>()? == "completed"
+
+        // 3. Sleep + Approval + SubWorkflow + Respond
+        let child_wf = "{\"name\":\"childwf\",\"steps\":[{\"id\":\"c1\",\"task\":\"c.work\"}]}"
+        assert dagblood.engine.register_workflow(child_wf, "test", 4_000)? is .Ok(_)
+        let complex_wf = "{\"name\":\"compwf\",\"steps\":[{\"id\":\"nap\",\"type\":\"sleep\",\"config\":{\"duration\":\"50ms\"}},{\"id\":\"gate\",\"type\":\"approval\",\"depends_on\":[\"nap\"],\"config\":{\"subject\":\"Deploy?\"}},{\"id\":\"sub\",\"type\":\"sub_workflow\",\"depends_on\":[\"gate\"],\"config\":{\"workflow\":\"childwf\"}},{\"id\":\"reply\",\"type\":\"respond\",\"depends_on\":[\"sub\"],\"config\":{\"status\":201,\"body\":{\"ok\":true}}}]}"
+        assert dagblood.engine.register_workflow(complex_wf, "test", 4_000)? is .Ok(_)
+        let .Ok(crun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "compwf" }, 4_000)? else { assert false; return }
+        let _ = dagblood.engine.tick_once(4_100)?
+        let tok = sql"SELECT approval_token FROM step_states WHERE run_id = ${crun.id} AND step_id = ${"gate"}".scalar<str>()?
+        assert !tok.is_empty()
+        assert dagblood.engine.resolve_approval(crun.id, "gate", "approve", "wrong", "op", 4_110)? is .Err(_)
+        assert dagblood.engine.resolve_approval(crun.id, "gate", "approve", tok, "op", 4_120)? is .Ok(())
+        // Single-use token check
+        assert dagblood.engine.resolve_approval(crun.id, "gate", "approve", tok, "op", 4_125)? is .Err(_)
+        let .Some(ct) = dagblood.store.claim_next_task("w1", ["c.work"], [], 5_000, 4_130)? else { assert false; return }
+        assert dagblood.engine.complete_step(ct.run_id, ct.step_id, ct.dispatch_nonce, "{\"child\":\"done\"}", 4_140)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${crun.id}".scalar<str>()? == "completed"
+        assert sql"SELECT status_code FROM http_responses WHERE run_id = ${crun.id}".scalar<i64>()? == 201
+
+        // 4. Planner dynamic materialization
+        let plan_wf = "{\"name\":\"planwf\",\"steps\":[{\"id\":\"p\",\"task\":\"plan.gen\",\"type\":\"planner\"}]}"
+        assert dagblood.engine.register_workflow(plan_wf, "test", 5_000)? is .Ok(_)
+        let .Ok(prun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "planwf" }, 5_000)? else { assert false; return }
+        let .Some(pt) = dagblood.store.claim_next_task("w1", ["plan.gen"], [], 5_000, 5_000)? else { assert false; return }
+        assert dagblood.engine.complete_step(prun.id, "p", pt.dispatch_nonce, "{\"steps\":[{\"id\":\"dyn1\",\"task\":\"dyn.run\"}]}", 5_010)? is .Ok(())
+        let .Some(dt) = dagblood.store.claim_next_task("w1", ["dyn.run"], [], 5_000, 5_020)? else { assert false; return }
+        assert dagblood.engine.complete_step(prun.id, "dyn1", dt.dispatch_nonce, "{\"dyn\":true}", 5_030)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${prun.id}".scalar<str>()? == "completed"
+
+        // 5. Saga compensation + DLQ replay
+        let saga_wf = "{\"name\":\"sagawf\",\"steps\":[{\"id\":\"charge\",\"task\":\"pay.charge\",\"compensate\":\"refund\"},{\"id\":\"ship\",\"task\":\"pay.ship\",\"depends_on\":[\"charge\"]},{\"id\":\"refund\",\"task\":\"pay.refund\"}]}"
+        assert dagblood.engine.register_workflow(saga_wf, "test", 6_000)? is .Ok(_)
+        let .Ok(srun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "sagawf" }, 6_000)? else { assert false; return }
+        let .Some(st1) = dagblood.store.claim_next_task("w1", ["pay.charge"], [], 5_000, 6_000)? else { assert false; return }
+        assert dagblood.engine.complete_step(srun.id, "charge", st1.dispatch_nonce, "{\"tx\":\"1\"}", 6_010)? is .Ok(())
+        let .Some(st2) = dagblood.store.claim_next_task("w1", ["pay.ship"], [], 5_000, 6_020)? else { assert false; return }
+        assert dagblood.engine.fail_step(srun.id, "ship", st2.dispatch_nonce, "out of stock", 6_030)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${srun.id}".scalar<str>()? == "compensating"
+        let .Some(st3) = dagblood.store.claim_next_task("w1", ["pay.refund"], [], 5_000, 6_040)? else { assert false; return }
+        assert dagblood.engine.complete_step(srun.id, "refund", st3.dispatch_nonce, "{\"refunded\":true}", 6_050)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${srun.id}".scalar<str>()? == "compensated"
+        assert dagblood.store.count_table("dlq")? >= 1
+    }
+}
+
+test "engine wait_for_event cancel_on and controlplane deny-by-default" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        dagblood.store.migrate()?
+        let wf = "{\"name\":\"sigwf\",\"cancel_on\":[\"abort\"],\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signal\":\"go\"}}]}"
+        assert dagblood.engine.register_workflow(wf, "test", 1_000)? is .Ok(_)
+        let .Ok(r1) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "sigwf" }, 1_000)? else { assert false; return }
+        assert dagblood.engine.send_signal(r1.id, "go", "{\"ok\":true}", 1_010)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${r1.id}".scalar<str>()? == "completed"
+
+        let .Ok(r2) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "sigwf" }, 1_020)? else { assert false; return }
+        assert dagblood.engine.send_signal(r2.id, "abort", "{}", 1_030)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${r2.id}".scalar<str>()? == "cancelled"
+
+        // ControlPlane deny-by-default
+        let cp_wf = "{\"name\":\"cpwf\",\"steps\":[{\"id\":\"denied\",\"task\":\"a.b\"},{\"id\":\"ok\",\"task\":\"a.c\",\"depends_on\":[\"denied\"],\"required_capabilities\":[\"control-plane\"]}]}"
+        assert dagblood.engine.register_workflow(cp_wf, "test", 2_000)? is .Ok(_)
+        let .Ok(r3) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "cpwf" }, 2_000)? else { assert false; return }
+        let .Some(t1) = dagblood.store.claim_next_task("w1", [], [], 5_000, 2_000)? else { assert false; return }
+        assert dagblood.engine.controlplane_spawn_run(r3.id, "denied", t1.dispatch_nonce, "sigwf", "{}", 2_010)? is .Err(_)
+        assert dagblood.engine.complete_step(r3.id, "denied", t1.dispatch_nonce, "{}", 2_020)? is .Ok(())
+        let .Some(t2) = dagblood.store.claim_next_task("w1", [], [], 5_000, 2_030)? else { assert false; return }
+        assert dagblood.engine.controlplane_spawn_run(r3.id, "ok", t2.dispatch_nonce, "sigwf", "{}", 2_040)? is .Ok(_)
+    }
+}

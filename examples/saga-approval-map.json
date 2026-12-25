@@ -1,0 +1,41 @@
+{
+  "name": "saga-approval-map",
+  "version": "1.0.0",
+  "steps": [
+    {
+      "id": "reserve",
+      "task": "inventory.reserve",
+      "compensate": "release-inventory"
+    },
+    {
+      "id": "batch-charge",
+      "task": "payments.charge-item",
+      "type": "map",
+      "depends_on": ["reserve"],
+      "config": {
+        "items_path": "input.items"
+      }
+    },
+    {
+      "id": "cool-down",
+      "type": "sleep",
+      "depends_on": ["batch-charge"],
+      "config": {
+        "duration": "1s"
+      }
+    },
+    {
+      "id": "approve-ship",
+      "type": "approval",
+      "depends_on": ["cool-down"],
+      "config": {
+        "subject": "Release shipment?",
+        "timeout": "24h"
+      }
+    },
+    {
+      "id": "release-inventory",
+      "task": "inventory.release"
+    }
+  ]
+}

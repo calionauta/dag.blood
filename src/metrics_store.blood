@@ -1,0 +1,49 @@
+namespace dagblood.metrics
+
+/// Export live Prometheus `0.0.4` text metrics derived directly from SQLite state
+/// using Blood's pure-Blood `pkg/metrics` `Registry` (zero drift, always accurate across restarts).
+pub fn export_prometheus() -> str needs { sql.Db } fails { sql.Error } {
+    let reg = metrics.Registry.new()
+    defer reg.close()
+
+    let wf_total = sql"SELECT count(*) FROM workflow_defs".scalar<i64>()?
+    let runs_total = sql"SELECT count(*) FROM runs".scalar<i64>()?
+    let runs_running = sql"SELECT count(*) FROM runs WHERE status = ${"running"}".scalar<i64>()?
+    let runs_completed = sql"SELECT count(*) FROM runs WHERE status = ${"completed"}".scalar<i64>()?
+    let runs_failed = sql"SELECT count(*) FROM runs WHERE status IN (${"failed"}, ${"compensate_failed"})".scalar<i64>()?
+    let runs_cancelled = sql"SELECT count(*) FROM runs WHERE status = ${"cancelled"}".scalar<i64>()?
+    let queue_pending = sql"SELECT count(*) FROM task_queue WHERE status = ${"pending"}".scalar<i64>()?
+    let queue_claimed = sql"SELECT count(*) FROM task_queue WHERE status = ${"claimed"}".scalar<i64>()?
+    let timers_pending = sql"SELECT count(*) FROM timers WHERE fired = 0".scalar<i64>()?
+    let dlq_depth = sql"SELECT count(*) FROM dlq WHERE discarded_at_ms = 0 AND replayed_at_ms = 0".scalar<i64>()?
+    let triggers_active = sql"SELECT count(*) FROM triggers WHERE enabled = 1".scalar<i64>()?
+    let workers_online = sql"SELECT count(*) FROM workers".scalar<i64>()?
+    let events_total = sql"SELECT count(*) FROM events".scalar<i64>()?
+
+    set_gauge(reg, "dagblood_workflows_total", "Registered workflow definitions", wf_total)
+    set_gauge(reg, "dagblood_runs_total", "Total workflow runs", runs_total)
+    set_gauge(reg, "dagblood_runs_running", "Currently running workflow runs", runs_running)
+    set_gauge(reg, "dagblood_runs_completed", "Completed workflow runs", runs_completed)
+    set_gauge(reg, "dagblood_runs_failed", "Failed workflow runs", runs_failed)
+    set_gauge(reg, "dagblood_runs_cancelled", "Cancelled workflow runs", runs_cancelled)
+    set_gauge(reg, "dagblood_task_queue_pending", "Pending tasks waiting for workers", queue_pending)
+    set_gauge(reg, "dagblood_task_queue_claimed", "Claimed tasks currently leased by workers", queue_claimed)
+    set_gauge(reg, "dagblood_timers_pending", "Pending durable timers", timers_pending)
+    set_gauge(reg, "dagblood_dlq_depth", "Active dead-letter queue entries", dlq_depth)
+    set_gauge(reg, "dagblood_triggers_enabled", "Enabled triggers", triggers_active)
+    set_gauge(reg, "dagblood_workers_registered", "Registered workers", workers_online)
+    set_gauge(reg, "dagblood_events_total", "Immutable event log entries", events_total)
+
+    reg.export_prometheus()
+}
+
+priv fn set_gauge(reg: metrics.Registry, name: str, help: str, val: i64) {
+    let g_opt: Option<metrics.Gauge> = try reg.gauge(name, help)
+    match g_opt {
+        .Some(g) => {
+            g.set(val)
+            g.close()
+        }
+        .None => ()
+    }
+}

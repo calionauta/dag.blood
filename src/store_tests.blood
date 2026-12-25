@@ -1,0 +1,31 @@
+namespace dagblood.tests
+
+test "sqlite schema migrate events leases and task queue" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        dagblood.store.migrate()?
+        assert dagblood.store.count_table("runs")? == 0
+
+        dagblood.store.append_event("r1", "s1", "step.dispatched", 1, 0, "{\"ok\":true}", 1_000)?
+        assert dagblood.store.count_table("events")? == 1
+
+        // Lease exclusivity and expiry
+        assert dagblood.store.acquire_lease("singleton:s1", "w1", 5_000, 1_000)?
+        assert !dagblood.store.acquire_lease("singleton:s1", "w2", 5_000, 2_000)?
+        assert dagblood.store.acquire_lease("singleton:s1", "w2", 5_000, 7_000)?
+        dagblood.store.release_lease("singleton:s1", "w2")?
+        assert dagblood.store.acquire_lease("singleton:s1", "w3", 5_000, 7_001)?
+
+        // Rate limit sliding window
+        assert dagblood.store.rate_limit_allow("task:llm", 2, 1_000, 1, 10_000)?
+        assert dagblood.store.rate_limit_allow("task:llm", 2, 1_000, 1, 10_100)?
+        assert !dagblood.store.rate_limit_allow("task:llm", 2, 1_000, 1, 10_200)?
+        assert dagblood.store.rate_limit_allow("task:llm", 2, 1_000, 1, 11_100)?
+
+        // Queue claim + heartbeat
+        let _ = sql"INSERT INTO task_queue (run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms) VALUES (${"r1"}, ${"s1"}, ${"echo"}, ${"g1"}, ${""}, 10, 1, 0, ${"n1"}, ${"{}"}, ${"pending"}, ${""}, 0, 0, 1000, 1000)".exec()?
+        assert dagblood.store.claim_next_task("w1", ["echo"], ["other"], 5_000, 1_500)?.is_none()
+        let claimed = dagblood.store.claim_next_task("w1", ["echo"], ["g1"], 5_000, 1_500)?
+        assert claimed is .Some(row) && row.claimed_by == "w1"
+        assert dagblood.store.heartbeat_task(1, "w1", 10_000, 2_000)?
+    }
+}

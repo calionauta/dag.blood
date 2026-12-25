@@ -1,0 +1,139 @@
+namespace dagblood.subject
+
+/// Check whether a NATS-style subject pattern is syntactically valid.
+/// Tokens are separated by `.`; `*` matches one token; `>` matches one or more
+/// trailing tokens and may only appear as the last token.
+pub fn is_valid_pattern(pattern: str) -> bool {
+    if pattern.is_empty() || pattern.contains(" ") || pattern.contains("\t") {
+        return false
+    }
+    let tokens = pattern.split(".")
+    let n = tokens.len()
+    if n == 0 {
+        return false
+    }
+    for i in 0..n {
+        let tok = tokens[i]
+        if tok.is_empty() {
+            return false
+        }
+        if tok == ">" && i + 1 != n {
+            return false
+        }
+        if tok.len() > 1 && (tok.contains("*") || tok.contains(">")) {
+            return false
+        }
+    }
+    true
+}
+
+/// Check whether a concrete subject (no wildcards) is valid.
+pub fn is_valid_subject(subject: str) -> bool {
+    if subject.is_empty() || subject.contains(" ") || subject.contains("\t") {
+        return false
+    }
+    if subject.contains("*") || subject.contains(">") {
+        return false
+    }
+    let tokens = subject.split(".")
+    if tokens.is_empty() {
+        return false
+    }
+    for tok in tokens {
+        if tok.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+/// Match a concrete subject against a NATS-compatible wildcard pattern.
+/// Supports `*` (single token) and `>` (one or more trailing tokens).
+pub fn matches(pattern: str, subject: str) -> bool {
+    if !is_valid_pattern(pattern) || !is_valid_subject(subject) {
+        return false
+    }
+    let pt = pattern.split(".")
+    let st = subject.split(".")
+    let pn = pt.len()
+    let sn = st.len()
+    loop (i: u64 = 0) {
+        if i >= pn {
+            break i == sn
+        }
+        let p = pt[i]
+        if p == ">" {
+            break i < sn
+        }
+        if i >= sn {
+            break false
+        }
+        if p != "*" && p != st[i] {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+/// Validate a task name per dagnats rules: non-empty, ASCII letters, digits,
+/// `_`, `-`, and `.`, with no leading, trailing, or doubled dots.
+pub fn is_valid_task_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false
+    }
+    let n = name.len()
+    if name.byte(0) == '.' || name.byte(n - 1) == '.' {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+            let ok = (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '_'
+                || b == '-'
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Validate a worker group name per dagnats rules: task charset without dots.
+pub fn is_valid_worker_group(group: str) -> bool {
+    if group.is_empty() {
+        return true
+    }
+    if group.len() > 64 || group.contains(".") {
+        return false
+    }
+    is_valid_task_name(group)
+}
+
+/// Validate a label key: `[a-z0-9_.-]+`, max 64 bytes.
+pub fn is_valid_label_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 64 {
+        return false
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '.'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}

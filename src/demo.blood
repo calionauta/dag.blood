@@ -1,0 +1,108 @@
+namespace dagblood.demo
+
+/// Embedded worker layer demonstrating every dagblood step type in one zero-config run.
+layer DemoWorker: dagblood.worker.TaskHandler {
+    fn handle(task_name: str, ctx: dagblood.worker.TaskContext) -> dagblood.worker.TaskOutcome {
+        match task_name {
+            "ci.lint" => {
+                if ctx.attempt == 1 {
+                    .Fail { error: "transient linter glitch (attempt 1)" }
+                } else {
+                    .Complete { output_json: "{\"issues\":0,\"status\":\"clean\"}" }
+                }
+            }
+            "ci.autofix" => .Complete { output_json: "{\"fixed\":true}" }
+            "agent.review" => {
+                if ctx.iteration == 0 {
+                    .Continue {
+                        output_json: "{\"note\":\"iter 0: found style nit\"}",
+                        state: .Some("iter-1-state"),
+                    }
+                } else {
+                    .Complete { output_json: "{\"verdict\":\"LGTM\",\"state\":${dagblood.json.quote(ctx.checkpoint_data)}}" }
+                }
+            }
+            "item.process" => .Complete { output_json: "{\"processed\":${ctx.input_json}}" }
+            "plan.generate" => .Complete {
+                output_json: "{\"steps\":[{\"id\":\"dyn-summary\",\"task\":\"summary.publish\"}]}"
+            }
+            "summary.publish" => .Complete { output_json: "{\"published\":true}" }
+            "child.verify" => .Complete { output_json: "{\"verified\":true}" }
+            "pay.charge" => .Complete { output_json: "{\"tx_id\":\"tx_99\"}" }
+            "pay.ship" => .Fail { error: "warehouse out of stock" }
+            "pay.refund" => .Complete { output_json: "{\"refunded\":true}" }
+            _ => .Complete { output_json: "{\"ok\":true,\"task\":${dagblood.json.quote(task_name)}}" }
+        }
+    }
+}
+
+/// Run the full zero-config dagblood showcase in-memory over pure-Blood SQLite.
+pub fn run_demo() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Memory, DemoWorker } {
+        dagblood.store.migrate()?
+        let t0 = dagblood.store.now_ms()
+        let wcfg = dagblood.worker.WorkerConfig { worker_id: "demo-embedded-worker" }
+
+        std.sys.Stdio.write_out("=== dagblood showcase (Blood + pure-Blood SQLite) ===\n\n")?
+
+        // 1. Sub-workflow target
+        let _ = dagblood.engine.register_workflow("{\"name\":\"verify-sub\",\"steps\":[{\"id\":\"v\",\"task\":\"child.verify\"}]}", "demo", t0)?
+
+        // 2. Main pipeline: retry + skip_if + agent_loop + map + sleep + approval + sub_workflow + planner + respond
+        let main_wf = "{\"name\":\"code-review-showcase\",\"version\":\"1.0\",\"steps\":[{\"id\":\"lint\",\"task\":\"ci.lint\",\"retry\":{\"max_attempts\":2,\"strategy\":\"exponential\",\"initial_delay\":\"50ms\",\"max_delay\":\"200ms\",\"multiplier\":2.0}},{\"id\":\"autofix\",\"task\":\"ci.autofix\",\"depends_on\":[\"lint\"],\"skip_if\":{\"step_id\":\"lint\",\"field\":\"issues\",\"op\":\"==\",\"value\":0}},{\"id\":\"review\",\"task\":\"agent.review\",\"type\":\"agent_loop\",\"depends_on\":[\"lint\"],\"config\":{\"max_iterations\":3}},{\"id\":\"fanout\",\"task\":\"item.process\",\"type\":\"map\",\"config\":{\"items_path\":\"files\"}},{\"id\":\"nap\",\"type\":\"sleep\",\"depends_on\":[\"review\"],\"config\":{\"duration\":\"50ms\"}},{\"id\":\"gate\",\"type\":\"approval\",\"depends_on\":[\"nap\"],\"config\":{\"subject\":\"Ship release?\"}},{\"id\":\"verify\",\"type\":\"sub_workflow\",\"depends_on\":[\"gate\",\"fanout\"],\"config\":{\"workflow\":\"verify-sub\"}},{\"id\":\"plan\",\"task\":\"plan.generate\",\"type\":\"planner\",\"depends_on\":[\"verify\"]},{\"id\":\"reply\",\"type\":\"respond\",\"depends_on\":[\"plan\"],\"config\":{\"status\":200,\"body\":{\"status\":\"shipped\"}}}]}"
+        let _ = dagblood.engine.register_workflow(main_wf, "demo", t0)?
+
+        // 3. Downstream run_terminal trigger
+        let _ = dagblood.engine.register_workflow("{\"name\":\"audit-downstream\",\"steps\":[{\"id\":\"notify\",\"task\":\"notify.slack\"}]}", "demo", t0)?
+        let _ = dagblood.trigger.create_trigger(dagblood.trigger.CreateTriggerRequest {
+            id: "on-ship",
+            workflow_name: "audit-downstream",
+            kind: "run_terminal",
+            config_json: "{\"source_workflow\":\"code-review-showcase\",\"status\":\"completed\"}",
+        }, "demo", t0)?
+
+        // 4. Start main run
+        let started = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+            workflow_name: "code-review-showcase",
+            input_json: "{\"files\":[\"src/api.blood\",\"src/engine.blood\"]}",
+            actor: "demo",
+        }, t0)?
+        let .Ok(run) = started else {
+            std.sys.Stdio.write_out("failed to start demo run\n")?
+            return
+        }
+        std.sys.Stdio.write_out("[1/4] Started run: ${run.id}\n")?
+
+        // Drain until approval gate blocks
+        let _ = dagblood.worker.drain_all(wcfg, 50, t0, 50)?
+        let tok = sql"SELECT approval_token FROM step_states WHERE run_id = ${run.id} AND step_id = ${"gate"}".scalar<str>()?
+        std.sys.Stdio.write_out("[2/4] Approval gate reached — auto-approving with single-use 256-bit token\n")?
+        let _ = dagblood.engine.resolve_approval(run.id, "gate", "approve", tok, "demo-operator", t0 + 500)?
+
+        // Finish main run + downstream trigger run
+        let _ = dagblood.worker.drain_all(wcfg, 50, t0 + 600, 50)?
+        let final_status = sql"SELECT status FROM runs WHERE id = ${run.id}".scalar<str>()?
+        let autofix_st = sql"SELECT status FROM step_states WHERE run_id = ${run.id} AND step_id = ${"autofix"}".scalar<str>()?
+        let http_st = sql"SELECT status_code FROM http_responses WHERE run_id = ${run.id}".scalar<i64>()?
+        let down_st = sql"SELECT status FROM runs WHERE workflow_name = ${"audit-downstream"}".scalar<str>()?
+        std.sys.Stdio.write_out("      main status=${final_status}, autofix=${autofix_st} (skip_if), respond HTTP=${http_st}, downstream=${down_st}\n")?
+
+        // 5. Saga compensation + DLQ
+        let saga_wf = "{\"name\":\"order-saga\",\"steps\":[{\"id\":\"charge\",\"task\":\"pay.charge\",\"compensate\":\"refund\"},{\"id\":\"ship\",\"task\":\"pay.ship\",\"depends_on\":[\"charge\"]},{\"id\":\"refund\",\"task\":\"pay.refund\"}]}"
+        let _ = dagblood.engine.register_workflow(saga_wf, "demo", t0 + 1_000)?
+        let s_res = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "order-saga", actor: "demo" }, t0 + 1_000)?
+        let .Ok(srun) = s_res else { return }
+        let _ = dagblood.worker.drain_all(wcfg, 30, t0 + 1_000, 50)?
+        let s_status = sql"SELECT status FROM runs WHERE id = ${srun.id}".scalar<str>()?
+        let dlq_n = dagblood.store.count_table("dlq")?
+        std.sys.Stdio.write_out("[3/4] Saga run ${srun.id} status=${s_status} (dlq_entries=${dlq_n})\n")?
+
+        // 6. Summary stats
+        let ev_n = dagblood.store.count_table("events")?
+        let wf_n = dagblood.store.count_table("workflow_defs")?
+        let run_n = dagblood.store.count_table("runs")?
+        let trg_n = dagblood.store.count_table("triggers")?
+        std.sys.Stdio.write_out("[4/4] Totals: workflows=${wf_n}, runs=${run_n}, events=${ev_n}, triggers=${trg_n}, dlq=${dlq_n}\n")?
+        std.sys.Stdio.write_out("Demo completed successfully!\n")?
+    }
+}

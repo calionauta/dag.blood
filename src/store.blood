@@ -1,0 +1,446 @@
+namespace dagblood.store
+
+@derive(sql.Row)
+pub struct WorkflowRow {
+    pub name: str,
+    pub version: str,
+    pub def_hash: str,
+    pub def_json: str,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct RunRow {
+    pub id: str,
+    pub workflow_name: str,
+    pub workflow_version: str,
+    pub def_hash: str,
+    pub status: str,
+    pub input_json: str,
+    pub output_json: str,
+    pub error_text: str,
+    pub labels_json: str,
+    pub parent_run_id: str,
+    pub parent_step_id: str,
+    pub trigger_id: str,
+    pub trigger_depth: i64,
+    pub priority: i64,
+    pub idempotency_key: str,
+    pub run_at_ms: i64,
+    pub timeout_ms: i64,
+    pub deadline_ms: i64,
+    pub created_at_ms: i64,
+    pub started_at_ms: i64,
+    pub completed_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct StepStateRow {
+    pub run_id: str,
+    pub step_id: str,
+    pub step_type: str,
+    pub task_name: str,
+    pub status: str,
+    pub attempt: i64,
+    pub iteration: i64,
+    pub max_attempts: i64,
+    pub worker_group: str,
+    pub worker_id: str,
+    pub dispatch_nonce: str,
+    pub input_json: str,
+    pub output_json: str,
+    pub error_text: str,
+    pub checkpoint_data: str,
+    pub dynamic_parent_id: str,
+    pub map_index: i64,
+    pub approval_token: str,
+    pub waiting_for_input: i64,
+    pub dynamic_def_json: str,
+    pub created_at_ms: i64,
+    pub started_at_ms: i64,
+    pub completed_at_ms: i64,
+    pub deadline_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct EventRow {
+    pub seq: i64,
+    pub run_id: str,
+    pub step_id: str,
+    pub event_type: str,
+    pub attempt: i64,
+    pub iteration: i64,
+    pub payload_json: str,
+    pub trace_parent: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct TaskRow {
+    pub id: i64,
+    pub run_id: str,
+    pub step_id: str,
+    pub task_name: str,
+    pub worker_group: str,
+    pub sticky_worker_id: str,
+    pub priority: i64,
+    pub attempt: i64,
+    pub iteration: i64,
+    pub dispatch_nonce: str,
+    pub payload_json: str,
+    pub status: str,
+    pub claimed_by: str,
+    pub claimed_at_ms: i64,
+    pub lease_expires_ms: i64,
+    pub visible_at_ms: i64,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct TimerRow {
+    pub id: i64,
+    pub kind: str,
+    pub run_id: str,
+    pub step_id: str,
+    pub attempt: i64,
+    pub iteration: i64,
+    pub fire_at_ms: i64,
+    pub payload_json: str,
+    pub fired: i64,
+}
+
+@derive(sql.Row)
+pub struct SignalRow {
+    pub id: i64,
+    pub run_id: str,
+    pub name: str,
+    pub payload_json: str,
+    pub consumed_by_step: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct AgentInputRow {
+    pub id: i64,
+    pub run_id: str,
+    pub step_id: str,
+    pub payload_json: str,
+    pub consumed_at_ms: i64,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct TriggerRow {
+    pub id: str,
+    pub workflow_name: str,
+    pub kind: str,
+    pub config_json: str,
+    pub enabled: i64,
+    pub last_fired_ms: i64,
+    pub next_fire_ms: i64,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct TriggerHistoryRow {
+    pub id: i64,
+    pub trigger_id: str,
+    pub run_id: str,
+    pub status: str,
+    pub payload_json: str,
+    pub fired_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct HttpResponseRow {
+    pub run_id: str,
+    pub status_code: i64,
+    pub content_type: str,
+    pub headers_json: str,
+    pub body_text: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct HttpIdempotencyRow {
+    pub idem_key: str,
+    pub run_id: str,
+    pub status_code: i64,
+    pub content_type: str,
+    pub headers_json: str,
+    pub body_text: str,
+    pub expires_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct DlqRow {
+    pub seq: i64,
+    pub run_id: str,
+    pub step_id: str,
+    pub task_name: str,
+    pub error_text: str,
+    pub payload_json: str,
+    pub discarded_at_ms: i64,
+    pub soft_discarded_at_ms: i64,
+    pub replayed_at_ms: i64,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct TaskLogRow {
+    pub id: i64,
+    pub run_id: str,
+    pub step_id: str,
+    pub attempt: i64,
+    pub stream: str,
+    pub line: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct WorkerRow {
+    pub worker_id: str,
+    pub groups_json: str,
+    pub tasks_json: str,
+    pub last_heartbeat_ms: i64,
+    pub active_tasks: i64,
+    pub status: str,
+}
+
+@derive(sql.Row)
+pub struct LeaseRow {
+    pub lease_key: str,
+    pub holder_id: str,
+    pub expires_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct AuditRow {
+    pub id: i64,
+    pub actor: str,
+    pub action: str,
+    pub target_type: str,
+    pub target_id: str,
+    pub details_json: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct WorkerTokenRow {
+    pub token_hash: str,
+    pub name: str,
+    pub scopes_json: str,
+    pub created_at_ms: i64,
+    pub revoked_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct SubjectEventRow {
+    pub id: i64,
+    pub subject: str,
+    pub payload_json: str,
+    pub created_at_ms: i64,
+}
+
+/// Read the current wall-clock UTC time in Unix epoch milliseconds.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000
+}
+
+/// Generate a random 128-bit hex token (falls back to monotonic/uuid entropy).
+pub fn gen_id(prefix: str) -> str needs { std.sys.Random } {
+    let u = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+    if prefix.is_empty() {
+        u.text()
+    } else {
+        "${prefix}_${u.text()}"
+    }
+}
+
+/// Generate a 256-bit cryptographically random lowercase hex token (64 chars).
+pub fn gen_secret_token() -> str needs { std.sys.Random } {
+    let u1 = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+    let u2 = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+    let combined = "${u1.text()}${u2.text()}"
+    let raw = std.bytes.of_str(combined)
+    let digest = std.hash.blake3(raw.view_of())
+    dagblood.html.to_hex(digest)
+}
+
+/// Hash a worker token with BLAKE3 for storage (never store plaintext tokens).
+pub fn hash_token(raw_token: str) -> str {
+    let raw = std.bytes.of_str(raw_token)
+    let digest = std.hash.blake3(raw.view_of())
+    dagblood.html.to_hex(digest)
+}
+
+/// Append an immutable event to the event-sourced `events` log.
+pub fn append_event(
+    run_id: str,
+    step_id: str,
+    event_type: str,
+    attempt: i64,
+    iteration: i64,
+    payload_json: str,
+    created_at_ms: i64,
+    trace_parent: str = "",
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO events (run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms) VALUES ($run_id, $step_id, $event_type, $attempt, $iteration, $payload_json, $trace_parent, $created_at_ms)".exec()?
+}
+
+/// Append an operator or control-plane action to `audit_log`.
+pub fn record_audit(
+    actor: str,
+    action: str,
+    target_type: str,
+    target_id: str,
+    details_json: str,
+    created_at_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO audit_log (actor, action, target_type, target_id, details_json, created_at_ms) VALUES ($actor, $action, $target_type, $target_id, $details_json, $created_at_ms)".exec()?
+}
+
+/// Acquire or renew an exclusive coordination lease atomically.
+pub fn acquire_lease(
+    lease_key: str,
+    holder_id: str,
+    ttl_ms: i64,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let expires = now_ms + ttl_ms
+    let existing = sql"SELECT lease_key, holder_id, expires_at_ms FROM leases WHERE lease_key = $lease_key".query_opt<LeaseRow>()?
+    match existing {
+        .None => {
+            let n = try {
+                sql"INSERT INTO leases (lease_key, holder_id, expires_at_ms) VALUES ($lease_key, $holder_id, $expires)".exec()?
+            } catch {
+                _ => return false
+            }
+            n > 0
+        }
+        .Some(row) => {
+            if row.holder_id == holder_id || row.expires_at_ms <= now_ms {
+                let n = sql"UPDATE leases SET holder_id = $holder_id, expires_at_ms = $expires WHERE lease_key = $lease_key AND (holder_id = $holder_id OR expires_at_ms <= $now_ms)".exec()?
+                n > 0
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Release a lease only if held by `holder_id`.
+pub fn release_lease(lease_key: str, holder_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM leases WHERE lease_key = $lease_key AND holder_id = $holder_id".exec()?
+}
+
+/// Check and record a sliding-window rate limit hit in SQLite (returns true if allowed).
+pub fn rate_limit_allow(
+    bucket_key: str,
+    limit: i64,
+    period_ms: i64,
+    units: i64,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let window_start = now_ms - period_ms
+    let _ = sql"DELETE FROM rate_limit_hits WHERE bucket_key = $bucket_key AND hit_at_ms <= $window_start".exec()?
+    let used = sql"SELECT count(*) FROM rate_limit_hits WHERE bucket_key = $bucket_key".scalar<i64>()?
+    if used + units > limit {
+        return false
+    }
+    let i: i64 = 0
+    while i < units {
+        let _ = sql"INSERT INTO rate_limit_hits (bucket_key, hit_at_ms) VALUES ($bucket_key, $now_ms)".exec()?
+        i += 1
+    }
+    true
+}
+
+/// Upsert a worker heartbeat record.
+pub fn upsert_worker(
+    worker_id: str,
+    groups_json: str,
+    tasks_json: str,
+    active_tasks: i64,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let exists = sql"SELECT worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status FROM workers WHERE worker_id = $worker_id".query_opt<WorkerRow>()?
+    match exists {
+        .None => {
+            let _ = sql"INSERT INTO workers (worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status) VALUES ($worker_id, $groups_json, $tasks_json, $now_ms, $active_tasks, ${"online"})".exec()?
+        }
+        .Some(_) => {
+            let _ = sql"UPDATE workers SET groups_json = $groups_json, tasks_json = $tasks_json, last_heartbeat_ms = $now_ms, active_tasks = $active_tasks, status = ${"online"} WHERE worker_id = $worker_id".exec()?
+        }
+    }
+}
+
+priv fn list_contains(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Claim the highest-priority ready task matching the worker's task names and groups.
+pub fn claim_next_task(
+    worker_id: str,
+    task_names: Vec<str>,
+    worker_groups: Vec<str>,
+    lease_ms: i64,
+    now_ms: i64,
+) -> Option<TaskRow> needs { sql.Db } fails { sql.Error } {
+    let candidates = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = ${"pending"} AND visible_at_ms <= $now_ms ORDER BY priority DESC, id ASC LIMIT 64".query_as<TaskRow>()?
+    for row in candidates {
+        let task_ok = task_names.is_empty() || list_contains(task_names, row.task_name)
+        let group_ok = row.worker_group.is_empty() || list_contains(worker_groups, row.worker_group)
+        let sticky_ok = row.sticky_worker_id.is_empty() || row.sticky_worker_id == worker_id
+        if task_ok && group_ok && sticky_ok {
+            let expires = now_ms + lease_ms
+            let updated = sql"UPDATE task_queue SET status = ${"claimed"}, claimed_by = $worker_id, claimed_at_ms = $now_ms, lease_expires_ms = $expires WHERE id = ${row.id} AND status = ${"pending"}".exec()?
+            if updated > 0 {
+                return sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE id = ${row.id}".query_opt<TaskRow>()?
+            }
+        }
+    }
+    .None
+}
+
+/// Extend a claimed task's lease.
+pub fn heartbeat_task(
+    task_id: i64,
+    worker_id: str,
+    lease_ms: i64,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let expires = now_ms + lease_ms
+    let n = sql"UPDATE task_queue SET lease_expires_ms = $expires WHERE id = $task_id AND claimed_by = $worker_id AND status = ${"claimed"}".exec()?
+    n > 0
+}
+
+/// Append a log line for a task execution.
+pub fn append_task_log(
+    run_id: str,
+    step_id: str,
+    attempt: i64,
+    stream: str,
+    line: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO task_logs (run_id, step_id, attempt, stream, line, created_at_ms) VALUES ($run_id, $step_id, $attempt, $stream, $line, $now_ms)".exec()?
+}
+
+/// Read a table row count for diagnostics/storage console.
+pub fn count_table(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let safe = match table {
+        "workflow_defs" | "workflow_def_revisions" | "runs" | "step_states" | "events"
+        | "task_queue" | "timers" | "signals" | "agent_inputs" | "triggers"
+        | "trigger_history" | "http_responses" | "http_idempotency" | "dlq"
+        | "task_logs" | "workers" | "leases" | "audit_log" | "worker_tokens"
+        | "subject_events" | "rate_limit_hits" => table
+        _ => return 0
+    }
+    sql"SELECT count(*) FROM ${sql.unsafe_raw(safe)}".scalar<i64>()?
+}

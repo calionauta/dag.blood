@@ -1,0 +1,26 @@
+{
+  "name": "http-echo-endpoint",
+  "version": "1.0.0",
+  "triggers": [
+    {
+      "id": "http-echo",
+      "kind": "http",
+      "config": {
+        "method": "POST",
+        "path": "echo",
+        "timeout": "10s"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "respond",
+      "type": "respond",
+      "config": {
+        "status": 200,
+        "content_type": "application/json",
+        "body_from": "body"
+      }
+    }
+  ]
+}

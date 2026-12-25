@@ -1,0 +1,231 @@
+namespace dagblood.cli
+
+/// Parse `host:port` into `(ip_u32_host_order, port_u16)`.
+pub fn parse_bind_addr(addr: str) -> (u32, u16) {
+    let s = addr.trim()
+    let colon: Option<u64> = try s.find(":")
+    let (host, port_s) = match colon {
+        .Some(idx) => (s[0..idx].clone(), s[idx + 1..s.len()].clone())
+        .None => ("127.0.0.1", s.clone())
+    }
+    let port: u16 = (try { std.num.parse_u64(port_s)? } catch { _ => 8080u64 }).to_u16()
+    let ip: u32 = if host == "0.0.0.0" || host == "*" || host.is_empty() {
+        http.ANY_ADDR
+    } else if host == "127.0.0.1" || host == "localhost" {
+        http.LOOPBACK
+    } else {
+        let parts = host.split(".")
+        if parts.len() == 4 {
+            let a = (try { std.num.parse_u64(parts[0])? } catch { _ => 127u64 }).to_u32()
+            let b = (try { std.num.parse_u64(parts[1])? } catch { _ => 0u64 }).to_u32()
+            let c = (try { std.num.parse_u64(parts[2])? } catch { _ => 0u64 }).to_u32()
+            let d = (try { std.num.parse_u64(parts[3])? } catch { _ => 1u64 }).to_u32()
+            (a << 24) | (b << 16) | (c << 8) | d
+        } else {
+            http.LOOPBACK
+        }
+    }
+    (ip, port)
+}
+
+priv fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let prefix = "${flag}="
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == flag && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+        if a.starts_with(prefix) {
+            return .Some(a[prefix.len()..a.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+/// Filter out known global flags to return positional command tokens.
+pub fn positional_args(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let a = raw[i]
+        if a == "--server" || a == "--addr" || a == "--db" || a == "--cron" || a == "--webhook" || a == "--subject" || a == "--http-path" || a == "--http-method" || a == "--on-run-terminal" || a == "--tz" || a == "--count" || a == "--workflow" || a == "--state" || a == "--run" || a == "--limit" || a == "--type" || a == "--step" {
+            i += 2
+            continue
+        }
+        if a.starts_with("--") {
+            i += 1
+            continue
+        }
+        out.push(a.clone())
+        i += 1
+    }
+    move out
+}
+
+pub fn http_call(
+    method: http.Method,
+    url: str,
+    json_body: str,
+) -> (u16, str) needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.new(method, url)
+    let req2 = if json_body.is_empty() { move req } else { req.with_json_body(json_body.clone()) }
+    let resp = http.Client.execute(req2)?
+    let b = std.text.Builder.new()
+    b.push_utf8_lossy(resp.body.view_of())
+    (resp.status, b.finish())
+}
+
+pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("dagblood - DAG-based durable workflow engine in Blood (SQLite backend)
+
+USAGE:
+  dagblood serve [--addr 127.0.0.1:8080] [--db ./dagblood.db]
+  dagblood demo
+  dagblood init <name>
+  dagblood status
+  dagblood workflow list | register <file> | inspect <name> | delete <name> [--force]
+  dagblood run start <wf> [input-json] | status <id> | inspect <id> | list [--workflow=X] [--state=S]
+  dagblood run events <id> [--type=T] [--step=S] | output <id> | cancel <id> | signal <id> <name> <data>
+  dagblood run approve <id> <step> <token> | reject <id> <step> <token>
+  dagblood trigger create <wf> (--cron=... | --webhook=... | --subject=... | --http-path=... [--http-method=POST] | --on-run-terminal=...)
+  dagblood trigger list | enable <id> | disable <id> | test <cron-expr> [--tz=UTC] [--count=5] | delete <id>
+  dagblood dlq list [--run=<id>] | replay <seq|--run=<id>> | discard <seq>
+
+FLAGS:
+  --server URL   Target dagblood server (env: DAGBLOOD_SERVER, default: http://127.0.0.1:8080)
+  --json         Print raw JSON output
+")?
+}
+
+/// Dispatch remote CLI subcommands against a running `dagblood serve` HTTP server.
+pub fn run_remote(
+    args: Vec<str>,
+    pos: Vec<str>,
+    server: str,
+) -> i32 needs { std.sys.Stdio, std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError } {
+    let base = if server.ends_with("/") { server[0..server.len() - 1].clone() } else { server.clone() }
+    let cmd = pos[0]
+    let sub = if pos.len() > 1 { pos[1] } else { "" }
+    let (status, body): (u16, str) = match (cmd, sub) {
+        ("status", _) => http_call(.Get, "$base/health", "")?
+        ("workflow", "list") => http_call(.Get, "$base/workflows", "")?
+        ("workflow", "inspect") if pos.len() > 2 => http_call(.Get, "$base/workflows/${pos[2]}", "")?
+        ("workflow", "register") if pos.len() > 2 => {
+            let text = try { std.sys.Fs.read_text(pos[2])? } catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error reading $path"); return 1 }
+                _ => { std.sys.Stdio.eprintln("error reading ${pos[2]}"); return 1 }
+            }
+            http_call(.Post, "$base/workflows", text)?
+        }
+        ("workflow", "delete") if pos.len() > 2 => {
+            let q = if has_flag(args, "--force") { "?force=true" } else { "" }
+            http_call(.Delete, "$base/workflows/${pos[2]}$q", "")?
+        }
+        ("run", "start") if pos.len() > 2 => {
+            let inp = if pos.len() > 3 { pos[3] } else { "{}" }
+            http_call(.Post, "$base/runs", "{\"workflow\":${dagblood.json.quote(pos[2])},\"input\":$inp}")?
+        }
+        ("run", "status") | ("run", "inspect") | ("run", "output") if pos.len() > 2 => {
+            http_call(.Get, "$base/runs/${pos[2]}", "")?
+        }
+        ("run", "list") => {
+            let wf = flag_value(args, "--workflow") ?? ""
+            let st = flag_value(args, "--state") ?? ""
+            http_call(.Get, "$base/runs?workflow=${dagblood.html.url_encode(wf)}&status=${dagblood.html.url_encode(st)}", "")?
+        }
+        ("run", "events") if pos.len() > 2 => {
+            let ty = flag_value(args, "--type") ?? ""
+            let sp = flag_value(args, "--step") ?? ""
+            http_call(.Get, "$base/runs/${pos[2]}/events?type=${dagblood.html.url_encode(ty)}&step=${dagblood.html.url_encode(sp)}", "")?
+        }
+        ("run", "cancel") if pos.len() > 2 => http_call(.Post, "$base/runs/${pos[2]}/cancel", "{}")?
+        ("run", "signal") if pos.len() > 3 => {
+            let data = if pos.len() > 4 { pos[4] } else { "{}" }
+            http_call(.Post, "$base/runs/${pos[2]}/signal/${pos[3]}", data)?
+        }
+        ("run", "approve") if pos.len() > 4 => {
+            http_call(.Post, "$base/runs/${pos[2]}/approval/${pos[3]}?action=approve&token=${dagblood.html.url_encode(pos[4])}", "{}")?
+        }
+        ("run", "reject") if pos.len() > 4 => {
+            http_call(.Post, "$base/runs/${pos[2]}/approval/${pos[3]}?action=reject&token=${dagblood.html.url_encode(pos[4])}", "{}")?
+        }
+        ("trigger", "list") => http_call(.Get, "$base/triggers", "")?
+        ("trigger", "enable") if pos.len() > 2 => http_call(.Post, "$base/triggers/${pos[2]}/enable", "{}")?
+        ("trigger", "disable") if pos.len() > 2 => http_call(.Post, "$base/triggers/${pos[2]}/disable", "{}")?
+        ("trigger", "delete") if pos.len() > 2 => http_call(.Delete, "$base/triggers/${pos[2]}", "")?
+        ("trigger", "test") if pos.len() > 2 => {
+            let tz = flag_value(args, "--tz") ?? "UTC"
+            let count = flag_value(args, "--count") ?? "5"
+            http_call(.Post, "$base/triggers/test", "{\"cron\":${dagblood.json.quote(pos[2])},\"tz\":${dagblood.json.quote(tz)},\"count\":$count}")?
+        }
+        ("trigger", "create") if pos.len() > 2 => {
+            let wf = pos[2]
+            let (kind, cfg) = if flag_value(args, "--cron") is .Some(c) {
+                let tz = flag_value(args, "--tz") ?? "UTC"
+                ("cron", "{\"cron\":${dagblood.json.quote(c)},\"timezone\":${dagblood.json.quote(tz)}}")
+            } else if flag_value(args, "--webhook") is .Some(p) {
+                ("webhook", "{\"path\":${dagblood.json.quote(p)}}")
+            } else if flag_value(args, "--subject") is .Some(s) {
+                ("subject", "{\"subject\":${dagblood.json.quote(s)}}")
+            } else if flag_value(args, "--http-path") is .Some(p) {
+                let m = flag_value(args, "--http-method") ?? "POST"
+                ("http", "{\"method\":${dagblood.json.quote(m)},\"path\":${dagblood.json.quote(p)}}")
+            } else if flag_value(args, "--on-run-terminal") is .Some(sw) {
+                ("run_terminal", "{\"source_workflow\":${dagblood.json.quote(sw)},\"status\":\"completed\"}")
+            } else {
+                std.sys.Stdio.eprintln("trigger create requires --cron, --webhook, --subject, --http-path, or --on-run-terminal")
+                return 1
+            }
+            http_call(.Post, "$base/triggers", "{\"workflow_name\":${dagblood.json.quote(wf)},\"kind\":${dagblood.json.quote(kind)},\"config\":$cfg}")?
+        }
+        ("dlq", "list") => {
+            let rid = flag_value(args, "--run") ?? ""
+            http_call(.Get, "$base/dlq?run=${dagblood.html.url_encode(rid)}", "")?
+        }
+        ("dlq", "replay") => {
+            if flag_value(args, "--run") is .Some(rid) {
+                http_call(.Post, "$base/dlq/replay", "{\"run_id\":${dagblood.json.quote(rid)}}")?
+            } else if pos.len() > 2 {
+                http_call(.Post, "$base/dlq/${pos[2]}/replay", "{}")?
+            } else {
+                std.sys.Stdio.eprintln("dlq replay requires <seq> or --run=<id>")
+                return 1
+            }
+        }
+        ("dlq", "discard") if pos.len() > 2 => http_call(.Post, "$base/dlq/${pos[2]}/discard?hard=true", "{}")?
+        _ => {
+            print_help()?
+            return 1
+        }
+    }
+    let _ = status
+    std.sys.Stdio.write_out("$body\n")?
+    if status >= 400 { 1 } else { 0 }
+}
+
+/// Scaffold a starter workflow project (`dagblood init <name>`).
+pub fn init_project(name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(name)?
+    let wf = "{\"name\":${dagblood.json.quote(name)},\"version\":\"1.0\",\"steps\":[{\"id\":\"hello\",\"task\":\"hello.world\",\"timeout\":\"30s\",\"type\":\"normal\"}]}\n"
+    std.sys.write_text("$name/workflow.json", wf)?
+    let readme = "# $name\n\nRegister and run:\n\n```sh\ndagblood workflow register $name/workflow.json\ndagblood run start $name '{\"name\":\"world\"}'\n```\n"
+    std.sys.write_text("$name/README.md", readme)?
+    std.sys.Stdio.write_out("initialized workflow project in ./$name/\n")?
+}
+
+pub fn flag_or_env(args: Vec<str>, flag: str, env_name: str, fallback: str) -> str needs { std.sys.Env } {
+    if flag_value(args, flag) is .Some(v) {
+        return v
+    }
+    if std.sys.Env.var(env_name) is .Some(v) && !v.trim().is_empty() {
+        return v
+    }
+    fallback.clone()
+}

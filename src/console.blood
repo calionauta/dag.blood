@@ -1,0 +1,675 @@
+namespace dagblood.console
+
+/// Runtime configuration passed to the operator console for auth and status display.
+pub struct ConsoleConfig {
+    pub bind_addr: str = "127.0.0.1:8080",
+    pub db_path: str = ":memory:",
+    pub password: str = "",
+    pub trust_forwarded_auth: bool = false,
+    pub readonly: bool = false,
+}
+
+/// Service carrying console/runtime config into `http.App` cleanly (zero global state).
+pub shareable service RuntimeConfig {
+    fn get() -> ConsoleConfig;
+}
+
+/// Parameterized layer supplying a fixed `ConsoleConfig`.
+pub layer LiveConfig(cfg: ConsoleConfig): RuntimeConfig {
+    fn get() -> ConsoleConfig {
+        ConsoleConfig {
+            bind_addr: cfg.bind_addr.clone(),
+            db_path: cfg.db_path.clone(),
+            password: cfg.password.clone(),
+            trust_forwarded_auth: cfg.trust_forwarded_auth,
+            readonly: cfg.readonly,
+        }
+    }
+}
+
+pub fn is_loopback_bind(addr: str) -> bool {
+    addr.starts_with("127.0.0.1") || addr.starts_with("localhost") || addr.starts_with("[::1]")
+}
+
+/// Constant-time string comparison for Basic Auth password verification.
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    std.crypto.ct_eq(ab.view_of(), bb.view_of())
+}
+
+/// Enforce console authentication mode (`loopback`, `basic`, `forward`, or disabled 503).
+pub fn check_auth(cfg: ConsoleConfig, auth_header: Option<str>, fwd_user: Option<str>) -> Result<str, (u16, str)> {
+    if is_loopback_bind(cfg.bind_addr) {
+        return .Ok("loopback-operator")
+    }
+    let has_pw = !cfg.password.is_empty()
+    let has_fwd = cfg.trust_forwarded_auth
+    if has_pw && has_fwd {
+        return .Err((503, "{\"error\":\"console_misconfigured\",\"message\":\"cannot enable both basic password and forwarded auth\"}"))
+    }
+    if !has_pw && !has_fwd {
+        return .Err((503, "{\"error\":\"console_disabled\",\"message\":\"non-loopback bind requires DAGBLOOD_CONSOLE_PASSWORD or DAGBLOOD_CONSOLE_TRUST_FORWARDED_AUTH=true\"}"))
+    }
+    if has_fwd {
+        match fwd_user {
+            .Some(u) if !u.trim().is_empty() => return .Ok(u.trim().clone())
+            _ => return .Err((401, "{\"error\":\"unauthorized\",\"message\":\"missing X-Forwarded-User header\"}"))
+        }
+    }
+    // Basic Auth check
+    let .Some(hdr) = auth_header else {
+        return .Err((401, "{\"error\":\"unauthorized\",\"message\":\"HTTP Basic Auth required\"}"))
+    }
+    if !hdr.starts_with("Basic ") {
+        return .Err((401, "{\"error\":\"unauthorized\",\"message\":\"expected Basic auth scheme\"}"))
+    }
+    let b64 = hdr[6..hdr.len()]
+    let .Some(decoded) = dagblood.html.base64_decode_str(b64) else {
+        return .Err((401, "{\"error\":\"unauthorized\",\"message\":\"invalid Basic auth encoding\"}"))
+    }
+    let colon: Option<u64> = try decoded.find(":")
+    let .Some(idx) = colon else {
+        return .Err((401, "{\"error\":\"unauthorized\",\"message\":\"malformed Basic credentials\"}"))
+    }
+    let user = decoded[0..idx].clone()
+    let pass = decoded[idx + 1..decoded.len()].clone()
+    if !ct_eq_str(pass, cfg.password) {
+        return .Err((401, "{\"error\":\"unauthorized\",\"message\":\"invalid password\"}"))
+    }
+    .Ok(if user.is_empty() { "operator" } else { user })
+}
+
+pub fn badge(status: str) -> str {
+    let cls = match status {
+        "completed" | "online" | "enabled" | "fired" => "ok"
+        "running" | "waiting" | "retrying" | "compensating" => "run"
+        "scheduled" => "sched"
+        "queued" | "pending" => "warn"
+        "failed" | "compensate_failed" | "dlq" => "err"
+        "cancelled" | "skipped" | "disabled" => "mute"
+        _ => "mute"
+    }
+    "<span class=\"badge b-$cls\">${dagblood.html.esc(status)}</span>"
+}
+
+priv fn fn_nav(active: str, href: str, label: str, key: str) -> str {
+    let cls = if active == key { " class=\"act\"" } else { "" }
+    "<a href=\"$href\"$cls data-class:act=\"$$page === '$key'\" data-on:click=\"evt.preventDefault(); history.pushState({}, '', '$href'); @get('$href', {filterSignals:{include:/^$$/}})\">$label</a>"
+}
+
+priv fn initial_signals_json(page: str, title: str) -> str {
+    let sb = std.text.Builder.new()
+    sb.push_str("{")
+    sb.push_str("page:${dagblood.json.quote(page)},")
+    sb.push_str("title:${dagblood.json.quote(title)},")
+    sb.push_str("live:true,tab:'run',")
+    sb.push_str("runMode:'now',runDelay:'10s',runAt:'',runPriority:0,runWf:'',runInput:'{\"source\":\"dashboard\",\"items\":[\"a\",\"b\"]}',")
+    sb.push_str("trgWf:'',trgKind:'cron',trgId:'',trgCron:'*/5 * * * *',trgTz:'America/Sao_Paulo',trgWhPath:'demo',trgSubj:'orders.>',trgHttpMethod:'POST',trgHttpPath:'live-echo',trgSrcWf:'',trgSrcSt:'completed',")
+    sb.push_str("evSubject:'orders.us.created',evHook:'demo',evRunId:'',evSigName:'go',evPayload:'{\"event\":\"manual_dispatch\",\"ok\":true}',")
+    sb.push_str("wfJson:'',selectedWf:'',taskOutput:'{\"ok\":true,\"issues\":0}',")
+    sb.push_str("lastSync:'—',lastSeq:0,")
+    sb.push_str("kpiRuns:'0',kpiRunning:'0',kpiRate:'100%',kpiDlq:'0',kpiTimers:'0',kpiEvents:'0',")
+    sb.push_str("kpiSubWf:'0 workflows',kpiSubQ:'active queue',kpiSubLat:'avg 0ms',kpiSubFail:'0 failed',kpiSubSched:'0 scheduled runs',kpiSubWk:'event log',")
+    sb.push_str("cronPreview:'',")
+    sb.push_str("_toastSeq:0,_toastMsg:'',_toastErr:false,_telemetry:null")
+    sb.push_str("}")
+    sb.finish()
+}
+
+priv fn wrap_view(active: str, title: str, body: str) -> str {
+    let et = dagblood.html.esc(title)
+    "<div id=\"console-view\" data-init=\"window.__dbOnViewMount('$active', '$et')\">$body</div>"
+}
+
+priv fn layout(title: str, active: str, body: str, readonly: bool, nonce: str) -> str {
+    let ro_banner = if readonly { "<div class=\"ro-banner\">READ-ONLY MODE — mutations are disabled</div>" } else { "" }
+    let sig_attr = dagblood.html.esc(initial_signals_json(active, title))
+    let e_nonce = dagblood.html.esc(nonce)
+    let out = std.text.Builder.new()
+    out.push_str("<!DOCTYPE html><html lang=\"en\" data-nonce=\"$e_nonce\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title id=\"doc-title\">")
+    out.push_str(dagblood.html.esc(title))
+    out.push_str(" · dagblood</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1120'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23f43f5e'/%3E%3C/svg%3E\">")
+    out.push_str("<link rel=\"stylesheet\" href=\"/console/assets/console.css\">")
+    out.push_str("<script type=\"module\" src=\"/console/assets/datastar.js\"></script>")
+    out.push_str("<script src=\"/console/assets/console.js\"></script>")
+    out.push_str("</head><body data-signals=\"$sig_attr\">")
+    out.push_str("<div id=\"ds-nav-bridge\" style=\"display:none\" data-on:db-nav=\"@get(evt.detail.url, {filterSignals:{include:/^$$/}})\"></div>")
+    out.push_str("<aside class=\"side\"><div class=\"brand\"><span class=\"dot\"></span>dagblood</div><nav class=\"nav\">")
+    out.push_str(fn_nav(active, "/console/", "Dashboard", "dash"))
+    out.push_str("<div class=\"grp\">Inventory</div>")
+    out.push_str(fn_nav(active, "/console/workflows", "Workflows", "workflows"))
+    out.push_str(fn_nav(active, "/console/triggers", "Triggers", "triggers"))
+    out.push_str(fn_nav(active, "/console/workers", "Workers", "workers"))
+    out.push_str("<div class=\"grp\">Activity</div>")
+    out.push_str(fn_nav(active, "/console/runs", "Runs", "runs"))
+    out.push_str(fn_nav(active, "/console/dlq", "Dead Letters", "dlq"))
+    out.push_str(fn_nav(active, "/console/logs", "Logs", "logs"))
+    out.push_str(fn_nav(active, "/console/metrics", "Metrics", "metrics"))
+    out.push_str("<div class=\"grp\">System</div>")
+    out.push_str(fn_nav(active, "/console/audit", "Audit Log", "audit"))
+    out.push_str(fn_nav(active, "/console/concurrency", "Concurrency", "concurrency"))
+    out.push_str(fn_nav(active, "/console/storage", "Storage", "storage"))
+    out.push_str(fn_nav(active, "/console/config", "Config", "config"))
+    out.push_str("<div class=\"grp\">Links</div><a href=\"/docs\">OpenAPI Docs</a><a href=\"/metrics\">/metrics</a>")
+    out.push_str("</nav></aside><main class=\"main\" data-on-interval__duration.1500ms=\"$$live && $$page === 'dash' && @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\">")
+    out.push_str(ro_banner)
+    out.push_str("<div class=\"hdr\"><div class=\"hdr-left\"><h1 id=\"page-title\">")
+    out.push_str(dagblood.html.esc(title))
+    out.push_str("</h1><div class=\"hdr-sub\">Blood + SQLite + Datastar v1 · Last sync: <span id=\"last-sync\" data-text=\"$$lastSync\">—</span></div></div>")
+    out.push_str("<div class=\"hdr-actions\">")
+    out.push_str("<button id=\"live-pill\" class=\"live-pill\" type=\"button\" data-class:paused=\"!$$live\" data-on:click=\"$$live = !$$live; $$live && $$page === 'dash' && @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\"><span class=\"pulse-dot\"></span><span id=\"live-label\" data-text=\"$$live ? 'LIVE' : 'PAUSED'\">LIVE</span></button>")
+    out.push_str("<button type=\"button\" data-on:click=\"$$page === 'dash' ? @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}}) : @get(location.pathname + location.search, {filterSignals:{include:/^$$/}})\">Refresh</button>")
+    if !readonly {
+        out.push_str("<button class=\"btn-primary\" type=\"button\" data-show=\"$$page === 'dash'\" data-on:click=\"$$tab = 'run'; document.getElementById('studio-card')?.scrollIntoView({behavior:'smooth'})\">+ Trigger / Schedule</button>")
+    }
+    out.push_str("</div></div>")
+    out.push_str(wrap_view(active, title, body))
+    out.push_str("<div id=\"toast-wrap\" class=\"toast-wrap\" data-effect=\"if($$_toastSeq > 0) window.__dbToast($$_toastSeq, $$_toastMsg, $$_toastErr)\"></div>")
+    out.push_str("</main></body></html>")
+    out.finish()
+}
+
+priv fn ds_page_response(
+    title: str,
+    active: str,
+    body: str,
+    is_ds: bool,
+    cfg: ConsoleConfig,
+    toast_msg: str,
+    toast_err: bool,
+    now_ms: i64,
+) -> http.Response needs { std.sys.Random } {
+    if !is_ds {
+        let nonce = dagblood.store.gen_secret_token()
+        let html = layout(title, active, body, cfg.readonly, nonce)
+        return http.Response.text(200, move html).with_content_type("text/html; charset=utf-8")
+    }
+    let w = dagblood.datastar.SseWriter.new()
+    w.patch_elements_outer("<title id=\"doc-title\">${dagblood.html.esc(title)} · dagblood</title>")
+    w.patch_elements_outer("<h1 id=\"page-title\">${dagblood.html.esc(title)}</h1>")
+    w.patch_elements_outer(wrap_view(active, title, body))
+    let extra_toast = if !toast_msg.is_empty() {
+        ",\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote(toast_msg)},\"_toastErr\":$toast_err"
+    } else {
+        ""
+    }
+    w.patch_signals("{\"page\":${dagblood.json.quote(active)},\"title\":${dagblood.json.quote(title)}$extra_toast}", false)
+    w.into_response()
+}
+
+priv fn ds_action_reply(
+    target_path: str,
+    toast_msg: str,
+    toast_err: bool,
+    is_ds: bool,
+    cfg: ConsoleConfig,
+    now_ms: i64,
+) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if !is_ds {
+        return redirect(target_path)
+    }
+    let sub = if target_path.starts_with("/console/") { target_path[9..target_path.len()].clone() } else { "" }
+    let (title, active, body) = render_page(sub, "", cfg)?
+    ds_page_response(title, active, body, true, cfg, toast_msg, toast_err, now_ms)
+}
+
+/// Route and render all `/console/*` operator UI pages (full SSR or Datastar SSE partials).
+pub fn handle_console(
+    subpath: str,
+    query: str,
+    method: http.Method,
+    form_body: str,
+    is_ds: bool,
+    cfg: ConsoleConfig,
+    actor: str,
+    now_ms: i64,
+) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let p = dagblood.trigger.normalize_path(subpath)
+
+    // Handle POST console actions (respecting readonly mode)
+    if method is .Post {
+        if cfg.readonly {
+            return http.Response.text(403, "console is in read-only mode")
+        }
+        let form = dagblood.html.parse_form(form_body)
+        if p == "actions/run/start" {
+            let wf = dagblood.html.form_get(form, "workflow") ?? ""
+            let input = dagblood.html.form_get(form, "input") ?? "{}"
+            match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: wf.clone(), input_json: input, actor: actor.clone() }, now_ms)? {
+                .Ok(r) => return ds_action_reply("/console/runs", "Started run ${r.id}", false, is_ds, cfg, now_ms)?
+                .Err(e) => return ds_action_reply("/console/workflows/$wf", e.message, true, is_ds, cfg, now_ms)?
+            }
+        }
+        if p == "actions/run/cancel" {
+            let id = dagblood.html.form_get(form, "run_id") ?? ""
+            match dagblood.engine.cancel_run(id, "cancelled from console", actor, now_ms)? {
+                .Ok(()) => return ds_action_reply("/console/runs/$id", "Cancelled $id", false, is_ds, cfg, now_ms)?
+                .Err(e) => return ds_action_reply("/console/runs/$id", e.message, true, is_ds, cfg, now_ms)?
+            }
+        }
+        if p == "actions/approval" {
+            let id = dagblood.html.form_get(form, "run_id") ?? ""
+            let step = dagblood.html.form_get(form, "step_id") ?? ""
+            let act = dagblood.html.form_get(form, "action") ?? "approve"
+            let tok = dagblood.html.form_get(form, "token") ?? ""
+            match dagblood.engine.resolve_approval(id, step, act, tok, actor, now_ms)? {
+                .Ok(()) => return ds_action_reply("/console/runs/$id", "Approval ${act}d for $step", false, is_ds, cfg, now_ms)?
+                .Err(e) => return ds_action_reply("/console/runs/$id", e.message, true, is_ds, cfg, now_ms)?
+            }
+        }
+        if p == "actions/dlq/replay" {
+            let seq = try { std.num.parse_i64(dagblood.html.form_get(form, "seq") ?? "0")? } catch { _ => 0 }
+            let _ = dagblood.engine.replay_dlq_seq(seq, actor, now_ms)?
+            return ds_action_reply("/console/dlq", "Replayed DLQ #$seq", false, is_ds, cfg, now_ms)?
+        }
+        if p == "actions/dlq/discard" {
+            let seq = try { std.num.parse_i64(dagblood.html.form_get(form, "seq") ?? "0")? } catch { _ => 0 }
+            let hard = (dagblood.html.form_get(form, "hard") ?? "0") == "1"
+            let _ = dagblood.engine.discard_dlq(seq, hard, actor, now_ms)?
+            let msg = if hard { "Discarded DLQ #$seq" } else { "Soft-discarded DLQ #$seq" }
+            return ds_action_reply("/console/dlq", msg, false, is_ds, cfg, now_ms)?
+        }
+        if p == "actions/dlq/undo" {
+            let seq = try { std.num.parse_i64(dagblood.html.form_get(form, "seq") ?? "0")? } catch { _ => 0 }
+            let _ = dagblood.engine.undo_discard_dlq(seq, actor, now_ms)?
+            return ds_action_reply("/console/dlq", "Restored DLQ #$seq", false, is_ds, cfg, now_ms)?
+        }
+        if p == "actions/trigger/toggle" {
+            let id = dagblood.html.form_get(form, "id") ?? ""
+            let enable = (dagblood.html.form_get(form, "enabled") ?? "1") == "1"
+            let _ = dagblood.trigger.set_trigger_enabled(id, enable, actor, now_ms)?
+            let msg = if enable { "Enabled trigger $id" } else { "Disabled trigger $id" }
+            return ds_action_reply("/console/triggers", msg, false, is_ds, cfg, now_ms)?
+        }
+        if p == "actions/trigger/fire" {
+            let id = dagblood.html.form_get(form, "id") ?? ""
+            let _ = dagblood.trigger.fire_trigger_manual(id, "{}", actor, now_ms)?
+            return ds_action_reply("/console/runs", "Fired trigger $id", false, is_ds, cfg, now_ms)?
+        }
+    }
+
+    let (title, active, body) = render_page(p, query, cfg)?
+    if active == "not_found" {
+        return http.Response.text(404, "console page not found").with_content_type("text/plain")
+    }
+    ds_page_response(title, active, body, is_ds, cfg, "", false, now_ms)
+}
+
+priv fn render_page(p: str, query: str, cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    if p.is_empty() {
+        render_dashboard(cfg)?
+    } else if p == "workflows" {
+        render_workflows(cfg)?
+    } else if p.starts_with("workflows/") {
+        render_workflow_detail(p[10..p.len()].clone(), cfg)?
+    } else if p == "triggers" {
+        render_triggers(cfg)?
+    } else if p == "workers" {
+        render_workers(cfg)?
+    } else if p == "runs" {
+        let wf_f = dagblood.html.query_param(query, "workflow") ?? ""
+        let st_f = dagblood.html.query_param(query, "status") ?? ""
+        render_runs(wf_f, st_f, cfg)?
+    } else if p.starts_with("runs/") {
+        render_run_detail(p[5..p.len()].clone(), cfg)?
+    } else if p == "dlq" {
+        render_dlq(cfg)?
+    } else if p == "logs" {
+        render_logs(cfg)?
+    } else if p == "metrics" {
+        render_metrics(cfg)?
+    } else if p == "audit" {
+        render_audit(cfg)?
+    } else if p == "concurrency" {
+        render_concurrency(cfg)?
+    } else if p == "storage" {
+        render_storage(cfg)?
+    } else if p == "config" {
+        render_config(cfg)
+    } else {
+        ("Not Found", "not_found", "")
+    }
+}
+
+priv fn redirect(loc: str) -> http.Response {
+    http.Response.empty(303).with_header("Location", loc)
+}
+
+priv fn render_dashboard(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let wf_n = dagblood.store.count_table("workflow_defs")?
+    let runs_n = dagblood.store.count_table("runs")?
+    let running_n = sql"SELECT count(*) FROM runs WHERE status = ${"running"}".scalar<i64>()?
+    let dlq_n = sql"SELECT count(*) FROM dlq WHERE discarded_at_ms = 0 AND replayed_at_ms = 0".scalar<i64>()?
+    let timers_n = sql"SELECT count(*) FROM timers WHERE fired = 0".scalar<i64>()?
+    let ev_n = dagblood.store.count_table("events")?
+
+    let b = std.text.Builder.new()
+    // Immediate Datastar live hydration + reactive chart rendering hook
+    b.push_str("<div id=\"dash-boot\" data-init=\"@get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\" data-effect=\"if($$_telemetry && $$lastSync) window.__dbRenderCharts($$_telemetry, $$lastSync, $$lastSeq)\"></div>")
+
+    // KPI Grid with inline sparklines (updated reactively via Datastar signals)
+    b.push_str("<div class=\"kpi-grid\">")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#38bdf8\"><div class=\"kpi-top\"><span class=\"lbl\">Total Runs</span></div><div id=\"kpi-runs\" class=\"kpi\" data-text=\"$$kpiRuns\">$runs_n</div><div id=\"kpi-sub-wf\" class=\"kpi-sub\" data-text=\"$$kpiSubWf\">$wf_n workflows</div><svg id=\"sp-runs\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#0ea5e9\"><div class=\"kpi-top\"><span class=\"lbl\">In Flight</span></div><div id=\"kpi-running\" class=\"kpi\" data-text=\"$$kpiRunning\">$running_n</div><div id=\"kpi-sub-q\" class=\"kpi-sub\" data-text=\"$$kpiSubQ\">active queue</div><svg id=\"sp-running\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#10b981\"><div class=\"kpi-top\"><span class=\"lbl\">Success Rate</span></div><div id=\"kpi-rate\" class=\"kpi\" data-text=\"$$kpiRate\">100%</div><div id=\"kpi-sub-lat\" class=\"kpi-sub\" data-text=\"$$kpiSubLat\">avg 0ms</div><svg id=\"sp-rate\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#f43f5e\"><div class=\"kpi-top\"><span class=\"lbl\">DLQ Active</span></div><div id=\"kpi-dlq\" class=\"kpi\" data-text=\"$$kpiDlq\">$dlq_n</div><div id=\"kpi-sub-fail\" class=\"kpi-sub\" data-text=\"$$kpiSubFail\">0 failed</div><svg id=\"sp-dlq\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#a855f7\"><div class=\"kpi-top\"><span class=\"lbl\">Pending Timers</span></div><div id=\"kpi-timers\" class=\"kpi\" data-text=\"$$kpiTimers\">$timers_n</div><div id=\"kpi-sub-sched\" class=\"kpi-sub\" data-text=\"$$kpiSubSched\">0 scheduled runs</div><svg id=\"sp-timers\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#38bdf8\"><div class=\"kpi-top\"><span class=\"lbl\">Total Events</span></div><div id=\"kpi-events\" class=\"kpi\" data-text=\"$$kpiEvents\">$ev_n</div><div id=\"kpi-sub-wk\" class=\"kpi-sub\" data-text=\"$$kpiSubWk\">event log</div><svg id=\"sp-events\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("</div>")
+
+    // Charts Row 1: Spline Throughput + Donut Status
+    b.push_str("<div class=\"charts-row\">")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Throughput &amp; Event Velocity <span class=\"card-meta\">(last 20m, 1m buckets)</span></div><div class=\"legend\"><span><i style=\"background:#38bdf8\"></i>Events</span><span><i style=\"background:#10b981\"></i>Completed</span><span><i style=\"background:#f43f5e\"></i>Failed</span></div></div><div id=\"chart-throughput\" class=\"chart-wrap\"></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Run Status Distribution</div><span class=\"card-meta\">realtime</span></div><div id=\"chart-donut\" class=\"donut-wrap\"></div></div>")
+    b.push_str("</div>")
+
+    // Charts Row 2: Latency & Step Types + Interactive Live DAG Explorer
+    b.push_str("<div class=\"charts-row-eq\">")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Run Latency Histogram</div><span class=\"card-meta\">completed runs</span></div><div id=\"chart-latency\"></div><div class=\"card-hdr\" style=\"margin-top:16px\"><div class=\"card-title\">Step Types</div><span class=\"card-meta\">across runs</span></div><div id=\"chart-types\"></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Live DAG Explorer</div><select id=\"dag-wf-select\" style=\"width:auto;min-width:170px\" data-bind=\"selectedWf\" data-on:change=\"if($$_telemetry) window.__dbSelectDag(evt.target.value)\"></select></div><div id=\"dag-live\" class=\"dag-canvas\"></div><div id=\"dag-live-insp\" class=\"dag-inspector\"></div></div>")
+    b.push_str("</div>")
+
+    // Trigger & Schedule Studio (hidden when readonly)
+    if !cfg.readonly {
+        b.push_str("<div id=\"studio-card\" class=\"card studio\"><div class=\"card-hdr\"><div class=\"card-title\">Trigger &amp; Schedule Studio</div><span class=\"card-meta\">Datastar SSE hypermedia · zero-reload dispatch</span></div>")
+        b.push_str("<div class=\"tabs\">")
+        b.push_str("<button type=\"button\" class=\"tab-btn act\" data-class:act=\"$$tab === 'run'\" data-on:click=\"$$tab = 'run'\">Run / Schedule Workflow</button>")
+        b.push_str("<button type=\"button\" class=\"tab-btn\" data-class:act=\"$$tab === 'trigger'\" data-on:click=\"$$tab = 'trigger'\">Schedule Cron / Trigger</button>")
+        b.push_str("<button type=\"button\" class=\"tab-btn\" data-class:act=\"$$tab === 'event'\" data-on:click=\"$$tab = 'event'\">Publish Event / Webhook / Signal</button>")
+        b.push_str("<button type=\"button\" class=\"tab-btn\" data-class:act=\"$$tab === 'wf'\" data-on:click=\"$$tab = 'wf'; if(!$$wfJson) $$wfJson = window.__dbTplJson('review')\">Register Workflow / Templates</button>")
+        b.push_str("</div>")
+
+        // Tab 1: Run / Schedule
+        b.push_str("<div id=\"tab-run\" data-show=\"$$tab === 'run'\"><form data-on:submit=\"@post('/console/ds/run')\">")
+        b.push_str("<div class=\"form-grid\">")
+        b.push_str("<div class=\"field\"><label>Workflow</label><select id=\"run-wf-select\" data-bind=\"runWf\"></select></div>")
+        b.push_str("<div class=\"field\"><label>Execution Mode</label><select id=\"run-mode\" data-bind=\"runMode\"><option value=\"now\">Run Immediately</option><option value=\"delay\">Schedule in Delay</option><option value=\"at\">Schedule at Date/Time</option></select></div>")
+        b.push_str("<div id=\"wrap-delay\" class=\"field\" data-show=\"$$runMode === 'delay'\" style=\"display:none\"><label>Delay (e.g. 10s, 2m, 1h)</label><input id=\"run-delay\" data-bind=\"runDelay\" value=\"10s\"></div>")
+        b.push_str("<div id=\"wrap-at\" class=\"field\" data-show=\"$$runMode === 'at'\" style=\"display:none\"><label>Run At (UTC/ISO)</label><input id=\"run-at\" type=\"datetime-local\" data-bind=\"runAt\"></div>")
+        b.push_str("<div class=\"field\"><label>Priority</label><input id=\"run-priority\" type=\"number\" data-bind=\"runPriority\" value=\"0\"></div>")
+        b.push_str("</div>")
+        b.push_str("<div class=\"chips\"><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '5s'\">+5s</span><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '15s'\">+15s</span><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '30s'\">+30s</span><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '1m'\">+1m</span><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '5m'\">+5m</span></div>")
+        b.push_str("<div class=\"field\"><label>Input JSON</label><textarea id=\"run-input\" data-bind=\"runInput\">{\"source\":\"dashboard\",\"items\":[\"a\",\"b\"]}</textarea></div>")
+        b.push_str("<div style=\"margin-top:10px\"><button class=\"btn-primary\" type=\"submit\">Launch / Schedule Run</button></div></form></div>")
+
+        // Tab 2: Cron / Trigger
+        b.push_str("<div id=\"tab-trigger\" data-show=\"$$tab === 'trigger'\" style=\"display:none\"><form data-on:submit=\"@post('/console/ds/trigger')\">")
+        b.push_str("<div class=\"form-grid\">")
+        b.push_str("<div class=\"field\"><label>Target Workflow</label><select id=\"trg-wf-select\" data-bind=\"trgWf\"></select></div>")
+        b.push_str("<div class=\"field\"><label>Trigger Kind</label><select id=\"trg-kind\" data-bind=\"trgKind\"><option value=\"cron\">cron</option><option value=\"webhook\">webhook</option><option value=\"subject\">subject</option><option value=\"http\">http (durable endpoint)</option><option value=\"run_terminal\">run_terminal</option></select></div>")
+        b.push_str("<div class=\"field\"><label>Trigger ID (optional)</label><input id=\"trg-id\" data-bind=\"trgId\" placeholder=\"auto-generated\"></div>")
+        b.push_str("</div>")
+        b.push_str("<div id=\"tf-cron\" class=\"form-grid\" data-show=\"$$trgKind === 'cron'\"><div class=\"field\"><label>Cron Expression</label><input id=\"trg-cron\" data-bind=\"trgCron\" value=\"*/5 * * * *\"></div><div class=\"field\"><label>Timezone</label><select id=\"trg-tz\" data-bind=\"trgTz\"><option value=\"America/Sao_Paulo\">America/Sao_Paulo</option><option value=\"UTC\">UTC</option><option value=\"America/New_York\">America/New_York</option><option value=\"America/Los_Angeles\">America/Los_Angeles</option><option value=\"Europe/London\">Europe/London</option></select></div></div>")
+        b.push_str("<div id=\"tf-webhook\" class=\"form-grid\" data-show=\"$$trgKind === 'webhook'\" style=\"display:none\"><div class=\"field\"><label>Webhook Path (/hooks/{path})</label><input id=\"trg-wh-path\" data-bind=\"trgWhPath\" value=\"demo\"></div></div>")
+        b.push_str("<div id=\"tf-subject\" class=\"form-grid\" data-show=\"$$trgKind === 'subject'\" style=\"display:none\"><div class=\"field\"><label>Subject Pattern (* or &gt;)</label><input id=\"trg-subj\" data-bind=\"trgSubj\" value=\"orders.&gt;\"></div></div>")
+        b.push_str("<div id=\"tf-http\" class=\"form-grid\" data-show=\"$$trgKind === 'http'\" style=\"display:none\"><div class=\"field\"><label>HTTP Method</label><select id=\"trg-http-method\" data-bind=\"trgHttpMethod\"><option value=\"POST\">POST</option><option value=\"GET\">GET</option><option value=\"PUT\">PUT</option><option value=\"DELETE\">DELETE</option></select></div><div class=\"field\"><label>Path (/api/{path})</label><input id=\"trg-http-path\" data-bind=\"trgHttpPath\" value=\"live-echo\"></div></div>")
+        b.push_str("<div id=\"tf-run_terminal\" class=\"form-grid\" data-show=\"$$trgKind === 'run_terminal'\" style=\"display:none\"><div class=\"field\"><label>Source Workflow</label><input id=\"trg-src-wf\" data-bind=\"trgSrcWf\" placeholder=\"upstream-wf\"></div><div class=\"field\"><label>Status</label><select id=\"trg-src-st\" data-bind=\"trgSrcSt\"><option value=\"completed\">completed</option><option value=\"failed\">failed</option><option value=\"cancelled\">cancelled</option><option value=\"any\">any</option></select></div></div>")
+        b.push_str("<div style=\"display:flex;gap:8px;flex-wrap:wrap;margin-top:6px\"><button id=\"btn-cron-preview\" type=\"button\" data-show=\"$$trgKind === 'cron'\" data-on:click=\"@post('/console/ds/cron-preview')\">Preview Fire Times</button><button class=\"btn-primary\" type=\"submit\">Create Trigger</button></div>")
+        b.push_str("<div id=\"cron-preview\" class=\"preview-box\" data-show=\"$$cronPreview !== ''\" style=\"display:none\"></div></form></div>")
+
+        // Tab 3: Publish Event / Webhook / Signal
+        b.push_str("<div id=\"tab-event\" data-show=\"$$tab === 'event'\" style=\"display:none\">")
+        b.push_str("<div class=\"form-grid\">")
+        b.push_str("<div class=\"field\"><label>Subject (POST /events/{subject})</label><input id=\"ev-subject\" data-bind=\"evSubject\" value=\"orders.us.created\"></div>")
+        b.push_str("<div class=\"field\"><label>Webhook Path (POST /hooks/{path})</label><input id=\"ev-hook\" data-bind=\"evHook\" value=\"demo\"></div>")
+        b.push_str("<div class=\"field\"><label>Run ID (for signal)</label><input id=\"ev-run-id\" data-bind=\"evRunId\" placeholder=\"run_...\"></div>")
+        b.push_str("<div class=\"field\"><label>Signal Name</label><input id=\"ev-sig-name\" data-bind=\"evSigName\" value=\"go\"></div>")
+        b.push_str("</div>")
+        b.push_str("<div class=\"field\"><label>JSON Payload</label><textarea id=\"ev-payload\" data-bind=\"evPayload\">{\"event\":\"manual_dispatch\",\"ok\":true}</textarea></div>")
+        b.push_str("<div style=\"display:flex;gap:8px;flex-wrap:wrap;margin-top:10px\"><button class=\"btn-primary\" type=\"button\" data-on:click=\"@post('/console/ds/event?kind=subject')\">Publish Subject Event</button><button class=\"btn-ok\" type=\"button\" data-on:click=\"@post('/console/ds/event?kind=webhook')\">Fire Webhook</button><button type=\"button\" data-on:click=\"@post('/console/ds/event?kind=signal')\">Send Signal to Run</button></div></div>")
+
+        // Tab 4: Register Workflow / Templates
+        b.push_str("<div id=\"tab-wf\" data-show=\"$$tab === 'wf'\" style=\"display:none\"><form data-on:submit=\"@post('/console/ds/workflow')\">")
+        b.push_str("<div class=\"chips\"><span class=\"chip\" data-on:click=\"$$wfJson = window.__dbTplJson('review')\">Template: Code Review DAG</span><span class=\"chip\" data-on:click=\"$$wfJson = window.__dbTplJson('echo')\">Template: Durable HTTP Echo</span><span class=\"chip\" data-on:click=\"$$wfJson = window.__dbTplJson('saga')\">Template: Saga + Map + Sleep + Approval</span></div>")
+        b.push_str("<div class=\"field\"><label>Workflow JSON</label><textarea id=\"wf-json-in\" data-bind=\"wfJson\" style=\"min-height:150px\"></textarea></div>")
+        b.push_str("<div style=\"margin-top:10px\"><button class=\"btn-primary\" type=\"submit\">Validate &amp; Register Workflow</button></div></form></div>")
+        b.push_str("</div>")
+    }
+
+    // Bottom Realtime Panel Row 1: Timers & Approvals + Task Queue (with inline JSON output)
+    b.push_str("<div class=\"panel-row\">")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Scheduled Timers &amp; Countdowns</div><span class=\"card-meta\">live tick</span></div><div id=\"list-timers\" class=\"timer-list\"></div><div class=\"card-hdr\" style=\"margin-top:14px\"><div class=\"card-title\">Pending Approvals</div><span class=\"card-meta\">single-use CAS token</span></div><div id=\"list-approvals\"></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Live Task Queue Controls</div><span class=\"card-meta\">1-click complete/fail</span></div>")
+    b.push_str("<div class=\"inline-out\"><span class=\"pill\">Output JSON:</span><input id=\"task-output-in\" data-bind=\"taskOutput\" value=\"{&quot;ok&quot;:true,&quot;issues&quot;:0}\"></div>")
+    b.push_str("<div class=\"tbl-scroll\"><table><thead><tr><th>Task</th><th>Step</th><th>Status</th><th>A/I</th><th>Action</th></tr></thead><tbody id=\"tbl-tasks\"></tbody></table></div></div>")
+    b.push_str("</div>")
+
+    // Bottom Realtime Panel Row 2: Live Runs + Triggers
+    b.push_str("<div class=\"panel-row\">")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Recent Runs</div>${ds_link("/console/runs", "View all →")}</div><div class=\"tbl-scroll\"><table><thead><tr><th>Run ID</th><th>Workflow</th><th>Status</th><th>Dur</th><th>Trigger</th><th></th></tr></thead><tbody id=\"tbl-runs\"></tbody></table></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Configured Triggers</div>${ds_link("/console/triggers", "Manage →")}</div><div class=\"tbl-scroll\"><table><thead><tr><th>ID</th><th>Workflow</th><th>Kind</th><th>State</th><th>Action</th></tr></thead><tbody id=\"tbl-triggers\"></tbody></table></div></div>")
+    b.push_str("</div>")
+
+    // Realtime Event Ticker
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Realtime Event Stream</div><span class=\"card-meta\">Datastar SSE /console/ds/live · latest 40</span></div><div id=\"list-events\" class=\"ticker\"></div></div>")
+
+    ("Dashboard", "dash", b.finish())
+}
+
+priv fn render_workflows(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let rows = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs ORDER BY name ASC".query_as<dagblood.store.WorkflowRow>()?
+    let b = std.text.Builder.new()
+    b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Name</th><th>Version</th><th>Hash</th><th>Steps</th><th>Action</th></tr></thead><tbody>")
+    for w in rows {
+        let wf_opt: Option<dagblood.dag.WorkflowDef> = try dagblood.dag.parse_workflow_json(w.def_json)
+        let step_count: u64 = match wf_opt {
+            .Some(wf) => wf.steps.len()
+            .None => 0
+        }
+        let short_hash = if w.def_hash.len() > 12 { w.def_hash[0..12].clone() } else { w.def_hash.clone() }
+        let link = ds_link("/console/workflows/${w.name}", "<b>${dagblood.html.esc(w.name)}</b>")
+        b.push_str("<tr><td>$link</td><td>${dagblood.html.esc(w.version)}</td><td><code>${dagblood.html.esc(short_hash)}</code></td><td>$step_count</td><td><form class=\"inline\" method=\"post\" action=\"/console/actions/run/start\" data-on:submit=\"@post('/console/actions/run/start', {contentType:'form'})\"><input type=\"hidden\" name=\"workflow\" value=\"${dagblood.html.esc(w.name)}\"><input type=\"hidden\" name=\"input\" value=\"{}\"><button class=\"btn-ok btn-sm\" type=\"submit\">Start Run</button></form></td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+    ("Workflows", "workflows", b.finish())
+}
+
+priv fn render_workflow_detail(name: str, cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let row_opt = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs WHERE name = $name".query_opt<dagblood.store.WorkflowRow>()?
+    let .Some(w) = row_opt else {
+        return ("Not Found", "workflows", "<p>Workflow not found.</p>")
+    }
+    let b = std.text.Builder.new()
+    b.push_str("<div class=\"card\"><div><b>${dagblood.html.esc(w.name)}</b> v${dagblood.html.esc(w.version)} · Hash <code>${dagblood.html.esc(w.def_hash)}</code></div>")
+    b.push_str("<form method=\"post\" action=\"/console/actions/run/start\" data-on:submit=\"@post('/console/actions/run/start', {contentType:'form'})\" style=\"margin-top:10px;display:flex;gap:8px;flex-wrap:wrap\"><input type=\"hidden\" name=\"workflow\" value=\"${dagblood.html.esc(w.name)}\"><input name=\"input\" value=\"{}\" style=\"max-width:340px\"> <button class=\"btn-primary\" type=\"submit\">Start Run</button></form></div>")
+    b.push_str("<h2>Interactive DAG Graph</h2><div class=\"card\"><div id=\"dag-wf\" class=\"dag-canvas\" data-init=\"window.__dbMountDags()\" data-dag-json=\"${dagblood.html.esc(w.def_json)}\"></div><div id=\"dag-wf-insp\" class=\"dag-inspector\"></div></div>")
+    let wf_opt: Option<dagblood.dag.WorkflowDef> = try dagblood.dag.parse_workflow_json(w.def_json)
+    if wf_opt is .Some(wf) {
+        b.push_str("<h2>DAG Steps</h2><div class=\"dag\">")
+        for st in wf.steps {
+            let deps = if st.depends_on.is_empty() { "root" } else { "after: ${dagblood.json.str_array_json(st.depends_on)}" }
+            b.push_str("<div class=\"node\"><div class=\"nid\">${dagblood.html.esc(st.id)}</div><div class=\"ntype\">${dagblood.html.esc(st.step_type.as_str())}</div>")
+            if !st.task.is_empty() { b.push_str("<div><code>${dagblood.html.esc(st.task)}</code></div>") }
+            b.push_str("<div class=\"pill\">${dagblood.html.esc(deps)}</div></div>")
+        }
+        b.push_str("</div>")
+    }
+    b.push_str("<h2>Raw Definition JSON</h2><pre>${dagblood.html.esc(w.def_json)}</pre>")
+    ("Workflow: $name", "workflows", b.finish())
+}
+
+priv fn render_triggers(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let rows = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers ORDER BY created_at_ms DESC".query_as<dagblood.store.TriggerRow>()?
+    let b = std.text.Builder.new()
+    b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>ID</th><th>Workflow</th><th>Kind</th><th>Status</th><th>Config</th><th>Next Fire</th><th>Actions</th></tr></thead><tbody>")
+    for t in rows {
+        let st_lbl = if t.enabled == 1 { "enabled" } else { "disabled" }
+        let next_s = if t.next_fire_ms > 0 { dagblood.cron.format_iso_utc(t.next_fire_ms) } else { "—" }
+        let toggle_val = if t.enabled == 1 { "0" } else { "1" }
+        let toggle_lbl = if t.enabled == 1 { "Disable" } else { "Enable" }
+        b.push_str("<tr><td><code>${dagblood.html.esc(t.id)}</code></td><td>${dagblood.html.esc(t.workflow_name)}</td><td>${dagblood.html.esc(t.kind)}</td><td>${badge(st_lbl)}</td><td><code>${dagblood.html.esc(t.config_json)}</code></td><td>$next_s</td><td style=\"white-space:nowrap\">")
+        b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/trigger/toggle\" data-on:submit=\"@post('/console/actions/trigger/toggle', {contentType:'form'})\"><input type=\"hidden\" name=\"id\" value=\"${dagblood.html.esc(t.id)}\"><input type=\"hidden\" name=\"enabled\" value=\"$toggle_val\"><button class=\"btn-sm\" type=\"submit\">$toggle_lbl</button></form> ")
+        b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/trigger/fire\" data-on:submit=\"@post('/console/actions/trigger/fire', {contentType:'form'})\"><input type=\"hidden\" name=\"id\" value=\"${dagblood.html.esc(t.id)}\"><button class=\"btn-ok btn-sm\" type=\"submit\">Fire</button></form></td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+    ("Triggers", "triggers", b.finish())
+}
+
+priv fn render_workers(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let rows = sql"SELECT worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status FROM workers ORDER BY last_heartbeat_ms DESC".query_as<dagblood.store.WorkerRow>()?
+    let b = std.text.Builder.new()
+    b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Worker ID</th><th>Status</th><th>Groups</th><th>Tasks</th><th>Last Heartbeat</th></tr></thead><tbody>")
+    for w in rows {
+        b.push_str("<tr><td><code>${dagblood.html.esc(w.worker_id)}</code></td><td>${badge(w.status)}</td><td><code>${dagblood.html.esc(w.groups_json)}</code></td><td><code>${dagblood.html.esc(w.tasks_json)}</code></td><td>${dagblood.cron.format_iso_utc(w.last_heartbeat_ms)}</td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+    ("Workers", "workers", b.finish())
+}
+
+priv fn render_runs(wf_f: str, st_f: str, cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let rows = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs ORDER BY created_at_ms DESC LIMIT 100".query_as<dagblood.store.RunRow>()?
+    let b = std.text.Builder.new()
+    b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Run ID</th><th>Workflow</th><th>Status</th><th>Trigger</th><th>Created</th></tr></thead><tbody>")
+    for r in rows {
+        if !wf_f.is_empty() && r.workflow_name != wf_f { continue }
+        if !st_f.is_empty() && r.status != st_f { continue }
+        let link = ds_link("/console/runs/${r.id}", "<code>${dagblood.html.esc(r.id)}</code>")
+        b.push_str("<tr><td>$link</td><td>${dagblood.html.esc(r.workflow_name)}</td><td>${badge(r.status)}</td><td>${dagblood.html.esc(if r.trigger_id.is_empty() { "manual" } else { r.trigger_id })}</td><td>${dagblood.cron.format_iso_utc(r.created_at_ms)}</td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+    ("Runs", "runs", b.finish())
+}
+
+priv fn render_run_detail(run_id: str, cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let run_opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
+    let .Some(r) = run_opt else {
+        return ("Run Not Found", "runs", "<p>Run not found.</p>")
+    }
+    let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
+    let events = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE run_id = $run_id ORDER BY seq ASC LIMIT 200".query_as<dagblood.store.EventRow>()?
+    let logs = sql"SELECT id, run_id, step_id, attempt, stream, line, created_at_ms FROM task_logs WHERE run_id = $run_id ORDER BY id ASC LIMIT 200".query_as<dagblood.store.TaskLogRow>()?
+
+    let def_json_opt = sql"SELECT def_json FROM workflow_def_revisions WHERE def_hash = ${r.def_hash}".scalar_opt<str>()?
+    let def_json = def_json_opt ?? "{\"steps\":[]}"
+    let st_pairs: Vec<(str, str)> = []
+    for s in steps {
+        st_pairs.push((s.step_id.clone(), "{\"status\":${dagblood.json.quote(s.status)},\"attempt\":${s.attempt},\"iteration\":${s.iteration}}"))
+    }
+    let st_map_json = dagblood.json.obj_from_raw(st_pairs)
+
+    let b = std.text.Builder.new()
+    b.push_str("<div class=\"card\"><div><b>${dagblood.html.esc(r.workflow_name)}</b> ${badge(r.status)}</div><div class=\"pill\">ID: <code>${dagblood.html.esc(r.id)}</code> · Def: <code>${dagblood.html.esc(r.def_hash)}</code></div>")
+    if !dagblood.engine.is_run_terminal(r.status) {
+        b.push_str("<form method=\"post\" action=\"/console/actions/run/cancel\" data-on:submit=\"@post('/console/actions/run/cancel', {contentType:'form'})\" style=\"margin-top:8px\"><input type=\"hidden\" name=\"run_id\" value=\"${dagblood.html.esc(r.id)}\"><button class=\"btn-danger\" type=\"submit\">Cancel Run</button></form>")
+    }
+    if !r.error_text.is_empty() { b.push_str("<pre>${dagblood.html.esc(r.error_text)}</pre>") }
+    b.push_str("</div><h2>Live Run DAG</h2><div class=\"card\"><div id=\"dag-run\" class=\"dag-canvas\" data-init=\"window.__dbMountDags()\" data-dag-json=\"${dagblood.html.esc(def_json)}\" data-step-states=\"${dagblood.html.esc(st_map_json)}\"></div><div id=\"dag-run-insp\" class=\"dag-inspector\"></div></div>")
+    b.push_str("<h2>Steps</h2><div class=\"dag\">")
+    for s in steps {
+        b.push_str("<div class=\"node\"><div class=\"nid\">${dagblood.html.esc(s.step_id)}</div><div class=\"ntype\">${dagblood.html.esc(s.step_type)} · ${badge(s.status)}</div><div class=\"pill\">attempt ${s.attempt}/${s.max_attempts} · iter ${s.iteration}</div>")
+        if !s.checkpoint_data.is_empty() { b.push_str("<div class=\"pill\">ckpt: <code>${dagblood.html.esc(s.checkpoint_data)}</code></div>") }
+        if s.step_type == "approval" && s.status == "waiting" && !s.approval_token.is_empty() {
+            b.push_str("<div style=\"margin-top:8px\">")
+            b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/approval\" data-on:submit=\"@post('/console/actions/approval', {contentType:'form'})\"><input type=\"hidden\" name=\"run_id\" value=\"${dagblood.html.esc(r.id)}\"><input type=\"hidden\" name=\"step_id\" value=\"${dagblood.html.esc(s.step_id)}\"><input type=\"hidden\" name=\"action\" value=\"approve\"><input type=\"hidden\" name=\"token\" value=\"${dagblood.html.esc(s.approval_token)}\"><button class=\"btn-ok btn-sm\" type=\"submit\">Approve</button></form> ")
+            b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/approval\" data-on:submit=\"@post('/console/actions/approval', {contentType:'form'})\"><input type=\"hidden\" name=\"run_id\" value=\"${dagblood.html.esc(r.id)}\"><input type=\"hidden\" name=\"step_id\" value=\"${dagblood.html.esc(s.step_id)}\"><input type=\"hidden\" name=\"action\" value=\"reject\"><input type=\"hidden\" name=\"token\" value=\"${dagblood.html.esc(s.approval_token)}\"><button class=\"btn-danger btn-sm\" type=\"submit\">Reject</button></form></div>")
+        }
+        b.push_str("</div>")
+    }
+    b.push_str("</div><h2>Event Timeline</h2><div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Seq</th><th>Type</th><th>Step</th><th>Payload</th><th>At</th></tr></thead><tbody>")
+    for e in events {
+        b.push_str("<tr><td>${e.seq}</td><td><code>${dagblood.html.esc(e.event_type)}</code></td><td><code>${dagblood.html.esc(e.step_id)}</code></td><td><code>${dagblood.html.esc(e.payload_json)}</code></td><td>${dagblood.cron.format_iso_utc(e.created_at_ms)}</td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+    if !logs.is_empty() {
+        b.push_str("<h2>Task Logs</h2><pre>")
+        for l in logs {
+            b.push_str("[${dagblood.html.esc(l.step_id)} #${l.attempt}] ${dagblood.html.esc(l.line)}\n")
+        }
+        b.push_str("</pre>")
+    }
+    ("Run: $run_id", "runs", b.finish())
+}
+
+priv fn render_dlq(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let rows = sql"SELECT seq, run_id, step_id, task_name, error_text, payload_json, discarded_at_ms, soft_discarded_at_ms, replayed_at_ms, created_at_ms FROM dlq ORDER BY seq DESC LIMIT 100".query_as<dagblood.store.DlqRow>()?
+    let b = std.text.Builder.new()
+    b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Seq</th><th>Run / Step</th><th>Task</th><th>Error</th><th>State</th><th>Actions</th></tr></thead><tbody>")
+    for d in rows {
+        let state = if d.discarded_at_ms > 0 { "discarded" } else if d.soft_discarded_at_ms > 0 { "soft-discarded" } else if d.replayed_at_ms > 0 { "replayed" } else { "dlq" }
+        let rlink = ds_link("/console/runs/${d.run_id}", "<code>${dagblood.html.esc(d.run_id)}</code>")
+        b.push_str("<tr><td>${d.seq}</td><td>$rlink / <code>${dagblood.html.esc(d.step_id)}</code></td><td><code>${dagblood.html.esc(d.task_name)}</code></td><td>${dagblood.html.esc(d.error_text)}</td><td>${badge(state)}</td><td style=\"white-space:nowrap\">")
+        if d.discarded_at_ms == 0 {
+            b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/dlq/replay\" data-on:submit=\"@post('/console/actions/dlq/replay', {contentType:'form'})\"><input type=\"hidden\" name=\"seq\" value=\"${d.seq}\"><button class=\"btn-ok btn-sm\" type=\"submit\">Replay</button></form> ")
+            if d.soft_discarded_at_ms > 0 {
+                b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/dlq/undo\" data-on:submit=\"@post('/console/actions/dlq/undo', {contentType:'form'})\"><input type=\"hidden\" name=\"seq\" value=\"${d.seq}\"><button class=\"btn-sm\" type=\"submit\">Undo</button></form> ")
+            } else {
+                b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/dlq/discard\" data-on:submit=\"@post('/console/actions/dlq/discard', {contentType:'form'})\"><input type=\"hidden\" name=\"seq\" value=\"${d.seq}\"><input type=\"hidden\" name=\"hard\" value=\"0\"><button class=\"btn-sm\" type=\"submit\">Soft Discard</button></form> ")
+            }
+            b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/dlq/discard\" data-on:submit=\"@post('/console/actions/dlq/discard', {contentType:'form'})\"><input type=\"hidden\" name=\"seq\" value=\"${d.seq}\"><input type=\"hidden\" name=\"hard\" value=\"1\"><button class=\"btn-danger btn-sm\" type=\"submit\">Discard</button></form>")
+        }
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+    ("Dead Letters", "dlq", b.finish())
+}
+
+priv fn render_logs(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let logs = sql"SELECT id, run_id, step_id, attempt, stream, line, created_at_ms FROM task_logs ORDER BY id DESC LIMIT 200".query_as<dagblood.store.TaskLogRow>()?
+    let b = std.text.Builder.new()
+    b.push_str("<pre>")
+    for l in logs {
+        b.push_str("${dagblood.cron.format_iso_utc(l.created_at_ms)} [${dagblood.html.esc(l.run_id)}/${dagblood.html.esc(l.step_id)}] ${dagblood.html.esc(l.line)}\n")
+    }
+    b.push_str("</pre>")
+    ("Logs", "logs", b.finish())
+}
+
+priv fn render_metrics(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let text = dagblood.metrics.export_prometheus()?
+    ("Metrics", "metrics", "<p><a href=\"/metrics\">Raw Prometheus exposition</a></p><pre>${dagblood.html.esc(text)}</pre>")
+}
+
+priv fn render_audit(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let rows = sql"SELECT id, actor, action, target_type, target_id, details_json, created_at_ms FROM audit_log ORDER BY id DESC LIMIT 100".query_as<dagblood.store.AuditRow>()?
+    let b = std.text.Builder.new()
+    b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>At</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th></tr></thead><tbody>")
+    for a in rows {
+        b.push_str("<tr><td>${dagblood.cron.format_iso_utc(a.created_at_ms)}</td><td>${dagblood.html.esc(a.actor)}</td><td><code>${dagblood.html.esc(a.action)}</code></td><td>${dagblood.html.esc(a.target_type)}:${dagblood.html.esc(a.target_id)}</td><td><code>${dagblood.html.esc(a.details_json)}</code></td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+    ("Audit Log", "audit", b.finish())
+}
+
+priv fn render_concurrency(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let leases = sql"SELECT lease_key, holder_id, expires_at_ms FROM leases ORDER BY expires_at_ms ASC".query_as<dagblood.store.LeaseRow>()?
+    let b = std.text.Builder.new()
+    b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Lease Key</th><th>Holder</th><th>Expires</th></tr></thead><tbody>")
+    for l in leases {
+        b.push_str("<tr><td><code>${dagblood.html.esc(l.lease_key)}</code></td><td><code>${dagblood.html.esc(l.holder_id)}</code></td><td>${dagblood.cron.format_iso_utc(l.expires_at_ms)}</td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+    ("Concurrency & Leases", "concurrency", b.finish())
+}
+
+priv fn render_storage(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let tables = ["workflow_defs", "workflow_def_revisions", "runs", "step_states", "events", "task_queue", "timers", "signals", "agent_inputs", "triggers", "trigger_history", "http_responses", "http_idempotency", "dlq", "task_logs", "workers", "leases", "audit_log", "worker_tokens", "subject_events", "rate_limit_hits"]
+    let b = std.text.Builder.new()
+    b.push_str("<p>Storage engine: <b>pure-Blood SQLite (bsqlite)</b> · Path: <code>${dagblood.html.esc(cfg.db_path)}</code></p><div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Table</th><th>Rows</th></tr></thead><tbody>")
+    for tbl in tables {
+        let cnt = dagblood.store.count_table(tbl)?
+        b.push_str("<tr><td><code>$tbl</code></td><td>$cnt</td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+    ("Storage", "storage", b.finish())
+}
+
+priv fn render_config(cfg: ConsoleConfig) -> (str, str, str) {
+    let auth_mode = if is_loopback_bind(cfg.bind_addr) { "loopback" }
+        else if !cfg.password.is_empty() && !cfg.trust_forwarded_auth { "basic" }
+        else if cfg.trust_forwarded_auth && cfg.password.is_empty() { "forward" }
+        else { "disabled" }
+    let body = "<div class=\"card\"><table><tbody><tr><th>Bind Address</th><td><code>${dagblood.html.esc(cfg.bind_addr)}</code></td></tr><tr><th>DB Path</th><td><code>${dagblood.html.esc(cfg.db_path)}</code></td></tr><tr><th>Console Auth Mode</th><td><code>$auth_mode</code></td></tr><tr><th>Read-Only Mode</th><td><code>${cfg.readonly}</code></td></tr><tr><th>Hypermedia Engine</th><td><code>Datastar v1.0.5 (embedded)</code></td></tr></tbody></table></div>"
+    ("Config", "config", body)
+}

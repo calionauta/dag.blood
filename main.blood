@@ -1,0 +1,112 @@
+namespace dagblood
+
+/// Entry point for `dagblood` CLI, embedded `demo`, and `serve` daemon.
+pub fn main() needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+} {
+    let args = std.os.args()
+    let pos = dagblood.cli.positional_args(args)
+    if pos.is_empty() || pos[0] == "help" || pos[0] == "--help" || pos[0] == "-h" {
+        let _ = try dagblood.cli.print_help()
+        return
+    }
+
+    match pos[0] {
+        "demo" => {
+            try { dagblood.demo.run_demo()? } catch {
+                std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("demo io error: $path")
+                _ => std.sys.Stdio.eprintln("demo error")
+            }
+        }
+        "init" => {
+            if pos.len() < 2 {
+                std.sys.Stdio.eprintln("usage: dagblood init <name>")
+                return
+            }
+            try { dagblood.cli.init_project(pos[1])? } catch {
+                e => std.sys.Stdio.eprintln("init error: $e")
+            }
+        }
+        "serve" => {
+            let bind_addr = dagblood.cli.flag_or_env(args, "--addr", "DAGBLOOD_HTTP_ADDR", "127.0.0.1:8080")
+            let db_path = dagblood.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
+            let password = std.sys.Env.var("DAGBLOOD_CONSOLE_PASSWORD") ?? ""
+            let trust_fwd = (std.sys.Env.var("DAGBLOOD_CONSOLE_TRUST_FORWARDED_AUTH") ?? "") == "true"
+            let readonly = (std.sys.Env.var("DAGBLOOD_CONSOLE_READONLY") ?? "") == "true"
+            let cfg = dagblood.console.ConsoleConfig {
+                bind_addr: bind_addr.clone(),
+                db_path: db_path.clone(),
+                password,
+                trust_forwarded_auth: trust_fwd,
+                readonly,
+            }
+            run_serve(cfg)
+        }
+        _ => {
+            let server = dagblood.cli.flag_or_env(args, "--server", "DAGBLOOD_SERVER", "http://127.0.0.1:8080")
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                let code = try { dagblood.cli.run_remote(args, pos, server)? } catch {
+                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: $path"); 1 }
+                    _ => { std.sys.Stdio.eprintln("cli error connecting to $server"); 1 }
+                }
+                let _ = code
+            }
+        }
+    }
+}
+
+priv fn run_serve(cfg: dagblood.console.ConsoleConfig) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+} {
+    let (ip, port) = dagblood.cli.parse_bind_addr(cfg.bind_addr)
+    let auth_mode = if dagblood.console.is_loopback_bind(cfg.bind_addr) { "loopback" }
+        else if !cfg.password.is_empty() && !cfg.trust_forwarded_auth { "basic" }
+        else if cfg.trust_forwarded_auth && cfg.password.is_empty() { "forward" }
+        else { "disabled (non-loopback without auth returns 503)" }
+
+    try {
+        provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions {}), dagblood.console.LiveConfig(cfg), dagblood.api.DagBloodApp } {
+            dagblood.store.migrate()?
+            let listener = http.listen_on(ip, port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { signals.close() ?? () }
+
+            std.sys.Stdio.eprintln("dagblood listening on http://${cfg.bind_addr}")
+            std.sys.Stdio.eprintln("  console: http://${cfg.bind_addr}/console/ (auth=$auth_mode)")
+            std.sys.Stdio.eprintln("  sqlite:  ${cfg.db_path}")
+
+            let opts = http.ServeOptions { addr: ip, tick_ms: .Some(200) }
+            http.serve_on_signals(listener, signals, opts, { _ =>
+                let _ = try dagblood.engine.tick_once(dagblood.store.now_ms())
+                http.TickAction.Continue
+            })?
+        }
+    } catch {
+        std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("server io error: $path")
+        _ => std.sys.Stdio.eprintln("server error")
+    }
+}
+
+pub fn greet() -> str {
+    "hello from dagblood\n"
+}
+
+test "greets" {
+    assert greet() == "hello from dagblood\n"
+}

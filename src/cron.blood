@@ -1,0 +1,163 @@
+namespace dagblood.cron
+
+/// Resolve a timezone name or fixed offset string (`UTC`, `America/Sao_Paulo`,
+/// `America/New_York`, `America/Los_Angeles`, `Europe/London`, `+03:00`, `-05:00`)
+/// into seconds east of UTC.
+pub fn resolve_tz_offset_secs(tz: str) -> Result<i64, str> {
+    let s = tz.trim()
+    if s.is_empty() || s == "UTC" || s == "Z" || s == "Etc/UTC" || s == "GMT" {
+        return .Ok(0)
+    }
+    match s {
+        "America/Sao_Paulo" | "America/Argentina/Buenos_Aires" => return .Ok(-3 * 3600)
+        "America/New_York" | "EST" => return .Ok(-5 * 3600)
+        "EDT" => return .Ok(-4 * 3600)
+        "America/Chicago" | "CST" => return .Ok(-6 * 3600)
+        "America/Denver" | "MST" => return .Ok(-7 * 3600)
+        "America/Los_Angeles" | "PST" => return .Ok(-8 * 3600)
+        "PDT" => return .Ok(-7 * 3600)
+        "Europe/London" => return .Ok(0)
+        "Europe/Paris" | "Europe/Berlin" | "CET" => return .Ok(3600)
+        "Asia/Tokyo" | "JST" => return .Ok(9 * 3600)
+        "Asia/Shanghai" => return .Ok(8 * 3600)
+        _ => ()
+    }
+    // Parse ±HH:MM or ±HHMM
+    if s.len() >= 5 && (s.byte(0) == '+' || s.byte(0) == '-') {
+        let sign: i64 = if s.byte(0) == '-' { -1 } else { 1 }
+        let rest = s[1..s.len()].clone()
+        let parts = rest.split(":")
+        let (hh_s, mm_s) = if parts.len() == 2 {
+            (parts[0].clone(), parts[1].clone())
+        } else if rest.len() == 4 {
+            (rest[0..2].clone(), rest[2..4].clone())
+        } else {
+            return .Err("invalid timezone offset: $s")
+        }
+        let hh = try { std.num.parse_i64(hh_s)? } catch { _ => return .Err("invalid timezone hours: $s") }
+        let mm = try { std.num.parse_i64(mm_s)? } catch { _ => return .Err("invalid timezone minutes: $s") }
+        if hh < 0 || hh > 14 || mm < 0 || mm > 59 {
+            return .Err("timezone offset out of range: $s")
+        }
+        return .Ok(sign * (hh * 3600 + mm * 60))
+    }
+    .Err("unsupported timezone '$s' (use UTC, common IANA names, or ±HH:MM)")
+}
+
+/// Validate a 5-field cron expression using Blood's `pkg/schedule`.
+pub fn validate_expr(expr: str) -> Result<(), str> {
+    let parsed = try { schedule.CronSchedule.parse(expr)? } catch {
+        err => return .Err("invalid cron expression '$expr': $err")
+    }
+    let _ = parsed
+    .Ok(())
+}
+
+/// Compute the next fire time in Unix epoch milliseconds strictly after `after_ms`.
+pub fn next_fire_ms(expr: str, tz: str, after_ms: i64) -> Result<i64, str> {
+    let sched = try { schedule.CronSchedule.parse(expr)? } catch {
+        err => return .Err("invalid cron expression '$expr': $err")
+    }
+    let offset_secs = match resolve_tz_offset_secs(tz) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let after_ns = try { after_ms.checked_mul(1_000_000)? } catch {
+        _ => return .Err("timestamp overflow")
+    }
+    match sched.next_after_at_offset(after_ns, offset_secs) {
+        .Some(next_ns) => .Ok(next_ns / 1_000_000)
+        .None => .Err("cron expression '$expr' has no upcoming fire time")
+    }
+}
+
+/// Compute up to `count` upcoming fire timestamps (ms) for `trigger test`.
+pub fn preview_times(expr: str, tz: str, after_ms: i64, count: u64) -> Result<Vec<i64>, str> {
+    let sched = try { schedule.CronSchedule.parse(expr)? } catch {
+        err => return .Err("invalid cron expression '$expr': $err")
+    }
+    let offset_secs = match resolve_tz_offset_secs(tz) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+    let after_ns = try { after_ms.checked_mul(1_000_000)? } catch {
+        _ => return .Err("timestamp overflow")
+    }
+    let capped = if count == 0 { 5u64 } else if count > 50 { 50u64 } else { count }
+    let times_ns = sched.upcoming(after_ns, offset_secs, capped)
+    let out: Vec<i64> = []
+    for t in times_ns {
+        out.push(t / 1_000_000)
+    }
+    .Ok(move out)
+}
+
+/// Format epoch milliseconds as an ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
+/// Uses Howard Hinnant's civil-from-days algorithm (pure integer math, zero deps).
+pub fn format_iso_utc(epoch_ms: i64) -> str {
+    let secs = epoch_ms / 1_000
+    let days = secs / 86_400
+    let sod = secs % 86_400
+    if sod < 0 {
+        sod += 86_400
+        days -= 1
+    }
+    let z = days + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let hour = sod / 3600
+    let minute = (sod % 3600) / 60
+    let second = sod % 60
+    "${pad4(year)}-${pad2(m)}-${pad2(d)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}Z"
+}
+
+priv fn pad2(v: i64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+priv fn pad4(v: i64) -> str {
+    if v < 10 { "000$v" }
+    else if v < 100 { "00$v" }
+    else if v < 1000 { "0$v" }
+    else { "$v" }
+}
+
+/// Parse a simple RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) or epoch ms string.
+pub fn parse_instant_ms(raw: str) -> Result<i64, str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Err("empty timestamp")
+    }
+    // Plain integer milliseconds
+    let ms_opt: Option<i64> = try std.num.parse_i64(s)
+    if ms_opt is .Some(ms) {
+        return .Ok(ms)
+    }
+    if s.len() < 19 {
+        return .Err("invalid timestamp '$s'")
+    }
+    let y = try { std.num.parse_i64(s[0..4])? } catch { _ => return .Err("invalid year in '$s'") }
+    let mo = try { std.num.parse_i64(s[5..7])? } catch { _ => return .Err("invalid month in '$s'") }
+    let d = try { std.num.parse_i64(s[8..10])? } catch { _ => return .Err("invalid day in '$s'") }
+    let h = try { std.num.parse_i64(s[11..13])? } catch { _ => return .Err("invalid hour in '$s'") }
+    let mi = try { std.num.parse_i64(s[14..16])? } catch { _ => return .Err("invalid minute in '$s'") }
+    let sec = try { std.num.parse_i64(s[17..19])? } catch { _ => return .Err("invalid second in '$s'") }
+    if mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 {
+        return .Err("timestamp out of range: '$s'")
+    }
+    let adj_y = if mo <= 2 { y - 1 } else { y }
+    let era = if adj_y >= 0 { adj_y / 400 } else { (adj_y - 399) / 400 }
+    let yoe = adj_y - era * 400
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146_097 + doe - 719_468
+    .Ok((days * 86_400 + h * 3600 + mi * 60 + sec) * 1_000)
+}

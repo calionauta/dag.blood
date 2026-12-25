@@ -1,0 +1,296 @@
+namespace dagblood.dag
+
+/// Validation error raised when a workflow definition violates any DAG rule.
+@derive(Eq, Show)
+pub struct ValidationError {
+    pub message: str,
+}
+
+/// Validate a set of run/workflow labels (max 16 labels, valid key charset, value <= 256 bytes).
+pub fn validate_labels(labels: Vec<(str, str)>) fails { ValidationError } {
+    if labels.len() > MAX_LABELS {
+        fail ValidationError { message: "labels: at most $MAX_LABELS labels allowed, got ${labels.len()}" }
+    }
+    for pair in labels {
+        if !dagblood.subject.is_valid_label_key(pair.0) {
+            fail ValidationError { message: "labels: invalid key '${pair.0}'" }
+        }
+        if pair.1.len() > MAX_LABEL_VALUE_LEN {
+            fail ValidationError { message: "labels: value for '${pair.0}' exceeds $MAX_LABEL_VALUE_LEN bytes" }
+        }
+    }
+}
+
+priv fn validate_retry_policy(label: str, policy: RetryPolicy) fails { ValidationError } {
+    if policy.max_attempts < 0 || policy.max_attempts > RETRY_ATTEMPT_COUNT_MAX {
+        fail ValidationError { message: "$label: max_attempts must be in 0..=$RETRY_ATTEMPT_COUNT_MAX" }
+    }
+    if policy.initial_delay_ms < 0 || policy.max_delay_ms < 0 {
+        fail ValidationError { message: "$label: retry delays must not be negative" }
+    }
+    if policy.multiplier != 0.0 && (policy.multiplier < 1.0 || policy.multiplier > RETRY_MULTIPLIER_MAX || policy.multiplier != policy.multiplier) {
+        fail ValidationError { message: "$label: multiplier must be in [1, $RETRY_MULTIPLIER_MAX]" }
+    }
+}
+
+priv fn step_in_list(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Validate all 15 dagnats workflow rules, including acyclicity via `graph.DiGraph.toposort()`.
+pub fn validate(wf: WorkflowDef) fails { ValidationError } {
+    // Rule 1: non-empty name
+    if wf.name.trim().is_empty() {
+        fail ValidationError { message: "workflow name must not be empty" }
+    }
+    // Rule 2: at least one step
+    if wf.steps.is_empty() {
+        fail ValidationError { message: "workflow '${wf.name}' must contain at least one step" }
+    }
+    // Validate workflow-level fields
+    validate_labels(wf.labels)?
+    if wf.default_retry is .Some(dr) {
+        validate_retry_policy("default_retry", dr)?
+    }
+    if wf.concurrency.max_runs < 0 || wf.concurrency.max_steps < 0 || wf.concurrency.max_steps > MAX_TASK_CONCURRENCY {
+        fail ValidationError { message: "concurrency limits invalid (max_steps must be in 0..=$MAX_TASK_CONCURRENCY)" }
+    }
+    if wf.cancel_on.len() > MAX_CANCEL_ON {
+        fail ValidationError { message: "cancel_on supports at most $MAX_CANCEL_ON signals" }
+    }
+
+    // Rule 3: unique step IDs + build index map
+    let id_to_idx: Map<str, graph.NodeId> = Map.new()
+    let id_to_step: Map<str, u64> = Map.new()
+    let g: graph.DiGraph<(), ()> = graph.DiGraph.with_capacity<(), ()>(wf.steps.len(), wf.steps.len())
+
+    for i in 0..wf.steps.len() {
+        let st = wf.steps[i]
+        if st.id.trim().is_empty() {
+            fail ValidationError { message: "step ID must not be empty" }
+        }
+        if id_to_idx.contains(st.id) {
+            fail ValidationError { message: "duplicate step ID '${st.id}'" }
+        }
+        let nid = try { g.add_node(())? } catch {
+            _ => fail ValidationError { message: "graph node limit exceeded" }
+        }
+        id_to_idx.insert(st.id.clone(), nid)
+        id_to_step.insert(st.id.clone(), i)
+    }
+
+    // Validate each step
+    for i in 0..wf.steps.len() {
+        let st = wf.steps[i]
+        // Rule 4: task charset vs taskless step types
+        if st.step_type.requires_task() {
+            if !dagblood.subject.is_valid_task_name(st.task) {
+                fail ValidationError { message: "step '${st.id}': invalid or empty task name '${st.task}'" }
+            }
+        } else {
+            if !st.task.is_empty() {
+                fail ValidationError { message: "step '${st.id}' of type '${st.step_type.as_str()}' must not specify a task" }
+            }
+        }
+
+        // Rule 5: depends_on references existing step IDs + populate DAG edges
+        let to_nid = try { id_to_idx.get(st.id)? } catch { _ => fail ValidationError { message: "missing node" } }
+        for dep in st.depends_on {
+            if dep == st.id {
+                fail ValidationError { message: "step '${st.id}' cannot depend on itself" }
+            }
+            let .Some(from_nid) = id_to_idx.lookup(dep) else {
+                fail ValidationError { message: "step '${st.id}': depends_on unknown step '$dep'" }
+            }
+            try { g.add_edge(from_nid, to_nid, ())? } catch {
+                _ => fail ValidationError { message: "failed to add dependency edge" }
+            }
+        }
+
+        // Rule 6: on_failure target exists, not self, has no depends_on
+        if !st.on_failure.is_empty() {
+            if st.on_failure == st.id {
+                fail ValidationError { message: "step '${st.id}': on_failure cannot reference itself" }
+            }
+            let .Some(target_idx) = id_to_step.lookup(st.on_failure) else {
+                fail ValidationError { message: "step '${st.id}': on_failure unknown step '${st.on_failure}'" }
+            }
+            if !wf.steps[target_idx].depends_on.is_empty() {
+                fail ValidationError { message: "step '${st.id}': on_failure target '${st.on_failure}' must have no depends_on" }
+            }
+        }
+
+        // Rule 7: compensate follows same rules as on_failure
+        if !st.compensate.is_empty() {
+            if st.compensate == st.id {
+                fail ValidationError { message: "step '${st.id}': compensate cannot reference itself" }
+            }
+            let .Some(target_idx) = id_to_step.lookup(st.compensate) else {
+                fail ValidationError { message: "step '${st.id}': compensate unknown step '${st.compensate}'" }
+            }
+            if !wf.steps[target_idx].depends_on.is_empty() {
+                fail ValidationError { message: "step '${st.id}': compensate target '${st.compensate}' must have no depends_on" }
+            }
+        }
+
+        // Rule 8: retries & retry policy
+        if st.retries < 0 || st.retries > RETRY_ATTEMPT_COUNT_MAX {
+            fail ValidationError { message: "step '${st.id}': retries must be in 0..=$RETRY_ATTEMPT_COUNT_MAX" }
+        }
+        if st.retry is .Some(rp) {
+            validate_retry_policy("step '${st.id}' retry", rp)?
+        }
+
+        // Rules 9 & 10: typed step configs
+        match st.step_type {
+            .AgentLoop => {
+                if st.config_json.trim().is_empty() {
+                    fail ValidationError { message: "step '${st.id}': agent_loop requires config with max_iterations > 0" }
+                }
+                let cfg = try { parse_agent_loop_config(st.config_json)? } catch {
+                    dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': $message" }
+                }
+                if cfg.max_iterations <= 0 {
+                    fail ValidationError { message: "step '${st.id}': agent_loop max_iterations must be > 0" }
+                }
+            }
+            .Sleep => {
+                if st.config_json.trim().is_empty() {
+                    fail ValidationError { message: "step '${st.id}': sleep requires config" }
+                }
+                let cfg = try { parse_sleep_config(st.config_json)? } catch {
+                    dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': $message" }
+                }
+                let forms: u64 = 0
+                if cfg.duration_ms > 0 { forms += 1u64 }
+                if !cfg.cron.is_empty() { forms += 1u64 }
+                if !cfg.until_input_path.is_empty() { forms += 1u64 }
+                if forms != 1 {
+                    fail ValidationError { message: "step '${st.id}': sleep config must set exactly one of duration, cron, until_input_path" }
+                }
+                if (!cfg.cron_timezone.is_empty() || !cfg.cron_timezone_input_path.is_empty()) && cfg.cron.is_empty() {
+                    fail ValidationError { message: "step '${st.id}': sleep cron_timezone requires cron" }
+                }
+                if !cfg.cron_timezone.is_empty() && !cfg.cron_timezone_input_path.is_empty() {
+                    fail ValidationError { message: "step '${st.id}': set at most one of cron_timezone or cron_timezone_input_path" }
+                }
+            }
+            .SubWorkflow => {
+                let cfg = try { parse_sub_workflow_config(st.config_json)? } catch {
+                    dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': $message" }
+                }
+                if cfg.workflow.trim().is_empty() {
+                    fail ValidationError { message: "step '${st.id}': sub_workflow requires config.workflow" }
+                }
+            }
+            .WaitForEvent => {
+                let cfg = try { parse_wait_for_event_config(st.config_json)? } catch {
+                    dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': $message" }
+                }
+                if cfg.signal.trim().is_empty() {
+                    fail ValidationError { message: "step '${st.id}': wait_for_event requires config.signal" }
+                }
+            }
+            .Approval => {
+                try { parse_approval_config(st.config_json)? } catch {
+                    dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': $message" }
+                }
+            }
+            .Map => {
+                try { parse_map_config(st.config_json)? } catch {
+                    dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': $message" }
+                }
+            }
+            .Respond => {
+                let cfg = try { parse_respond_config(st.config_json)? } catch {
+                    dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': $message" }
+                }
+                if cfg.status < 100 || cfg.status > 599 {
+                    fail ValidationError { message: "step '${st.id}': respond status must be in 100..=599" }
+                }
+            }
+            _ => ()
+        }
+
+        // Rules 11 & 12: skip_if
+        if st.skip_if is .Some(sc) {
+            if !step_in_list(st.depends_on, sc.step_id) {
+                fail ValidationError { message: "step '${st.id}': skip_if.step_id '${sc.step_id}' must be in depends_on" }
+            }
+            if !dagblood.json.is_valid_op(sc.op) {
+                fail ValidationError { message: "step '${st.id}': invalid skip_if operator '${sc.op}'" }
+            }
+        }
+
+        // Rate limits
+        if (st.rate_limit is .Some(_)) && (st.keyed_rate_limit is .Some(_)) {
+            fail ValidationError { message: "step '${st.id}': cannot set both rate_limit and keyed_rate_limit" }
+        }
+        if st.rate_limit is .Some(rl) {
+            if rl.limit <= 0 || rl.period_ms <= 0 {
+                fail ValidationError { message: "step '${st.id}': rate_limit limit and period must be positive" }
+            }
+        }
+        if st.keyed_rate_limit is .Some(krl) {
+            if krl.key.is_empty() || krl.limit <= 0 || krl.period_ms <= 0 || krl.units <= 0 {
+                fail ValidationError { message: "step '${st.id}': invalid keyed_rate_limit" }
+            }
+        }
+
+        // Rule 15: max_task_concurrency & worker_group charset
+        if st.max_task_concurrency < 0 || st.max_task_concurrency > MAX_TASK_CONCURRENCY {
+            fail ValidationError { message: "step '${st.id}': max_task_concurrency must be in 0..=$MAX_TASK_CONCURRENCY" }
+        }
+        if !dagblood.subject.is_valid_worker_group(st.worker_group) {
+            fail ValidationError { message: "step '${st.id}': invalid worker_group '${st.worker_group}'" }
+        }
+
+        // Validate output_schema JSON if present
+        if !st.output_schema_json.is_empty() {
+            try { dagblood.json.parse(st.output_schema_json)? } catch {
+                dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': invalid output_schema JSON: $message" }
+            }
+        }
+    }
+
+    // Rule 13: DAG must be acyclic (via Blood's `graph.DiGraph.toposort`)
+    let _ = try { g.toposort()? } catch {
+        _ => fail ValidationError { message: "workflow '${wf.name}' contains a dependency cycle" }
+    }
+}
+
+/// Return step IDs in valid topological order (parents before children).
+pub fn topological_order(wf: WorkflowDef) -> Vec<str> fails { ValidationError } {
+    let g: graph.DiGraph<(), ()> = graph.DiGraph.with_capacity<(), ()>(wf.steps.len(), wf.steps.len())
+    let id_to_idx: Map<str, graph.NodeId> = Map.new()
+    for st in wf.steps {
+        let nid = try { g.add_node(())? } catch {
+            _ => fail ValidationError { message: "graph node limit exceeded" }
+        }
+        id_to_idx.insert(st.id.clone(), nid)
+    }
+    for st in wf.steps {
+        let to_nid = try { id_to_idx.get(st.id)? } catch { _ => fail ValidationError { message: "missing node" } }
+        for dep in st.depends_on {
+            if id_to_idx.lookup(dep) is .Some(from_nid) {
+                try { g.add_edge(from_nid, to_nid, ())? } catch {
+                    _ => fail ValidationError { message: "failed to add edge" }
+                }
+            }
+        }
+    }
+    let order = try { g.toposort()? } catch {
+        _ => fail ValidationError { message: "workflow '${wf.name}' contains a dependency cycle" }
+    }
+    let out: Vec<str> = []
+    for nid in order {
+        let idx = nid.index()
+        if wf.steps.get_view(idx) is .Some(st) {
+            out.push(st.id.clone())
+        }
+    }
+    move out
+}

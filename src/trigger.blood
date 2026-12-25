@@ -1,0 +1,425 @@
+namespace dagblood.trigger
+
+pub const MAX_TRIGGER_DEPTH: i64 = 10
+
+/// Request to create a trigger of any of the 5 dagnats kinds:
+/// `cron`, `webhook`, `subject`, `http`, or `run_terminal`.
+pub struct CreateTriggerRequest {
+    pub id: str = "",
+    pub workflow_name: str,
+    pub kind: str,
+    pub config_json: str,
+    pub enabled: bool = true,
+}
+
+priv fn compute_initial_next_fire(kind: str, config_json: str, now_ms: i64) -> Result<i64, str> {
+    if kind != "cron" {
+        return .Ok(0)
+    }
+    let cfg = try { dagblood.json.parse(config_json)? } catch {
+        dagblood.json.JsonError { message } => return .Err("invalid trigger config JSON: $message")
+    }
+    let expr = cfg.str_or("cron", cfg.str_or("expr", cfg.str_or("schedule", "")))
+    let tz = cfg.str_or("timezone", cfg.str_or("tz", "UTC"))
+    dagblood.cron.next_fire_ms(expr, tz, now_ms)
+}
+
+/// Validate and persist a new trigger definition.
+pub fn create_trigger(
+    req: CreateTriggerRequest,
+    actor: str,
+    now_ms: i64,
+) -> Result<dagblood.store.TriggerRow, dagblood.engine.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let wf = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs WHERE name = ${req.workflow_name}".query_opt<dagblood.store.WorkflowRow>()?
+    if wf is .None {
+        return .Err(dagblood.engine.EngineError.not_found("workflow '${req.workflow_name}' not found"))
+    }
+    let kind = req.kind.trim()
+    if kind != "cron" && kind != "webhook" && kind != "subject" && kind != "http" && kind != "run_terminal" {
+        return .Err(dagblood.engine.EngineError.bad_request("unknown trigger kind '$kind'"))
+    }
+    let cfg_val = try { dagblood.json.parse(req.config_json)? } catch {
+        dagblood.json.JsonError { message } => return .Err(dagblood.engine.EngineError.bad_request("invalid config_json: $message"))
+    }
+    // Kind-specific validation
+    match kind {
+        "cron" => {
+            let expr = cfg_val.str_or("cron", cfg_val.str_or("expr", cfg_val.str_or("schedule", "")))
+            if expr.is_empty() {
+                return .Err(dagblood.engine.EngineError.bad_request("cron trigger requires 'cron' expression"))
+            }
+            if dagblood.cron.validate_expr(expr) is .Err(e) {
+                return .Err(dagblood.engine.EngineError.bad_request(e))
+            }
+        }
+        "webhook" => {
+            let path = normalize_path(cfg_val.str_or("path", ""))
+            if path.is_empty() {
+                return .Err(dagblood.engine.EngineError.bad_request("webhook trigger requires 'path'"))
+            }
+        }
+        "subject" => {
+            let subj = cfg_val.str_or("subject", cfg_val.str_or("filter", ""))
+            if !dagblood.subject.is_valid_pattern(subj) {
+                return .Err(dagblood.engine.EngineError.bad_request("subject trigger has invalid pattern '$subj'"))
+            }
+        }
+        "http" => {
+            let path = normalize_path(cfg_val.str_or("path", ""))
+            if path.is_empty() {
+                return .Err(dagblood.engine.EngineError.bad_request("http trigger requires 'path'"))
+            }
+        }
+        "run_terminal" => {
+            let src = cfg_val.str_or("source_workflow", cfg_val.str_or("workflow", ""))
+            if src.is_empty() {
+                return .Err(dagblood.engine.EngineError.bad_request("run_terminal trigger requires 'source_workflow'"))
+            }
+        }
+        _ => ()
+    }
+
+    let next_fire = match compute_initial_next_fire(kind, req.config_json, now_ms) {
+        .Ok(n) => n
+        .Err(e) => return .Err(dagblood.engine.EngineError.bad_request(e))
+    }
+    let id = if req.id.trim().is_empty() { dagblood.store.gen_id("trg") } else { req.id.trim().clone() }
+    let enabled_i: i64 = if req.enabled { 1 } else { 0 }
+    let exists = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE id = $id".query_opt<dagblood.store.TriggerRow>()?
+    match exists {
+        .Some(_) => {
+            let _ = sql"UPDATE triggers SET workflow_name = ${req.workflow_name}, kind = $kind, config_json = ${req.config_json}, enabled = $enabled_i, next_fire_ms = $next_fire WHERE id = $id".exec()?
+        }
+        .None => {
+            let _ = sql"INSERT INTO triggers (id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms) VALUES ($id, ${req.workflow_name}, $kind, ${req.config_json}, $enabled_i, 0, $next_fire, $now_ms)".exec()?
+        }
+    }
+    dagblood.store.record_audit(actor, "trigger.create", "trigger", id, "{\"workflow\":${dagblood.json.quote(req.workflow_name)},\"kind\":${dagblood.json.quote(kind)}}", now_ms)?
+    let row = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE id = $id".query_one<dagblood.store.TriggerRow>()?
+    .Ok(move row)
+}
+
+/// Sync inline triggers declared inside a workflow JSON definition.
+pub fn sync_inline_triggers(
+    wf_name: str,
+    triggers: Vec<dagblood.dag.TriggerDef>,
+    actor: str,
+    now_ms: i64,
+) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    for i in 0..triggers.len() {
+        let t = triggers[i]
+        let tid = if t.id.is_empty() { "${wf_name}_trg_$i" } else { t.id.clone() }
+        let _ = create_trigger(CreateTriggerRequest {
+            id: tid,
+            workflow_name: wf_name.clone(),
+            kind: t.kind.clone(),
+            config_json: t.config_json.clone(),
+            enabled: t.enabled,
+        }, actor, now_ms)?
+    }
+}
+
+pub fn set_trigger_enabled(
+    id: str,
+    enabled: bool,
+    actor: str,
+    now_ms: i64,
+) -> Result<(), dagblood.engine.EngineError> needs { sql.Db } fails { sql.Error } {
+    let row_opt = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE id = $id".query_opt<dagblood.store.TriggerRow>()?
+    let .Some(row) = row_opt else {
+        return .Err(dagblood.engine.EngineError.not_found("trigger '$id' not found"))
+    }
+    let val: i64 = if enabled { 1 } else { 0 }
+    let next_fire = if enabled && row.kind == "cron" {
+        match compute_initial_next_fire("cron", row.config_json, now_ms) {
+            .Ok(t) => t
+            .Err(_) => row.next_fire_ms
+        }
+    } else {
+        row.next_fire_ms
+    }
+    let _ = sql"UPDATE triggers SET enabled = $val, next_fire_ms = $next_fire WHERE id = $id".exec()?
+    let action = if enabled { "trigger.enable" } else { "trigger.disable" }
+    dagblood.store.record_audit(actor, action, "trigger", id, "{}", now_ms)?
+    .Ok(())
+}
+
+pub fn delete_trigger(
+    id: str,
+    actor: str,
+    now_ms: i64,
+) -> Result<(), dagblood.engine.EngineError> needs { sql.Db } fails { sql.Error } {
+    let n = sql"DELETE FROM triggers WHERE id = $id".exec()?
+    if n == 0 {
+        return .Err(dagblood.engine.EngineError.not_found("trigger '$id' not found"))
+    }
+    dagblood.store.record_audit(actor, "trigger.delete", "trigger", id, "{}", now_ms)?
+    .Ok(())
+}
+
+priv fn record_trigger_history(
+    trigger_id: str,
+    run_id: str,
+    status: str,
+    payload_json: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO trigger_history (trigger_id, run_id, status, payload_json, fired_at_ms) VALUES ($trigger_id, $run_id, $status, $payload_json, $now_ms)".exec()?
+}
+
+/// Manually fire an existing trigger with an optional JSON payload.
+pub fn fire_trigger_manual(
+    id: str,
+    payload_json: str,
+    actor: str,
+    now_ms: i64,
+) -> Result<dagblood.store.RunRow, dagblood.engine.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let row_opt = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE id = $id".query_opt<dagblood.store.TriggerRow>()?
+    let .Some(row) = row_opt else {
+        return .Err(dagblood.engine.EngineError.not_found("trigger '$id' not found"))
+    }
+    let body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
+    let res = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+        workflow_name: row.workflow_name.clone(),
+        input_json: body.clone(),
+        trigger_id: row.id.clone(),
+    }, now_ms)?
+    match res {
+        .Ok(run) => {
+            let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = $id".exec()?
+            record_trigger_history(id, run.id, "fired", body, now_ms)?
+            dagblood.store.record_audit(actor, "trigger.fire", "trigger", id, "{\"run_id\":${dagblood.json.quote(run.id)}}", now_ms)?
+            .Ok(move run)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Strip leading/trailing slashes for canonical webhook/http trigger path matching.
+pub fn normalize_path(raw: str) -> str {
+    let s = raw.trim().clone()
+    while s.starts_with("/") {
+        s = s[1..s.len()].clone()
+    }
+    while s.ends_with("/") && s.len() > 0 {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+/// Fire all enabled `webhook` triggers matching `POST /hooks/{path}`.
+pub fn fire_webhook(
+    path: str,
+    payload_json: str,
+    now_ms: i64,
+) -> Result<Vec<str>, dagblood.engine.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let target = normalize_path(path)
+    let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"webhook"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
+    let started: Vec<str> = []
+    let body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
+    for trg in triggers {
+        let cfg = try { dagblood.json.parse(trg.config_json)? } catch { _ => continue }
+        let p = normalize_path(cfg.str_or("path", ""))
+        if p == target {
+            match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+                workflow_name: trg.workflow_name.clone(),
+                input_json: body.clone(),
+                trigger_id: trg.id.clone(),
+            }, now_ms)? {
+                .Ok(run) => {
+                    let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = ${trg.id}".exec()?
+                    record_trigger_history(trg.id, run.id, "fired", body, now_ms)?
+                    started.push(run.id)
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    .Ok(move started)
+}
+
+/// Publish an event to a NATS-compatible subject and fire matching `subject` triggers.
+pub fn publish_subject_event(
+    subject: str,
+    payload_json: str,
+    now_ms: i64,
+) -> Result<Vec<str>, dagblood.engine.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if !dagblood.subject.is_valid_subject(subject) {
+        return .Err(dagblood.engine.EngineError.bad_request("invalid subject '$subject'"))
+    }
+    let body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
+    let _ = sql"INSERT INTO subject_events (subject, payload_json, created_at_ms) VALUES ($subject, $body, $now_ms)".exec()?
+    let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"subject"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
+    let started: Vec<str> = []
+    for trg in triggers {
+        let cfg = try { dagblood.json.parse(trg.config_json)? } catch { _ => continue }
+        let pattern = cfg.str_or("subject", cfg.str_or("filter", ""))
+        if dagblood.subject.matches(pattern, subject) {
+            let envelope = "{\"subject\":${dagblood.json.quote(subject)},\"payload\":$body}"
+            match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+                workflow_name: trg.workflow_name.clone(),
+                input_json: envelope.clone(),
+                trigger_id: trg.id.clone(),
+            }, now_ms)? {
+                .Ok(run) => {
+                    let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = ${trg.id}".exec()?
+                    record_trigger_history(trg.id, run.id, "fired", envelope, now_ms)?
+                    started.push(run.id)
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    .Ok(move started)
+}
+
+/// Fire downstream `run_terminal` triggers when a run finishes (enforces MAX_TRIGGER_DEPTH).
+pub fn fire_run_terminal(
+    run_id: str,
+    wf_name: str,
+    status: str,
+    trigger_depth: i64,
+    output_json: str,
+    now_ms: i64,
+) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if trigger_depth >= MAX_TRIGGER_DEPTH {
+        return
+    }
+    let coarse = match status {
+        "completed" => "completed"
+        "cancelled" => "cancelled"
+        _ => "failed"
+    }
+    let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"run_terminal"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
+    for trg in triggers {
+        let cfg = try { dagblood.json.parse(trg.config_json)? } catch { _ => continue }
+        let src_wf = cfg.str_or("source_workflow", cfg.str_or("workflow", ""))
+        if src_wf != wf_name && src_wf != "*" {
+            continue
+        }
+        let want_status = cfg.str_or("status", cfg.str_or("on_status", "any"))
+        let status_ok = want_status == "any" || want_status == "" || want_status == coarse || want_status == status
+        if !status_ok {
+            continue
+        }
+        let payload = "{\"source_run_id\":${dagblood.json.quote(run_id)},\"source_workflow\":${dagblood.json.quote(wf_name)},\"status\":${dagblood.json.quote(status)},\"output\":${if output_json.is_empty() { "null" } else { output_json }}}"
+        match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+            workflow_name: trg.workflow_name.clone(),
+            input_json: payload.clone(),
+            trigger_id: trg.id.clone(),
+            trigger_depth: trigger_depth + 1,
+        }, now_ms)? {
+            .Ok(child) => {
+                let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = ${trg.id}".exec()?
+                record_trigger_history(trg.id, child.id, "fired", payload, now_ms)?
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+/// Result of matching a synchronous HTTP durable endpoint trigger.
+pub enum HttpTriggerMatch {
+    NotFound,
+    Cached(dagblood.store.HttpIdempotencyRow),
+    Started { run_id: str, timeout_ms: i64 },
+}
+
+/// Match `(method, /api/{path})` against enabled `http` triggers, honor `Idempotency-Key`,
+/// and start a durable run whose `respond` step populates `http_responses`.
+pub fn start_http_trigger(
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+    idem_key: str,
+    now_ms: i64,
+) -> HttpTriggerMatch needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let target = normalize_path(path)
+    // Check cached idempotent response first
+    if !idem_key.is_empty() {
+        let cached = sql"SELECT idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms FROM http_idempotency WHERE idem_key = $idem_key AND expires_at_ms > $now_ms".query_opt<dagblood.store.HttpIdempotencyRow>()?
+        if cached is .Some(row) {
+            return .Cached(move row)
+        }
+    }
+
+    let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"http"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
+    for trg in triggers {
+        let cfg = try { dagblood.json.parse(trg.config_json)? } catch { _ => continue }
+        let p = normalize_path(cfg.str_or("path", ""))
+        let m = cfg.str_or("method", "POST")
+        if p == target && (m == "*" || m == method) {
+            let timeout_ms: i64 = match cfg.get_str("timeout") {
+                .Some(ts) => dagblood.duration.parse_ms_or(ts, 15_000)
+                .None => cfg.i64_or("timeout_ms", 15_000)
+            }
+            let body_json = if body.trim().is_empty() {
+                "null"
+            } else {
+                let parsed = try { dagblood.json.parse(body)? } catch { _ => .Str(body.clone()) }
+                parsed.to_json()
+            }
+            let envelope = "{\"method\":${dagblood.json.quote(method)},\"path\":${dagblood.json.quote(target)},\"query\":${dagblood.json.quote(query)},\"body\":$body_json}"
+            match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+                workflow_name: trg.workflow_name.clone(),
+                input_json: envelope.clone(),
+                trigger_id: trg.id.clone(),
+                idempotency_key: idem_key.clone(),
+            }, now_ms)? {
+                .Ok(run) => {
+                    let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = ${trg.id}".exec()?
+                    record_trigger_history(trg.id, run.id, "fired", envelope, now_ms)?
+                    return .Started { run_id: run.id, timeout_ms }
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    .NotFound
+}
+
+/// Cache an HTTP trigger response for an `Idempotency-Key` (1-hour TTL).
+pub fn store_http_idempotency(
+    idem_key: str,
+    resp: dagblood.store.HttpResponseRow,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if idem_key.is_empty() { return }
+    let expires = now_ms + 3_600_000
+    let _ = sql"INSERT OR REPLACE INTO http_idempotency (idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms) VALUES ($idem_key, ${resp.run_id}, ${resp.status_code}, ${resp.content_type}, ${resp.headers_json}, ${resp.body_text}, $expires)".exec()?
+}
+
+/// Fire any due `cron` triggers and advance their `next_fire_ms` atomically.
+pub fn tick_cron_triggers(now_ms: i64) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let due = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"cron"} AND enabled = 1 AND next_fire_ms > 0 AND next_fire_ms <= $now_ms".query_as<dagblood.store.TriggerRow>()?
+    let fired: i64 = 0
+    for trg in due {
+        let cfg = try { dagblood.json.parse(trg.config_json)? } catch { _ => continue }
+        let expr = cfg.str_or("cron", cfg.str_or("expr", cfg.str_or("schedule", "")))
+        let tz = cfg.str_or("timezone", cfg.str_or("tz", "UTC"))
+        let next_ms = match dagblood.cron.next_fire_ms(expr, tz, now_ms) {
+            .Ok(n) => n
+            .Err(_) => 0
+        }
+        let claimed = sql"UPDATE triggers SET last_fired_ms = $now_ms, next_fire_ms = $next_ms WHERE id = ${trg.id} AND next_fire_ms = ${trg.next_fire_ms}".exec()?
+        if claimed > 0 {
+            let payload = match cfg.get("input") {
+                .Some(iv) => iv.to_json()
+                .None => "{\"trigger_id\":${dagblood.json.quote(trg.id)},\"scheduled_at_ms\":${trg.next_fire_ms}}"
+            }
+            match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+                workflow_name: trg.workflow_name.clone(),
+                input_json: payload.clone(),
+                trigger_id: trg.id.clone(),
+            }, now_ms)? {
+                .Ok(run) => {
+                    record_trigger_history(trg.id, run.id, "fired", payload, now_ms)?
+                    fired += 1
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    fired
+}

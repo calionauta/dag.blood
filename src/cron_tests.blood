@@ -1,0 +1,18 @@
+namespace dagblood.tests
+
+test "cron expressions timezones and iso formatting" {
+    assert dagblood.cron.validate_expr("*/5 * * * *").is_ok()
+    assert dagblood.cron.validate_expr("not a cron").is_err()
+
+    let base_ms: i64 = 1_700_000_000_000 // 2023-11-14T22:13:20Z
+    let next = dagblood.cron.next_fire_ms("*/5 * * * *", "UTC", base_ms)
+    assert next is .Ok(t) && t > base_ms
+
+    let times = dagblood.cron.preview_times("0 * * * *", "America/Sao_Paulo", base_ms, 3)
+    assert times is .Ok(ts) && ts.len() == 3
+    let iso = dagblood.cron.format_iso_utc(base_ms)
+    assert iso == "2023-11-14T22:13:20Z"
+    let parsed = dagblood.cron.parse_instant_ms("2023-11-14T22:13:20Z")
+    assert parsed is .Ok(ms) && ms == base_ms
+    assert dagblood.cron.resolve_tz_offset_secs("-03:00") is .Ok(-10_800)
+}

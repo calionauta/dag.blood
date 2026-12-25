@@ -1,0 +1,328 @@
+namespace dagblood.console
+
+@derive(sql.Row)
+priv struct TypeCountRow {
+    step_type: str,
+    cnt: i64,
+}
+
+@derive(sql.Row)
+priv struct StatusCountRow {
+    status: str,
+    cnt: i64,
+}
+
+@derive(sql.Row)
+priv struct RunTimingRow {
+    status: str,
+    created_at_ms: i64,
+    started_at_ms: i64,
+    completed_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct EventTimeRow {
+    event_type: str,
+    created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct ApprovalRow {
+    run_id: str,
+    step_id: str,
+    approval_token: str,
+    created_at_ms: i64,
+}
+
+/// Build the compact HH:MM UTC label for a bucket timestamp.
+priv fn hhmm_utc(epoch_ms: i64) -> str {
+    let iso = dagblood.cron.format_iso_utc(epoch_ms)
+    if iso.len() >= 16 { iso[11..16].clone() } else { iso }
+}
+
+/// Compute a rolling percentile value on a non-empty sorted `Vec<i64>` (index-clamped).
+priv fn sort_i64(move xs: Vec<i64>) -> Vec<i64> {
+    let n = xs.len()
+    let i: u64 = 1
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+        i += 1
+    }
+    move xs
+}
+
+/// Build a full realtime telemetry JSON snapshot directly from SQLite state.
+/// Powers the Dashboard KPIs, sparklines, spline throughput chart, status donut,
+/// latency histogram, step-type bars, interactive SVG DAG explorer, countdown timers,
+/// pending approvals, live task queue controls, and event ticker.
+pub fn build_live_telemetry_json(now_ms: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let wf_total = dagblood.store.count_table("workflow_defs")?
+    let runs_total = dagblood.store.count_table("runs")?
+    let ev_total = dagblood.store.count_table("events")?
+    let tr_enabled = sql"SELECT count(*) FROM triggers WHERE enabled = 1".scalar<i64>()?
+    let wk_total = dagblood.store.count_table("workers")?
+    let q_pending = sql"SELECT count(*) FROM task_queue WHERE status = ${"pending"}".scalar<i64>()?
+    let q_claimed = sql"SELECT count(*) FROM task_queue WHERE status = ${"claimed"}".scalar<i64>()?
+    let timers_pending = sql"SELECT count(*) FROM timers WHERE fired = 0".scalar<i64>()?
+    let dlq_active = sql"SELECT count(*) FROM dlq WHERE discarded_at_ms = 0 AND replayed_at_ms = 0".scalar<i64>()?
+
+    // Run counts by status
+    let st_rows = sql"SELECT status, count(*) AS cnt FROM runs GROUP BY status".query_as<StatusCountRow>()?
+    let c_completed: i64 = 0
+    let c_running: i64 = 0
+    let c_scheduled: i64 = 0
+    let c_queued: i64 = 0
+    let c_failed: i64 = 0
+    let c_compensated: i64 = 0
+    let c_cancelled: i64 = 0
+    let c_compensating: i64 = 0
+    for sr in st_rows {
+        match sr.status {
+            "completed" => c_completed += sr.cnt
+            "running" => c_running += sr.cnt
+            "scheduled" => c_scheduled += sr.cnt
+            "queued" => c_queued += sr.cnt
+            "failed" | "compensate_failed" => c_failed += sr.cnt
+            "compensated" => c_compensated += sr.cnt
+            "compensating" => c_compensating += sr.cnt
+            "cancelled" => c_cancelled += sr.cnt
+            _ => ()
+        }
+    }
+    let terminal_ok = c_completed
+    let terminal_bad = c_failed + c_compensated
+    let terminal_all = terminal_ok + terminal_bad + c_cancelled
+    let success_rate: i64 = if terminal_all > 0 { (terminal_ok * 100) / terminal_all } else { 100 }
+
+    // Latency histogram + avg/p95 over recent completed runs
+    let timings = sql"SELECT status, created_at_ms, started_at_ms, completed_at_ms FROM runs ORDER BY created_at_ms DESC LIMIT 500".query_as<RunTimingRow>()?
+    let lat_b0: i64 = 0 // <100ms
+    let lat_b1: i64 = 0 // 100ms-1s
+    let lat_b2: i64 = 0 // 1s-5s
+    let lat_b3: i64 = 0 // 5s-30s
+    let lat_b4: i64 = 0 // >30s
+    let dur_sum: i64 = 0
+    let durs: Vec<i64> = []
+    for tr in timings {
+        if tr.completed_at_ms > 0 && tr.started_at_ms > 0 && tr.completed_at_ms >= tr.started_at_ms {
+            let d = tr.completed_at_ms - tr.started_at_ms
+            dur_sum += d
+            durs.push(d)
+            if d < 100 { lat_b0 += 1 }
+            else if d < 1_000 { lat_b1 += 1 }
+            else if d < 5_000 { lat_b2 += 1 }
+            else if d < 30_000 { lat_b3 += 1 }
+            else { lat_b4 += 1 }
+        }
+    }
+    let avg_dur: i64 = if !durs.is_empty() { dur_sum / durs.len().to_i64() } else { 0 }
+    let sorted_durs = sort_i64(move durs)
+    let p95_dur: i64 = if !sorted_durs.is_empty() {
+        let idx = ((sorted_durs.len() - 1) * 95) / 100
+        sorted_durs[idx]
+    } else {
+        0
+    }
+
+    // 20 rolling 1-minute throughput buckets covering the last 20 minutes
+    let bucket_ms: i64 = 60_000
+    let window_start = ((now_ms / bucket_ms) - 19) * bucket_ms
+    let b_started: Vec<i64> = []
+    let b_completed: Vec<i64> = []
+    let b_failed: Vec<i64> = []
+    let b_events: Vec<i64> = []
+    for _ in 0..20u64 {
+        b_started.push(0)
+        b_completed.push(0)
+        b_failed.push(0)
+        b_events.push(0)
+    }
+    let ev_times = sql"SELECT event_type, created_at_ms FROM events WHERE created_at_ms >= $window_start ORDER BY seq DESC LIMIT 2000".query_as<EventTimeRow>()?
+    for ev in ev_times {
+        if ev.created_at_ms < window_start { continue }
+        let idx_i = (ev.created_at_ms - window_start) / bucket_ms
+        if idx_i >= 0 && idx_i < 20 {
+            let idx = idx_i.to_u64()
+            b_events[idx] = b_events[idx] + 1
+            if ev.event_type == "run.started" { b_started[idx] = b_started[idx] + 1 }
+            else if ev.event_type == "run.completed" { b_completed[idx] = b_completed[idx] + 1 }
+            else if ev.event_type == "run.failed" || ev.event_type == "step.failed" { b_failed[idx] = b_failed[idx] + 1 }
+        }
+    }
+
+    // Step-type breakdown
+    let type_rows = sql"SELECT step_type, count(*) AS cnt FROM step_states GROUP BY step_type ORDER BY cnt DESC LIMIT 12".query_as<TypeCountRow>()?
+
+    // Workflows with step metadata for live SVG DAG explorer
+    let wf_rows = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs ORDER BY name ASC LIMIT 50".query_as<dagblood.store.WorkflowRow>()?
+
+    // Recent runs
+    let recent_runs = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs ORDER BY created_at_ms DESC LIMIT 25".query_as<dagblood.store.RunRow>()?
+
+    // Pending / claimed tasks (for interactive live completion from dashboard)
+    let tasks = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status IN (${"pending"}, ${"claimed"}) ORDER BY priority DESC, id ASC LIMIT 20".query_as<dagblood.store.TaskRow>()?
+
+    // Upcoming unfired timers (for real-time countdowns)
+    let timers = sql"SELECT id, kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired FROM timers WHERE fired = 0 ORDER BY fire_at_ms ASC LIMIT 25".query_as<dagblood.store.TimerRow>()?
+
+    // Pending human approval gates
+    let approvals = sql"SELECT run_id, step_id, approval_token, created_at_ms FROM step_states WHERE step_type = ${"approval"} AND status = ${"waiting"} ORDER BY created_at_ms ASC LIMIT 20".query_as<ApprovalRow>()?
+
+    // Triggers
+    let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers ORDER BY created_at_ms DESC LIMIT 50".query_as<dagblood.store.TriggerRow>()?
+
+    // Active DLQ entries
+    let dlq = sql"SELECT seq, run_id, step_id, task_name, error_text, payload_json, discarded_at_ms, soft_discarded_at_ms, replayed_at_ms, created_at_ms FROM dlq WHERE discarded_at_ms = 0 AND replayed_at_ms = 0 ORDER BY seq DESC LIMIT 20".query_as<dagblood.store.DlqRow>()?
+
+    // Latest events for ticker
+    let events = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events ORDER BY seq DESC LIMIT 40".query_as<dagblood.store.EventRow>()?
+
+    let out = std.text.Builder.new()
+    out.push_str("{\"now_ms\":$now_ms,\"kpis\":{")
+    out.push_str("\"workflows\":$wf_total,\"runs_total\":$runs_total,\"runs_running\":${c_running + c_compensating},\"runs_completed\":$c_completed,\"runs_failed\":$c_failed,\"runs_scheduled\":$c_scheduled,\"runs_queued\":$c_queued,\"runs_cancelled\":$c_cancelled,\"runs_compensated\":$c_compensated,\"queue_pending\":$q_pending,\"queue_claimed\":$q_claimed,\"timers_pending\":$timers_pending,\"dlq_active\":$dlq_active,\"triggers_enabled\":$tr_enabled,\"workers_online\":$wk_total,\"events_total\":$ev_total,\"success_rate_pct\":$success_rate,\"avg_duration_ms\":$avg_dur,\"p95_duration_ms\":$p95_dur},")
+
+    // throughput_series
+    out.push_str("\"throughput_series\":[")
+    for i in 0..20u64 {
+        if i > 0 { out.push_byte(',') }
+        let ts_ms = window_start + i.to_i64() * bucket_ms
+        out.push_str("{\"label\":${dagblood.json.quote(hhmm_utc(ts_ms))},\"ts_ms\":$ts_ms,\"started\":${b_started[i]},\"completed\":${b_completed[i]},\"failed\":${b_failed[i]},\"events\":${b_events[i]}}")
+    }
+    out.push_str("],")
+
+    // status_breakdown
+    out.push_str("\"status_breakdown\":[")
+    out.push_str("{\"status\":\"completed\",\"count\":$c_completed,\"color\":\"#10b981\"},")
+    out.push_str("{\"status\":\"running\",\"count\":${c_running + c_compensating},\"color\":\"#38bdf8\"},")
+    out.push_str("{\"status\":\"scheduled\",\"count\":$c_scheduled,\"color\":\"#a855f7\"},")
+    out.push_str("{\"status\":\"queued\",\"count\":$c_queued,\"color\":\"#f59e0b\"},")
+    out.push_str("{\"status\":\"failed\",\"count\":$c_failed,\"color\":\"#f43f5e\"},")
+    out.push_str("{\"status\":\"compensated\",\"count\":$c_compensated,\"color\":\"#fb923c\"},")
+    out.push_str("{\"status\":\"cancelled\",\"count\":$c_cancelled,\"color\":\"#64748b\"}")
+    out.push_str("],")
+
+    // step_type_breakdown
+    out.push_str("\"step_type_breakdown\":[")
+    for i in 0..type_rows.len() {
+        if i > 0 { out.push_byte(',') }
+        let t = type_rows[i]
+        out.push_str("{\"type\":${dagblood.json.quote(t.step_type)},\"count\":${t.cnt}}")
+    }
+    out.push_str("],")
+
+    // latency_buckets
+    out.push_str("\"latency_buckets\":[")
+    out.push_str("{\"label\":\"<100ms\",\"count\":$lat_b0},")
+    out.push_str("{\"label\":\"100ms-1s\",\"count\":$lat_b1},")
+    out.push_str("{\"label\":\"1s-5s\",\"count\":$lat_b2},")
+    out.push_str("{\"label\":\"5s-30s\",\"count\":$lat_b3},")
+    out.push_str("{\"label\":\">30s\",\"count\":$lat_b4}")
+    out.push_str("],")
+
+    // workflows
+    out.push_str("\"workflows\":[")
+    for i in 0..wf_rows.len() {
+        if i > 0 { out.push_byte(',') }
+        let w = wf_rows[i]
+        out.push_str("{\"name\":${dagblood.json.quote(w.name)},\"version\":${dagblood.json.quote(w.version)},\"def_hash\":${dagblood.json.quote(w.def_hash)},\"def\":${w.def_json}}")
+    }
+    out.push_str("],")
+
+    // recent_runs
+    out.push_str("\"recent_runs\":[")
+    for i in 0..recent_runs.len() {
+        if i > 0 { out.push_byte(',') }
+        let r = recent_runs[i]
+        let dur: i64 = if r.completed_at_ms > 0 && r.started_at_ms > 0 && r.completed_at_ms >= r.started_at_ms {
+            r.completed_at_ms - r.started_at_ms
+        } else if r.status == "running" && r.started_at_ms > 0 && now_ms >= r.started_at_ms {
+            now_ms - r.started_at_ms
+        } else {
+            0
+        }
+        out.push_str("{\"id\":${dagblood.json.quote(r.id)},\"workflow\":${dagblood.json.quote(r.workflow_name)},\"status\":${dagblood.json.quote(r.status)},\"duration_ms\":$dur,\"run_at_ms\":${r.run_at_ms},\"trigger_id\":${dagblood.json.quote(r.trigger_id)},\"created_at_ms\":${r.created_at_ms},\"error\":${dagblood.json.quote(r.error_text)}}")
+    }
+    out.push_str("],")
+
+    // pending_tasks
+    out.push_str("\"pending_tasks\":[")
+    for i in 0..tasks.len() {
+        if i > 0 { out.push_byte(',') }
+        let t = tasks[i]
+        let in_str = if t.payload_json.is_empty() { "{}" } else { t.payload_json }
+        out.push_str("{\"id\":${t.id},\"run_id\":${dagblood.json.quote(t.run_id)},\"step_id\":${dagblood.json.quote(t.step_id)},\"task_name\":${dagblood.json.quote(t.task_name)},\"dispatch_nonce\":${dagblood.json.quote(t.dispatch_nonce)},\"status\":${dagblood.json.quote(t.status)},\"attempt\":${t.attempt},\"iteration\":${t.iteration},\"payload\":$in_str}")
+    }
+    out.push_str("],")
+
+    // scheduled_timers
+    out.push_str("\"scheduled_timers\":[")
+    for i in 0..timers.len() {
+        if i > 0 { out.push_byte(',') }
+        let tm = timers[i]
+        let in_ms = if tm.fire_at_ms > now_ms { tm.fire_at_ms - now_ms } else { 0 }
+        out.push_str("{\"id\":${tm.id},\"kind\":${dagblood.json.quote(tm.kind)},\"run_id\":${dagblood.json.quote(tm.run_id)},\"step_id\":${dagblood.json.quote(tm.step_id)},\"fire_at_ms\":${tm.fire_at_ms},\"in_ms\":$in_ms}")
+    }
+    out.push_str("],")
+
+    // pending_approvals
+    out.push_str("\"pending_approvals\":[")
+    for i in 0..approvals.len() {
+        if i > 0 { out.push_byte(',') }
+        let a = approvals[i]
+        out.push_str("{\"run_id\":${dagblood.json.quote(a.run_id)},\"step_id\":${dagblood.json.quote(a.step_id)},\"token\":${dagblood.json.quote(a.approval_token)},\"created_at_ms\":${a.created_at_ms}}")
+    }
+    out.push_str("],")
+
+    // triggers
+    out.push_str("\"triggers\":[")
+    for i in 0..triggers.len() {
+        if i > 0 { out.push_byte(',') }
+        let trg = triggers[i]
+        let cfg_s = if trg.config_json.trim().is_empty() { "{}" } else { trg.config_json }
+        out.push_str("{\"id\":${dagblood.json.quote(trg.id)},\"workflow_name\":${dagblood.json.quote(trg.workflow_name)},\"kind\":${dagblood.json.quote(trg.kind)},\"enabled\":${trg.enabled == 1},\"next_fire_ms\":${trg.next_fire_ms},\"last_fired_ms\":${trg.last_fired_ms},\"config\":$cfg_s}")
+    }
+    out.push_str("],")
+
+    // dlq
+    out.push_str("\"dlq\":[")
+    for i in 0..dlq.len() {
+        if i > 0 { out.push_byte(',') }
+        let d = dlq[i]
+        out.push_str("{\"seq\":${d.seq},\"run_id\":${dagblood.json.quote(d.run_id)},\"step_id\":${dagblood.json.quote(d.step_id)},\"task_name\":${dagblood.json.quote(d.task_name)},\"error\":${dagblood.json.quote(d.error_text)},\"soft_discarded\":${d.soft_discarded_at_ms > 0},\"created_at_ms\":${d.created_at_ms}}")
+    }
+    out.push_str("],")
+
+    // recent_events
+    out.push_str("\"recent_events\":[")
+    for i in 0..events.len() {
+        if i > 0 { out.push_byte(',') }
+        let e = events[i]
+        let payload_s = if e.payload_json.trim().is_empty() { "null" } else { e.payload_json }
+        out.push_str("{\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"type\":${dagblood.json.quote(e.event_type)},\"attempt\":${e.attempt},\"iteration\":${e.iteration},\"payload\":$payload_s,\"created_at_ms\":${e.created_at_ms}}")
+    }
+    out.push_str("]}")
+    out.finish()
+}
+
+/// Build a non-blocking SSE frame delivering a full telemetry snapshot plus incremental events.
+/// Browser `EventSource` reconnects every 1000ms passing `Last-Event-ID`.
+pub fn build_sse_frame(since_seq: i64, now_ms: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let snap = build_live_telemetry_json(now_ms)?
+    let out = std.text.Builder.new()
+    out.push_str("retry: 1000\n")
+    let max_seq = sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
+    out.push_str("id: $max_seq\nevent: snapshot\ndata: $snap\n\n")
+    if since_seq > 0 {
+        let fresh = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE seq > $since_seq ORDER BY seq ASC LIMIT 30".query_as<dagblood.store.EventRow>()?
+        for e in fresh {
+            out.push_str("id: ${e.seq}\nevent: run_event\ndata: {\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"type\":${dagblood.json.quote(e.event_type)},\"created_at_ms\":${e.created_at_ms}}\n\n")
+        }
+    }
+    out.finish()
+}

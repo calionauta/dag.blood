@@ -1,0 +1,31 @@
+namespace dagblood.tests
+
+test "datastar v1 sse writer multiline elements modes signals and bundle integrity" {
+    let js = dagblood.datastar.datastar_js()
+    assert js.len() == 35673
+    assert js.contains("datastar-patch-elements")
+    assert js.contains("datastar-patch-signals")
+    assert js.contains("Datastar-Request")
+
+    let w = dagblood.datastar.SseWriter.new()
+    w.retry_ms(1500)
+    w.patch_elements_outer("<div id=\"a\">\n<span>hi</span>\r\n</div>")
+    w.patch_elements_inner("#b", "<b>ok</b>")
+    w.remove_elements("#gone")
+    w.patch_signals("{\"count\":42,\"tab\":\"run\"}", true)
+    let out = w.finish()
+
+    assert out.contains("retry: 1500\n\n")
+    assert out.contains("event: datastar-patch-elements\ndata: elements <div id=\"a\">\ndata: elements <span>hi</span>\ndata: elements </div>\n\n")
+    assert out.contains("data: selector #b\ndata: mode inner\ndata: elements <b>ok</b>\n\n")
+    assert out.contains("data: selector #gone\ndata: mode remove\n\n")
+    assert out.contains("event: datastar-patch-signals\ndata: onlyIfMissing true\ndata: signals {\"count\":42,\"tab\":\"run\"}\n\n")
+
+    // read_signals_json on GET vs POST
+    let g_sig = dagblood.datastar.read_signals_json(.Get, "datastar=%7B%22selectedWf%22%3A%22wf1%22%7D", "")
+    assert g_sig == "{\"selectedWf\":\"wf1\"}"
+    let g_empty = dagblood.datastar.read_signals_json(.Get, "", "")
+    assert g_empty == "{}"
+    let p_sig = dagblood.datastar.read_signals_json(.Post, "", "{\"tab\":\"trigger\"}")
+    assert p_sig == "{\"tab\":\"trigger\"}"
+}
