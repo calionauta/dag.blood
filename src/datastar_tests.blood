@@ -1,6 +1,6 @@
 namespace dagblood.tests
 
-test "datastar v1 sse writer multiline elements modes signals and bundle integrity" {
+test "datastar external package integration via dagblood adapter" {
     let js = dagblood.datastar.datastar_js()
     assert js.len() == 35673
     assert js.contains("datastar-patch-elements")
@@ -13,6 +13,7 @@ test "datastar v1 sse writer multiline elements modes signals and bundle integri
     w.patch_elements_inner("#b", "<b>ok</b>")
     w.remove_elements("#gone")
     w.patch_signals("{\"count\":42,\"tab\":\"run\"}", true)
+    w.execute_script("console.log('ok');", datastar.ExecuteScriptOptions {})
     let out = w.finish()
 
     assert out.contains("retry: 1500\n\n")
@@ -20,6 +21,7 @@ test "datastar v1 sse writer multiline elements modes signals and bundle integri
     assert out.contains("data: selector #b\ndata: mode inner\ndata: elements <b>ok</b>\n\n")
     assert out.contains("data: selector #gone\ndata: mode remove\n\n")
     assert out.contains("event: datastar-patch-signals\ndata: onlyIfMissing true\ndata: signals {\"count\":42,\"tab\":\"run\"}\n\n")
+    assert out.contains("<script data-effect=\"el.remove()\">console.log('ok');</script>")
 
     // read_signals_json on GET vs POST
     let g_sig = dagblood.datastar.read_signals_json(.Get, "datastar=%7B%22selectedWf%22%3A%22wf1%22%7D", "")

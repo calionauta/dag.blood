@@ -10,6 +10,14 @@ Lock {
       caps: [.Clock, .Fs, .Stdio]
     }
     LockedDep {
+      name: "datastar"
+      url: "https://github.com/calionauta/datastar.blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "e9dbeb6d60ace23b87358fe8871ac519375b8ce2"
+      hash: "blake3:0ffcd178578419d9b3ad63ccd22b8d2d6b88fe2b6b70c6df0e46856ec1c791d3"
+    }
+    LockedDep {
       name: "graph"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
