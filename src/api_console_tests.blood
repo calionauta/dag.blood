@@ -230,3 +230,94 @@ test "console auth modes disabled non-loopback basic forward and readonly" {
     assert dagblood.console.check_auth(fwd_cfg, .None, .None) is .Err(_)
     assert dagblood.console.check_auth(fwd_cfg, .None, .Some("alice")) is .Ok("alice")
 }
+
+test "console html and datastar sse pass datastar.lint with zero errors" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let wf_json = "{\"name\":\"apiwf\",\"steps\":[{\"id\":\"s1\",\"task\":\"api.echo\"}]}"
+        assert http.call(.Post, "/workflows", "", wf_json).status == 201
+        let r_start = http.call(.Post, "/runs", "", "{\"workflow\":\"apiwf\",\"input\":{\"msg\":\"hi\"}}")
+        assert r_start.status == 201
+        let run_id = dagblood.json.parse(resp_body_str(r_start))?.str_or("id", "")
+
+        let cfg = datastar.lint.LintConfig {
+            allowed_data_attrs: [
+                "data-rid",
+                "data-sid",
+                "data-tok",
+                "data-tid",
+                "data-en",
+                "data-dag-json",
+                "data-step-states",
+            ],
+        }
+
+        let pages = [
+            "/console/",
+            "/console/workflows",
+            "/console/workflows/apiwf",
+            "/console/triggers",
+            "/console/runs",
+            "/console/runs/$run_id",
+            "/console/dlq",
+            "/console/config",
+        ]
+        for path in pages {
+            let resp = http.call(.Get, path)
+            assert resp.status == 200
+            let fs = datastar.lint.lint_html(resp_body_str(resp), cfg)
+            datastar.lint.assert_no_errors(fs)?
+        }
+
+        let dash_html = resp_body_str(http.call(.Get, "/console/"))
+
+        let ex_live = datastar.lint.lint_exchange(dash_html, resp_body_str(http.call(.Get, "/console/ds/live")), cfg)
+        datastar.lint.assert_no_errors(ex_live)?
+
+        let ex_nav = datastar.lint.lint_exchange(
+            dash_html,
+            resp_body_str(http.call(.Get, "/console/workflows", "Datastar-Request: true\r\n", "")),
+            cfg,
+        )
+        datastar.lint.assert_no_errors(ex_nav)?
+
+        let ex_cron = datastar.lint.lint_exchange(
+            dash_html,
+            resp_body_str(http.call(.Post, "/console/ds/cron-preview", "Datastar-Request: true\r\n", "{\"trgCron\":\"*/5 * * * *\",\"trgTz\":\"UTC\"}")),
+            cfg,
+        )
+        datastar.lint.assert_no_errors(ex_cron)?
+
+        let ex_run = datastar.lint.lint_exchange(
+            dash_html,
+            resp_body_str(http.call(.Post, "/console/ds/run", "Datastar-Request: true\r\n", "{\"runWf\":\"apiwf\",\"runMode\":\"delay\",\"runDelay\":\"5s\",\"runInput\":\"{}\",\"runPriority\":0}")),
+            cfg,
+        )
+        datastar.lint.assert_no_errors(ex_run)?
+
+        let wf_cfg = datastar.lint.LintConfig {
+            allowed_data_attrs: [
+                "data-rid",
+                "data-sid",
+                "data-tok",
+                "data-tid",
+                "data-en",
+                "data-dag-json",
+                "data-step-states",
+            ],
+            allows: [
+                datastar.lint.LintAllow {
+                    code: "CLIENT_BOUND_SIGNAL_WRITTEN",
+                    reason: "auto-select newly registered workflow in Studio dropdowns",
+                },
+            ],
+        }
+        let ex_wf = datastar.lint.lint_exchange(
+            dash_html,
+            resp_body_str(http.call(.Post, "/console/ds/workflow", "Datastar-Request: true\r\n", "{\"wfJson\":\"{\\\"name\\\":\\\"lintwf\\\",\\\"steps\\\":[{\\\"id\\\":\\\"s1\\\",\\\"task\\\":\\\"t\\\"}]}\"}")),
+            wf_cfg,
+        )
+        datastar.lint.assert_no_errors(ex_wf)?
+    }
+}
+
