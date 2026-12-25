@@ -128,6 +128,7 @@ pub fn assets_css() -> str {
 pub fn assets_js() -> str {
     let b = std.text.Builder.new()
     b.push_str("(function(){'use strict';\n")
+    b.push_str("try{new URL('/',document.baseURI);}catch(_){var m=document.querySelector('meta[name=\"db-origin\"]');var orig=(m&&m.content)||'http://localhost:8080';var base=document.createElement('base');base.href=orig+'/';document.head.insertBefore(base,document.head.firstChild);var rf=window.fetch;if(typeof rf==='function'){window.fetch=function(input,init){if(typeof input==='string'&&input.indexOf(orig+'/')===0){input=input.slice(orig.length);}else if(input&&typeof input==='object'&&typeof input.url==='string'&&input.url.indexOf(orig+'/')===0){input=input.url.slice(orig.length);}return rf.call(this,input,init);};}}\n")
     b.push_str("var S={data:null,selectedWf:'',timers:[],clockOffset:0,lastToastSeq:0,lastTele:null};\n")
     b.push_str("var TPL={\n")
     b.push_str("  review:{name:'code-review-live',version:'1.0',steps:[{id:'fetch',task:'git.fetch-diff',type:'normal'},{id:'lint',task:'ci.lint',type:'normal',depends_on:['fetch']},{id:'review',task:'agent.review',type:'agent_loop',depends_on:['fetch'],config:{max_iterations:3}},{id:'notify',task:'notify.slack',type:'normal',depends_on:['lint','review'],on_failure:'alert'},{id:'alert',task:'ops.page',type:'normal'}]},\n")
@@ -204,8 +205,9 @@ pub fn assets_js() -> str {
     b.push_str("window.__dbMountDags=function(){document.querySelectorAll('[data-dag-json]').forEach(function(el){try{var def=JSON.parse(el.getAttribute('data-dag-json')||'{}');var stAttr=el.getAttribute('data-step-states');var stMap=stAttr?JSON.parse(stAttr):null;renderDagSvg(el.id,def,stMap);}catch(e){}});};\n")
     b.push_str("window.__dbOnViewMount=function(page,title){if(title)document.title=title+' · dagblood';window.__dbMountDags();if(page==='dash'&&S.data){S.lastTele=null;window.__dbRenderCharts(S.data,'mount',Date.now());}};\n")
 
-    // Zero-reload browser Back/Forward bridge into Datastar
-    b.push_str("window.addEventListener('popstate',function(){var br=$$('ds-nav-bridge');if(br)br.dispatchEvent(new CustomEvent('db-nav',{detail:{url:location.pathname+location.search}}));});\n")
+    // Sandbox-safe pushState and zero-reload browser Back/Forward bridge into Datastar
+    b.push_str("window.__dbPush=function(u){try{history.pushState({},'',u);}catch(_){}};\n")
+    b.push_str("window.addEventListener('popstate',function(){if(!location.pathname||location.pathname.indexOf('/console')!==0)return;var br=$$('ds-nav-bridge');if(br)br.dispatchEvent(new CustomEvent('db-nav',{detail:{url:location.pathname+location.search}}));});\n")
     b.push_str("})();\n")
     b.finish()
 }

@@ -11,7 +11,7 @@ priv struct DsApprovalRow {
 /// Render an internal console link using Datastar partial navigation (no full reload).
 pub fn ds_link(href: str, label_html: str) -> str {
     let e_href = dagblood.html.esc(href)
-    "<a href=\"$e_href\" data-on:click=\"evt.preventDefault(); history.pushState({}, '', '$e_href'); @get('$e_href', {filterSignals:{include:/^$/}})\">$label_html</a>"
+    "<a href=\"$e_href\" data-on:click=\"evt.preventDefault(); window.__dbPush('$e_href'); @get('$e_href', {filterSignals:{include:/^$$/}})\">$label_html</a>"
 }
 
 priv fn short_id(s: str, max_len: u64) -> str {

@@ -693,7 +693,11 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
                     let r = json_resp(st, msg)
                     if st == 401 { r.with_header("WWW-Authenticate", "Basic realm=\"dagblood\"") } else { r }
                 }
-                .Ok(actor) => dagblood.console.handle_console(sub, query, req.method(), body, is_ds, cfg, actor, now)?
+                .Ok(actor) => {
+                    let host_hdr = req.header("Host") ?? cfg.bind_addr.clone()
+                    let origin = "http://$host_hdr"
+                    dagblood.console.handle_console(sub, query, req.method(), body, is_ds, origin, cfg, actor, now)?
+                }
             }
         }
         _ => json_resp(404, "{\"error\":\"not_found\"}")

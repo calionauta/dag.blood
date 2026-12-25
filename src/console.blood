@@ -95,14 +95,15 @@ pub fn badge(status: str) -> str {
 
 priv fn fn_nav(active: str, href: str, label: str, key: str) -> str {
     let cls = if active == key { " class=\"act\"" } else { "" }
-    "<a href=\"$href\"$cls data-class:act=\"$$page === '$key'\" data-on:click=\"evt.preventDefault(); history.pushState({}, '', '$href'); @get('$href', {filterSignals:{include:/^$$/}})\">$label</a>"
+    "<a href=\"$href\"$cls data-class:act=\"$$page === '$key'\" data-on:click=\"evt.preventDefault(); window.__dbPush('$href'); @get('$href', {filterSignals:{include:/^$$/}})\">$label</a>"
 }
 
-priv fn initial_signals_json(page: str, title: str) -> str {
+priv fn initial_signals_json(page: str, title: str, route: str) -> str {
     let sb = std.text.Builder.new()
     sb.push_str("{")
     sb.push_str("page:${dagblood.json.quote(page)},")
     sb.push_str("title:${dagblood.json.quote(title)},")
+    sb.push_str("route:${dagblood.json.quote(route)},")
     sb.push_str("live:true,tab:'run',")
     sb.push_str("runMode:'now',runDelay:'10s',runAt:'',runPriority:0,runWf:'',runInput:'{\"source\":\"dashboard\",\"items\":[\"a\",\"b\"]}',")
     sb.push_str("trgWf:'',trgKind:'cron',trgId:'',trgCron:'*/5 * * * *',trgTz:'America/Sao_Paulo',trgWhPath:'demo',trgSubj:'orders.>',trgHttpMethod:'POST',trgHttpPath:'live-echo',trgSrcWf:'',trgSrcSt:'completed',")
@@ -122,17 +123,18 @@ priv fn wrap_view(active: str, title: str, body: str) -> str {
     "<div id=\"console-view\" data-init=\"window.__dbOnViewMount('$active', '$et')\">$body</div>"
 }
 
-priv fn layout(title: str, active: str, body: str, readonly: bool, nonce: str) -> str {
+priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, nonce: str, origin: str) -> str {
     let ro_banner = if readonly { "<div class=\"ro-banner\">READ-ONLY MODE — mutations are disabled</div>" } else { "" }
-    let sig_attr = dagblood.html.esc(initial_signals_json(active, title))
+    let sig_attr = dagblood.html.esc(initial_signals_json(active, title, route))
     let e_nonce = dagblood.html.esc(nonce)
+    let e_origin = dagblood.html.esc(origin)
     let out = std.text.Builder.new()
-    out.push_str("<!DOCTYPE html><html lang=\"en\" data-nonce=\"$e_nonce\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title id=\"doc-title\">")
+    out.push_str("<!DOCTYPE html><html lang=\"en\" data-nonce=\"$e_nonce\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"db-origin\" content=\"$e_origin\"><title id=\"doc-title\">")
     out.push_str(dagblood.html.esc(title))
     out.push_str(" · dagblood</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1120'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23f43f5e'/%3E%3C/svg%3E\">")
     out.push_str("<link rel=\"stylesheet\" href=\"/console/assets/console.css\">")
-    out.push_str("<script type=\"module\" src=\"/console/assets/datastar.js\"></script>")
     out.push_str("<script src=\"/console/assets/console.js\"></script>")
+    out.push_str("<script type=\"module\" src=\"/console/assets/datastar.js\"></script>")
     out.push_str("</head><body data-signals=\"$sig_attr\">")
     out.push_str("<div id=\"ds-nav-bridge\" style=\"display:none\" data-on:db-nav=\"@get(evt.detail.url, {filterSignals:{include:/^$$/}})\"></div>")
     out.push_str("<aside class=\"side\"><div class=\"brand\"><span class=\"dot\"></span>dagblood</div><nav class=\"nav\">")
@@ -154,12 +156,12 @@ priv fn layout(title: str, active: str, body: str, readonly: bool, nonce: str) -
     out.push_str("<div class=\"grp\">Links</div><a href=\"/docs\">OpenAPI Docs</a><a href=\"/metrics\">/metrics</a>")
     out.push_str("</nav></aside><main class=\"main\" data-on-interval__duration.1500ms=\"$$live && $$page === 'dash' && @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\">")
     out.push_str(ro_banner)
-    out.push_str("<div class=\"hdr\"><div class=\"hdr-left\"><h1 id=\"page-title\">")
+    out.push_str("<div class=\"hdr\"><div class=\"hdr-left\"><h1 id=\"page-title\" data-effect=\"if($$title) document.title = $$title + ' · dagblood'\">")
     out.push_str(dagblood.html.esc(title))
     out.push_str("</h1><div class=\"hdr-sub\">Blood + SQLite + Datastar v1 · Last sync: <span id=\"last-sync\" data-text=\"$$lastSync\">—</span></div></div>")
     out.push_str("<div class=\"hdr-actions\">")
     out.push_str("<button id=\"live-pill\" class=\"live-pill\" type=\"button\" data-class:paused=\"!$$live\" data-on:click=\"$$live = !$$live; $$live && $$page === 'dash' && @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\"><span class=\"pulse-dot\"></span><span id=\"live-label\" data-text=\"$$live ? 'LIVE' : 'PAUSED'\">LIVE</span></button>")
-    out.push_str("<button type=\"button\" data-on:click=\"$$page === 'dash' ? @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}}) : @get(location.pathname + location.search, {filterSignals:{include:/^$$/}})\">Refresh</button>")
+    out.push_str("<button type=\"button\" data-on:click=\"$$page === 'dash' ? @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}}) : @get($$route, {filterSignals:{include:/^$$/}})\">Refresh</button>")
     if !readonly {
         out.push_str("<button class=\"btn-primary\" type=\"button\" data-show=\"$$page === 'dash'\" data-on:click=\"$$tab = 'run'; document.getElementById('studio-card')?.scrollIntoView({behavior:'smooth'})\">+ Trigger / Schedule</button>")
     }
@@ -173,8 +175,10 @@ priv fn layout(title: str, active: str, body: str, readonly: bool, nonce: str) -
 priv fn ds_page_response(
     title: str,
     active: str,
+    route: str,
     body: str,
     is_ds: bool,
+    origin: str,
     cfg: ConsoleConfig,
     toast_msg: str,
     toast_err: bool,
@@ -182,19 +186,19 @@ priv fn ds_page_response(
 ) -> http.Response needs { std.sys.Random } {
     if !is_ds {
         let nonce = dagblood.store.gen_secret_token()
-        let html = layout(title, active, body, cfg.readonly, nonce)
+        let html = layout(title, active, route, body, cfg.readonly, nonce, origin)
         return http.Response.text(200, move html).with_content_type("text/html; charset=utf-8")
     }
     let w = dagblood.datastar.SseWriter.new()
     w.patch_elements_outer("<title id=\"doc-title\">${dagblood.html.esc(title)} · dagblood</title>")
-    w.patch_elements_outer("<h1 id=\"page-title\">${dagblood.html.esc(title)}</h1>")
+    w.patch_elements_outer("<h1 id=\"page-title\" data-effect=\"if($$title) document.title = $$title + ' · dagblood'\">${dagblood.html.esc(title)}</h1>")
     w.patch_elements_outer(wrap_view(active, title, body))
     let extra_toast = if !toast_msg.is_empty() {
         ",\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote(toast_msg)},\"_toastErr\":$toast_err"
     } else {
         ""
     }
-    w.patch_signals("{\"page\":${dagblood.json.quote(active)},\"title\":${dagblood.json.quote(title)}$extra_toast}", false)
+    w.patch_signals("{\"page\":${dagblood.json.quote(active)},\"title\":${dagblood.json.quote(title)},\"route\":${dagblood.json.quote(route)}$extra_toast}", false)
     w.into_response()
 }
 
@@ -203,6 +207,7 @@ priv fn ds_action_reply(
     toast_msg: str,
     toast_err: bool,
     is_ds: bool,
+    origin: str,
     cfg: ConsoleConfig,
     now_ms: i64,
 ) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
@@ -211,7 +216,7 @@ priv fn ds_action_reply(
     }
     let sub = if target_path.starts_with("/console/") { target_path[9..target_path.len()].clone() } else { "" }
     let (title, active, body) = render_page(sub, "", cfg)?
-    ds_page_response(title, active, body, true, cfg, toast_msg, toast_err, now_ms)
+    ds_page_response(title, active, target_path, body, true, origin, cfg, toast_msg, toast_err, now_ms)
 }
 
 /// Route and render all `/console/*` operator UI pages (full SSR or Datastar SSE partials).
@@ -221,6 +226,7 @@ pub fn handle_console(
     method: http.Method,
     form_body: str,
     is_ds: bool,
+    origin: str,
     cfg: ConsoleConfig,
     actor: str,
     now_ms: i64,
@@ -237,15 +243,15 @@ pub fn handle_console(
             let wf = dagblood.html.form_get(form, "workflow") ?? ""
             let input = dagblood.html.form_get(form, "input") ?? "{}"
             match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: wf.clone(), input_json: input, actor: actor.clone() }, now_ms)? {
-                .Ok(r) => return ds_action_reply("/console/runs", "Started run ${r.id}", false, is_ds, cfg, now_ms)?
-                .Err(e) => return ds_action_reply("/console/workflows/$wf", e.message, true, is_ds, cfg, now_ms)?
+                .Ok(r) => return ds_action_reply("/console/runs", "Started run ${r.id}", false, is_ds, origin, cfg, now_ms)?
+                .Err(e) => return ds_action_reply("/console/workflows/$wf", e.message, true, is_ds, origin, cfg, now_ms)?
             }
         }
         if p == "actions/run/cancel" {
             let id = dagblood.html.form_get(form, "run_id") ?? ""
             match dagblood.engine.cancel_run(id, "cancelled from console", actor, now_ms)? {
-                .Ok(()) => return ds_action_reply("/console/runs/$id", "Cancelled $id", false, is_ds, cfg, now_ms)?
-                .Err(e) => return ds_action_reply("/console/runs/$id", e.message, true, is_ds, cfg, now_ms)?
+                .Ok(()) => return ds_action_reply("/console/runs/$id", "Cancelled $id", false, is_ds, origin, cfg, now_ms)?
+                .Err(e) => return ds_action_reply("/console/runs/$id", e.message, true, is_ds, origin, cfg, now_ms)?
             }
         }
         if p == "actions/approval" {
@@ -254,38 +260,38 @@ pub fn handle_console(
             let act = dagblood.html.form_get(form, "action") ?? "approve"
             let tok = dagblood.html.form_get(form, "token") ?? ""
             match dagblood.engine.resolve_approval(id, step, act, tok, actor, now_ms)? {
-                .Ok(()) => return ds_action_reply("/console/runs/$id", "Approval ${act}d for $step", false, is_ds, cfg, now_ms)?
-                .Err(e) => return ds_action_reply("/console/runs/$id", e.message, true, is_ds, cfg, now_ms)?
+                .Ok(()) => return ds_action_reply("/console/runs/$id", "Approval ${act}d for $step", false, is_ds, origin, cfg, now_ms)?
+                .Err(e) => return ds_action_reply("/console/runs/$id", e.message, true, is_ds, origin, cfg, now_ms)?
             }
         }
         if p == "actions/dlq/replay" {
             let seq = try { std.num.parse_i64(dagblood.html.form_get(form, "seq") ?? "0")? } catch { _ => 0 }
             let _ = dagblood.engine.replay_dlq_seq(seq, actor, now_ms)?
-            return ds_action_reply("/console/dlq", "Replayed DLQ #$seq", false, is_ds, cfg, now_ms)?
+            return ds_action_reply("/console/dlq", "Replayed DLQ #$seq", false, is_ds, origin, cfg, now_ms)?
         }
         if p == "actions/dlq/discard" {
             let seq = try { std.num.parse_i64(dagblood.html.form_get(form, "seq") ?? "0")? } catch { _ => 0 }
             let hard = (dagblood.html.form_get(form, "hard") ?? "0") == "1"
             let _ = dagblood.engine.discard_dlq(seq, hard, actor, now_ms)?
             let msg = if hard { "Discarded DLQ #$seq" } else { "Soft-discarded DLQ #$seq" }
-            return ds_action_reply("/console/dlq", msg, false, is_ds, cfg, now_ms)?
+            return ds_action_reply("/console/dlq", msg, false, is_ds, origin, cfg, now_ms)?
         }
         if p == "actions/dlq/undo" {
             let seq = try { std.num.parse_i64(dagblood.html.form_get(form, "seq") ?? "0")? } catch { _ => 0 }
             let _ = dagblood.engine.undo_discard_dlq(seq, actor, now_ms)?
-            return ds_action_reply("/console/dlq", "Restored DLQ #$seq", false, is_ds, cfg, now_ms)?
+            return ds_action_reply("/console/dlq", "Restored DLQ #$seq", false, is_ds, origin, cfg, now_ms)?
         }
         if p == "actions/trigger/toggle" {
             let id = dagblood.html.form_get(form, "id") ?? ""
             let enable = (dagblood.html.form_get(form, "enabled") ?? "1") == "1"
             let _ = dagblood.trigger.set_trigger_enabled(id, enable, actor, now_ms)?
             let msg = if enable { "Enabled trigger $id" } else { "Disabled trigger $id" }
-            return ds_action_reply("/console/triggers", msg, false, is_ds, cfg, now_ms)?
+            return ds_action_reply("/console/triggers", msg, false, is_ds, origin, cfg, now_ms)?
         }
         if p == "actions/trigger/fire" {
             let id = dagblood.html.form_get(form, "id") ?? ""
             let _ = dagblood.trigger.fire_trigger_manual(id, "{}", actor, now_ms)?
-            return ds_action_reply("/console/runs", "Fired trigger $id", false, is_ds, cfg, now_ms)?
+            return ds_action_reply("/console/runs", "Fired trigger $id", false, is_ds, origin, cfg, now_ms)?
         }
     }
 
@@ -293,7 +299,8 @@ pub fn handle_console(
     if active == "not_found" {
         return http.Response.text(404, "console page not found").with_content_type("text/plain")
     }
-    ds_page_response(title, active, body, is_ds, cfg, "", false, now_ms)
+    let route = if p.is_empty() { "/console/" } else if query.is_empty() { "/console/$p" } else { "/console/$p?$query" }
+    ds_page_response(title, active, route, body, is_ds, origin, cfg, "", false, now_ms)
 }
 
 priv fn render_page(p: str, query: str, cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {

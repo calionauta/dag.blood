@@ -157,6 +157,7 @@ test "api rest workflow run worker bridge webhook durable endpoint metrics and c
         assert !ds_nav_body.contains("<!DOCTYPE html>")
         assert ds_nav_body.contains("event: datastar-patch-elements")
         assert ds_nav_body.contains("id=\"doc-title\"")
+        assert ds_nav_body.contains("\"route\":\"/console/workflows\"")
         assert ds_nav_body.contains("id=\"console-view\"")
         assert ds_nav_body.contains("id=\"page-title\"")
 
@@ -180,6 +181,8 @@ test "api rest workflow run worker bridge webhook durable endpoint metrics and c
         assert dash.status == 200
         let dash_body = resp_body_str(dash)
         assert dash_body.contains("dagblood")
+        assert dash_body.contains("meta name=\"db-origin\"")
+        assert dash_body.contains("window.__dbPush")
         assert dash_body.contains("data-nonce=")
         assert dash_body.contains("id=\"doc-title\"")
         assert dash_body.contains("/console/assets/datastar.js")
