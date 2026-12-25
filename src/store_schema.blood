@@ -250,5 +250,39 @@ CREATE INDEX IF NOT EXISTS idx_runs_wf_status ON runs (workflow_name, status);
 CREATE INDEX IF NOT EXISTS idx_signals_run_name ON signals (run_id, name);
 CREATE INDEX IF NOT EXISTS idx_task_logs_run_step ON task_logs (run_id, step_id);
 CREATE INDEX IF NOT EXISTS idx_rate_limit_bucket ON rate_limit_hits (bucket_key, hit_at_ms);
+
+CREATE TABLE IF NOT EXISTS sg_runs (
+    id TEXT PRIMARY KEY,
+    graph_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_revision INTEGER NOT NULL,
+    current_node TEXT NOT NULL,
+    parent_run_id TEXT NOT NULL,
+    parent_revision INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sg_checkpoints (
+    run_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    parent_run_id TEXT NOT NULL,
+    parent_revision INTEGER NOT NULL,
+    node_id TEXT NOT NULL,
+    next_node_id TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    status TEXT NOT NULL,
+    step_key TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    pause_token TEXT NOT NULL,
+    pause_reason TEXT NOT NULL,
+    pause_prompt_json TEXT NOT NULL,
+    resume_answer_json TEXT NOT NULL,
+    error_text TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (run_id, revision)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sg_checkpoints_run_rev ON sg_checkpoints (run_id, revision);
 ")?
 }

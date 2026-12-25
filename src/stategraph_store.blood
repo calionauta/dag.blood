@@ -1,0 +1,114 @@
+namespace dagblood.stategraph
+
+/// Persistent run head for typed cyclic StateGraph execution.
+@derive(sql.Row)
+pub struct SgRunRow {
+    pub id: str,
+    pub graph_name: str,
+    pub status: str,
+    pub current_revision: i64,
+    pub current_node: str,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Immutable checkpoint revision row supporting HITL pause, crash recovery, time-travel, and fork.
+@derive(sql.Row)
+pub struct SgCheckpointRow {
+    pub run_id: str,
+    pub revision: i64,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub node_id: str,
+    pub next_node_id: str,
+    pub branch: str,
+    pub status: str,
+    pub step_key: str,
+    pub state_json: str,
+    pub pause_token: str,
+    pub pause_reason: str,
+    pub pause_prompt_json: str,
+    pub resume_answer_json: str,
+    pub error_text: str,
+    pub created_at_ms: i64,
+}
+
+pub fn insert_run(
+    id: str,
+    graph_name: str,
+    status: str,
+    current_revision: i64,
+    current_node: str,
+    parent_run_id: str,
+    parent_revision: i64,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO sg_runs (id, graph_name, status, current_revision, current_node, parent_run_id, parent_revision, created_at_ms, updated_at_ms) VALUES ($id, $graph_name, $status, $current_revision, $current_node, $parent_run_id, $parent_revision, $now_ms, $now_ms)".exec()?
+}
+
+pub fn load_run(run_id: str) -> Option<SgRunRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, graph_name, status, current_revision, current_node, parent_run_id, parent_revision, created_at_ms, updated_at_ms FROM sg_runs WHERE id = $run_id".query_opt<SgRunRow>()?
+}
+
+pub fn update_run_head(
+    run_id: str,
+    status: str,
+    current_revision: i64,
+    current_node: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sg_runs SET status = $status, current_revision = $current_revision, current_node = $current_node, updated_at_ms = $now_ms WHERE id = $run_id".exec()?
+}
+
+pub fn append_checkpoint(row: SgCheckpointRow) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO sg_checkpoints (run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms) VALUES (${row.run_id}, ${row.revision}, ${row.parent_run_id}, ${row.parent_revision}, ${row.node_id}, ${row.next_node_id}, ${row.branch}, ${row.status}, ${row.step_key}, ${row.state_json}, ${row.pause_token}, ${row.pause_reason}, ${row.pause_prompt_json}, ${row.resume_answer_json}, ${row.error_text}, ${row.created_at_ms})".exec()?
+}
+
+pub fn load_checkpoint(run_id: str, revision: i64) -> Option<SgCheckpointRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms FROM sg_checkpoints WHERE run_id = $run_id AND revision = $revision".query_opt<SgCheckpointRow>()?
+}
+
+pub fn load_latest_checkpoint(run_id: str) -> Option<SgCheckpointRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms FROM sg_checkpoints WHERE run_id = $run_id ORDER BY revision DESC LIMIT 1".query_opt<SgCheckpointRow>()?
+}
+
+pub fn list_checkpoints(run_id: str) -> Vec<SgCheckpointRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms FROM sg_checkpoints WHERE run_id = $run_id ORDER BY revision ASC".query_as<SgCheckpointRow>()?
+}
+
+/// Atomically consume a single-use HITL pause token using SQLite transactional CAS.
+/// Checks `status == 'paused'`, matching `pause_token`, and matching `current_revision`.
+/// Returns `true` iff this caller won the claim and recorded the resume checkpoint.
+pub fn claim_pause_resume(
+    run_id: str,
+    pause_token: str,
+    expected_revision: i64,
+    next_revision: i64,
+    paused_node_id: str,
+    state_json: str,
+    resume_answer_json: str,
+    step_key: str,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let won: bool = false
+    let _ = sql.tx_write({ tx =>
+        provide { sql.InTx(tx.id()) } {
+            let affected = sql"UPDATE sg_runs SET status = ${"running"}, current_revision = $next_revision, updated_at_ms = $now_ms WHERE id = $run_id AND status = ${"paused"} AND current_revision = $expected_revision".exec()?
+            if affected == 0 {
+                return ()
+            }
+            let ck_opt = sql"SELECT run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms FROM sg_checkpoints WHERE run_id = $run_id AND revision = $expected_revision".query_opt<SgCheckpointRow>()?
+            let .Some(ck) = ck_opt else { return () }
+            if ck.pause_token != pause_token {
+                // Token mismatch: roll back by restoring head state
+                let _ = sql"UPDATE sg_runs SET status = ${"paused"}, current_revision = $expected_revision WHERE id = $run_id".exec()?
+                return ()
+            }
+            let _ = sql"INSERT INTO sg_checkpoints (run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms) VALUES ($run_id, $next_revision, ${run_id}, $expected_revision, $paused_node_id, $paused_node_id, ${""}, ${"running"}, $step_key, $state_json, ${""}, ${""}, ${""}, $resume_answer_json, ${""}, $now_ms)".exec()?
+            won = true
+        }
+    })?
+    won
+}
