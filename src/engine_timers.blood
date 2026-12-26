@@ -24,6 +24,9 @@ pub fn tick_once(now_ms: i64) -> i64 needs { sql.Db, std.sys.Random } fails { sq
     // 2. Fire due timers
     let due = sql"SELECT id, kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired FROM timers WHERE fired = 0 AND fire_at_ms <= $now_ms ORDER BY fire_at_ms ASC, id ASC LIMIT 64".query_as<dagblood.store.TimerRow>()?
     for t in due {
+        if !t.run_id.is_empty() && dagblood.store.is_run_paused(t.run_id)? {
+            continue
+        }
         let claimed = sql"UPDATE timers SET fired = 1 WHERE id = ${t.id} AND fired = 0".exec()?
         if claimed == 0 { continue }
         actions += 1
@@ -71,6 +74,7 @@ pub fn tick_once(now_ms: i64) -> i64 needs { sql.Db, std.sys.Random } fails { sq
             "step_timeout" | "wait_timeout" | "approval_timeout" => {
                 let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = ${t.run_id} AND step_id = ${t.step_id}".query_opt<dagblood.store.StepStateRow>()?
                 if st_opt is .Some(st) && (st.status == "running" || st.status == "waiting") && st.attempt == t.attempt {
+                    let _ = dagblood.futures.timeout_step_futures(t.run_id, t.step_id, now_ms)?
                     let _ = fail_step(t.run_id, t.step_id, "", "step timed out (${t.kind})", now_ms)?
                 }
             }

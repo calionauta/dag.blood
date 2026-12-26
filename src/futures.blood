@@ -1,0 +1,211 @@
+namespace dagblood.futures
+
+/// Insert a new pending durable future row for a step.
+pub fn insert_future(
+    run_id: str,
+    step_id: str,
+    future_name: str,
+    future_kind: str,
+    wait_mode: str,
+    child_run_id: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let eff_mode = if wait_mode == "any" { "any" } else { "all" }
+    let _ = sql"INSERT INTO step_futures (run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms) VALUES ($run_id, $step_id, $future_name, $future_kind, $eff_mode, $child_run_id, ${"pending"}, ${""}, $now_ms, 0)".exec()?
+}
+
+/// Bind the spawned child run ID to an existing sub-workflow future row.
+pub fn set_child_run_id(
+    run_id: str,
+    step_id: str,
+    future_name: str,
+    child_run_id: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE step_futures SET child_run_id = $child_run_id WHERE run_id = $run_id AND step_id = $step_id AND future_name = $future_name".exec()?
+}
+
+/// List all durable futures for a run, ordered deterministically by `(step_id, future_name)`.
+pub fn list_for_run(run_id: str) -> Vec<dagblood.store.StepFutureRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms FROM step_futures WHERE run_id = $run_id ORDER BY step_id ASC, future_name ASC".query_as<dagblood.store.StepFutureRow>()?
+}
+
+/// List all durable futures for one `(run_id, step_id)`.
+pub fn list_for_step(run_id: str, step_id: str) -> Vec<dagblood.store.StepFutureRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms FROM step_futures WHERE run_id = $run_id AND step_id = $step_id ORDER BY future_name ASC".query_as<dagblood.store.StepFutureRow>()?
+}
+
+/// Return true if a step has any persisted `step_futures` rows.
+pub fn has_step_futures(run_id: str, step_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM step_futures WHERE run_id = $run_id AND step_id = $step_id".scalar<i64>()?
+    n > 0
+}
+
+/// Look up a `sub_workflow` future row by its `child_run_id`.
+pub fn find_by_child_run(child_run_id: str) -> Option<dagblood.store.StepFutureRow> needs { sql.Db } fails { sql.Error } {
+    if child_run_id.is_empty() {
+        return .None
+    }
+    sql"SELECT run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms FROM step_futures WHERE child_run_id = $child_run_id LIMIT 1".query_opt<dagblood.store.StepFutureRow>()?
+}
+
+/// Return a valid JSON literal string for embedding a payload safely inside a JSON object.
+pub fn safe_raw_json(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let parsed: Option<dagblood.json.JsonVal> = try dagblood.json.parse(trimmed)
+    match parsed {
+        .Some(_) => trimmed.clone()
+        .None => dagblood.json.quote(raw)
+    }
+}
+
+/// Build the step output JSON when a `wait_any` future wins.
+pub fn build_any_output(winner_name: str, winner_payload: str) -> str {
+    let p_raw = safe_raw_json(winner_payload)
+    "{\"wait_mode\":\"any\",\"winner\":${dagblood.json.quote(winner_name)},\"payload\":$p_raw}"
+}
+
+/// Atomically transition one `pending` future row to `resolved` with redacted payload.
+/// Returns `true` only when this call performed the transition, emitting `future.resolved`.
+pub fn resolve_future(
+    run_id: str,
+    step_id: str,
+    future_name: str,
+    payload_json: str,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let raw = if payload_json.trim().is_empty() { "{}" } else { payload_json }
+    let safe_payload = dagblood.store.redact_text(raw)?
+    let n = sql"UPDATE step_futures SET status = ${"resolved"}, payload_json = $safe_payload, resolved_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id AND future_name = $future_name AND status = ${"pending"}".exec()?
+    if n == 0 {
+        return false
+    }
+    let p_raw = safe_raw_json(safe_payload)
+    let ev_payload = "{\"future_name\":${dagblood.json.quote(future_name)},\"payload\":$p_raw}"
+    dagblood.store.append_event(run_id, step_id, "future.resolved", 1, 0, ev_payload, now_ms)?
+    true
+}
+
+priv fn push_unique(mut xs: Vec<str>, val: str) {
+    for x in xs {
+        if x == val {
+            return
+        }
+    }
+    xs.push(val.clone())
+}
+
+/// Resolve all pending `signal` futures matching `(run_id, signal_name)`.
+/// Returns the deduplicated list of affected `step_id`s.
+pub fn resolve_pending_signal_futures(
+    run_id: str,
+    signal_name: str,
+    payload_json: str,
+    now_ms: i64,
+) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let pending = sql"SELECT run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms FROM step_futures WHERE run_id = $run_id AND future_kind = ${"signal"} AND future_name = $signal_name AND status = ${"pending"} ORDER BY step_id ASC".query_as<dagblood.store.StepFutureRow>()?
+    let affected: Vec<str> = []
+    for row in pending {
+        if resolve_future(row.run_id, row.step_id, row.future_name, payload_json, now_ms)? {
+            push_unique(mut affected, row.step_id.clone())
+        }
+    }
+    move affected
+}
+
+/// Evaluate `wait_all` aggregation for a step.
+/// Returns `Some(json)` keyed by `future_name` only when every future row is `resolved`.
+pub fn evaluate_all_output(run_id: str, step_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rows = list_for_step(run_id, step_id)?
+    if rows.is_empty() {
+        return .None
+    }
+    let pairs: Vec<(str, str)> = []
+    for r in rows {
+        if r.status != "resolved" {
+            return .None
+        }
+        pairs.push((r.future_name.clone(), safe_raw_json(r.payload_json)))
+    }
+    .Some(dagblood.json.obj_from_raw(pairs))
+}
+
+/// Return the effective `wait_mode` (`"any"` or `"all"`) stored on a step's futures.
+pub fn step_wait_mode(run_id: str, step_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT wait_mode FROM step_futures WHERE run_id = $run_id AND step_id = $step_id LIMIT 1".scalar_opt<str>()?
+}
+
+/// Mark a single pending future row as `cancelled` (used when a child sub-run cancels).
+pub fn mark_future_cancelled(
+    run_id: str,
+    step_id: str,
+    future_name: str,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"UPDATE step_futures SET status = ${"cancelled"}, resolved_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id AND future_name = $future_name AND status = ${"pending"}".exec()?
+    if n == 0 {
+        return false
+    }
+    dagblood.store.append_event(run_id, step_id, "future.cancelled", 1, 0, "{\"future_name\":${dagblood.json.quote(future_name)}}", now_ms)?
+    true
+}
+
+/// Mark all pending futures for `(run_id, step_id)` as `timed_out` and emit `future.timed_out`.
+pub fn timeout_step_futures(
+    run_id: str,
+    step_id: str,
+    now_ms: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let pending = sql"SELECT run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms FROM step_futures WHERE run_id = $run_id AND step_id = $step_id AND status = ${"pending"} ORDER BY future_name ASC".query_as<dagblood.store.StepFutureRow>()?
+    let count: i64 = 0
+    for row in pending {
+        let n = sql"UPDATE step_futures SET status = ${"timed_out"}, resolved_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id AND future_name = ${row.future_name} AND status = ${"pending"}".exec()?
+        if n > 0 {
+            let ev = "{\"future_name\":${dagblood.json.quote(row.future_name)},\"future_kind\":${dagblood.json.quote(row.future_kind)},\"wait_mode\":${dagblood.json.quote(row.wait_mode)}}"
+            dagblood.store.append_event(run_id, step_id, "future.timed_out", 1, 0, ev, now_ms)?
+            count += n
+        }
+    }
+    count
+}
+
+/// Mark all pending futures for `run_id` as `cancelled` and emit `future.cancelled`.
+pub fn cancel_run_futures(run_id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let pending = sql"SELECT run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms FROM step_futures WHERE run_id = $run_id AND status = ${"pending"} ORDER BY step_id ASC, future_name ASC".query_as<dagblood.store.StepFutureRow>()?
+    let count: i64 = 0
+    for row in pending {
+        if mark_future_cancelled(row.run_id, row.step_id, row.future_name, now_ms)? {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Return true if a step still has any `pending` or `resolved` future rows.
+pub fn has_live_or_resolved_future(run_id: str, step_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM step_futures WHERE run_id = $run_id AND step_id = $step_id AND status IN (${"pending"}, ${"resolved"})".scalar<i64>()?
+    n > 0
+}
+
+/// Serialize one `StepFutureRow` to JSON with payload redaction.
+pub fn future_row_to_json(row: dagblood.store.StepFutureRow) -> str needs { sql.Db } fails { sql.Error } {
+    let safe_raw = if row.payload_json.trim().is_empty() {
+        ""
+    } else {
+        dagblood.store.redact_text(row.payload_json)?
+    }
+    let payload_val = if safe_raw.is_empty() { "null" } else { safe_raw_json(safe_raw) }
+    "{\"run_id\":${dagblood.json.quote(row.run_id)},\"step_id\":${dagblood.json.quote(row.step_id)},\"future_name\":${dagblood.json.quote(row.future_name)},\"future_kind\":${dagblood.json.quote(row.future_kind)},\"wait_mode\":${dagblood.json.quote(row.wait_mode)},\"child_run_id\":${dagblood.json.quote(row.child_run_id)},\"status\":${dagblood.json.quote(row.status)},\"payload_json\":${dagblood.json.quote(safe_raw)},\"payload\":$payload_val,\"created_at_ms\":${row.created_at_ms},\"resolved_at_ms\":${row.resolved_at_ms}}"
+}
+
+/// Serialize all futures for a run as a JSON array string.
+pub fn list_for_run_json(run_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let rows = list_for_run(run_id)?
+    let items: Vec<str> = []
+    for r in rows {
+        items.push(future_row_to_json(r)?)
+    }
+    dagblood.json.raw_array_json(items)
+}

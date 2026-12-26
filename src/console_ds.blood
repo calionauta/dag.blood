@@ -225,6 +225,13 @@ pub fn build_live_ds_writer(
     move w
 }
 
+priv fn redacted_sse_resp(status: u16, raw: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let safe = dagblood.store.redact_text(raw)?
+    http.Response.text(status, move safe)
+        .with_content_type("text/event-stream; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+}
+
 /// Handle `GET /console/ds/live` returning a non-blocking Datastar SSE morph snapshot.
 pub fn handle_ds_live(
     query: str,
@@ -239,7 +246,7 @@ pub fn handle_ds_live(
         .None => 0
     }
     let w = build_live_ds_writer(prev_seq, now_ms, "", false, "")?
-    w.into_response()
+    redacted_sse_resp(200, w.finish())?
 }
 
 /// Handle `POST /console/ds/*action` for all interactive Studio and row actions.
@@ -273,12 +280,12 @@ pub fn handle_ds_action(
                 let w = dagblood.datastar.SseWriter.new()
                 w.patch_elements_outer(pb.finish())
                 w.patch_signals("{\"cronPreview\":\"ok\"}", false)
-                return w.into_response()
+                return redacted_sse_resp(200, w.finish())?
             }
             .Err(msg) => {
                 let w = dagblood.datastar.SseWriter.new()
                 w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote("Cron error: $msg")},\"_toastErr\":true}", false)
-                return w.into_response()
+                return redacted_sse_resp(200, w.finish())?
             }
         }
     }
@@ -286,9 +293,7 @@ pub fn handle_ds_action(
     if cfg.readonly {
         let w = dagblood.datastar.SseWriter.new()
         w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":\"Read-only mode: mutations are disabled\",\"_toastErr\":true}", false)
-        return http.Response.text(403, w.finish())
-            .with_content_type("text/event-stream; charset=utf-8")
-            .with_header("Cache-Control", "no-cache")
+        return redacted_sse_resp(403, w.finish())?
     }
 
     let toast_msg = ""
@@ -502,5 +507,5 @@ pub fn handle_ds_action(
     }
 
     let w = build_live_ds_writer(prev_seq, now_ms, toast_msg, toast_err, extra)?
-    w.into_response()
+    redacted_sse_resp(200, w.finish())?
 }

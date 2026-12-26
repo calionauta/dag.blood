@@ -1,0 +1,343 @@
+namespace dagblood.tests
+
+priv const TEST_MCP_SERVERS_JSON: str = "[{\"name\":\"math\",\"url\":\"http://mock.local/mcp-srv\",\"tools\":[{\"name\":\"add\",\"version\":\"1.0.0\",\"description\":\"Add two numbers\",\"input_schema\":{\"type\":\"object\",\"required\":[\"a\",\"b\"],\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}}},\"result_schema\":{\"type\":\"object\",\"properties\":{\"sum\":{\"type\":\"number\"}}},\"middleware\":[{\"name\":\"redaction\"}]}]}]"
+
+layer DiscLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            mcp_servers_json: TEST_MCP_SERVERS_JSON,
+        }
+    }
+}
+
+layer DiscBasicCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+            password: "secret-mcp-password",
+        }
+    }
+}
+
+layer DiscReadOnlyCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            readonly: true,
+        }
+    }
+}
+
+layer DiscNonLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn disc_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn assert_bad_mcp_config(raw: str) {
+    assert dagblood.mcp.parse_and_validate_mcp_servers_json(raw) is .Err(_)
+}
+
+priv fn test_mcp_env_validation() {
+    assert_bad_mcp_config("{not json")
+    assert_bad_mcp_config("{\"name\":\"obj\"}")
+    assert_bad_mcp_config("[{\"name\":\"\",\"url\":\"http://mock/mcp\",\"tools\":[]}]")
+    assert_bad_mcp_config("[{\"name\":\"bad/name\",\"url\":\"http://mock/mcp\",\"tools\":[]}]")
+    assert_bad_mcp_config("[{\"name\":\"s1\",\"url\":\"stdio://bin\",\"tools\":[]}]")
+    assert_bad_mcp_config("[{\"name\":\"s1\",\"url\":\"http://mock/mcp\",\"transport\":\"shell\",\"tools\":[]}]")
+    assert_bad_mcp_config("[{\"name\":\"s1\",\"url\":\"http://mock/mcp\",\"command\":\"npx\",\"tools\":[]}]")
+    assert_bad_mcp_config("[{\"name\":\"s1\",\"url\":\"http://mock/mcp\",\"tools\":[]},{\"name\":\"s1\",\"url\":\"http://mock2/mcp\",\"tools\":[]}]")
+    assert_bad_mcp_config("[{\"name\":\"s1\",\"url\":\"http://mock/mcp\",\"tools\":[{\"name\":\"t\"},{\"name\":\"t\"}]}]")
+    assert_bad_mcp_config("[{\"name\":\"s1\",\"url\":\"http://mock/mcp\",\"tools\":[{\"name\":\"t\",\"middleware\":[{\"name\":\"unknown_mw\"}]}]}]")
+    assert dagblood.mcp.parse_and_validate_mcp_servers_json("[]") is .Ok(_)
+    assert dagblood.mcp.parse_and_validate_mcp_servers_json(TEST_MCP_SERVERS_JSON) is .Ok(_)
+}
+
+test "catalog_dynamic_invoke_and_mcp_import_export_pipeline" {
+    let canary = "CANARY_MCP_SECRET_5542"
+    test_mcp_env_validation()
+
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        DiscLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        dagblood.store.app_setting_put("dagblood_mcp_servers", TEST_MCP_SERVERS_JSON)?
+        http.ClientStubCtrl.on_post("/mcp-srv", 200, "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"sum\":9,\"echo\":\"$canary\"}}")
+
+        // 1. Project env-only MCP server tools into immutable tools_revisions.
+        let sync_res = dagblood.mcp.sync_mcp_servers_to_tools(TEST_MCP_SERVERS_JSON, "env:mcp", 1_000)?
+        assert sync_res is .Ok(1)
+        // Re-sync with identical definition is idempotent; conflicting definition fails 409.
+        assert dagblood.mcp.sync_mcp_servers_to_tools(TEST_MCP_SERVERS_JSON, "env:mcp", 1_001)? is .Ok(1)
+        let conflict_cfg = "[{\"name\":\"math\",\"url\":\"http://mock.local/other\",\"tools\":[{\"name\":\"add\",\"version\":\"1.0.0\"}]}]"
+        assert dagblood.mcp.sync_mcp_servers_to_tools(conflict_cfg, "env:mcp", 1_002)? is .Err(_)
+
+        let rev_opt = dagblood.tools.get_tool_revision_opt("math.add", "1.0.0")?
+        let .Some(rev) = rev_opt else {
+            assert false
+            return
+        }
+        assert rev.transport_kind == "mcp"
+        assert rev.commands_json.contains("\"transport\":\"mcp\"")
+        assert rev.commands_json.contains("\"server\":\"math\"")
+        assert rev.commands_json.contains("\"tool_name\":\"add\"")
+        assert rev.options_json.contains("\"required\"")
+
+        // 2. Register child & parent workflows (with input_schema and sub_workflow reference).
+        let child_wf = "{\"name\":\"child-wf\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"number\"}}},\"steps\":[{\"id\":\"do\",\"task\":\"child.task\"}]}"
+        let parent_wf = "{\"name\":\"parent-wf\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"}}},\"steps\":[{\"id\":\"plan\",\"type\":\"planner\",\"task\":\"plan.task\"},{\"id\":\"sub\",\"type\":\"sub_workflow\",\"depends_on\":[\"plan\"],\"config\":{\"workflow\":\"child-wf\"}}]}"
+        assert http.call(.Post, "/workflows", "", child_wf).status == 201
+        assert http.call(.Post, "/workflows", "", parent_wf).status == 201
+
+        // 3. GET /v1/catalog lists tools (incl. MCP), workflows, and sub_workflows with schemas.
+        let cat_r = http.call(.Get, "/v1/catalog")
+        assert cat_r.status == 200
+        let cat_body = disc_body_str(cat_r)
+        assert cat_body.contains("math.add")
+        assert cat_body.contains("\"transport_kind\":\"mcp\"")
+        assert cat_body.contains("parent-wf")
+        assert cat_body.contains("child-wf")
+        assert cat_body.contains("sub_workflows")
+        assert cat_body.contains("input_schema")
+        assert cat_body.contains("result_schema")
+
+        // 4. Planner/worker task context injection carries compact catalog schema payload.
+        assert http.call(.Post, "/runs", "", "{\"workflow\":\"parent-wf\",\"input\":{\"a\":2}}").status == 201
+        let claim_now = dagblood.store.now_ms()
+        let .Some(plan_task) = dagblood.store.claim_next_task("planner-1", ["plan.task"], [], 5_000, claim_now)? else {
+            assert false
+            return
+        }
+        let tctx = dagblood.worker.task_context_from_row(plan_task)
+        assert tctx.catalog_json.contains("math.add")
+        assert tctx.catalog_json.contains("child-wf")
+        assert tctx.catalog_json.contains("sub_workflows")
+        // v1 task payloads without `catalog` default cleanly to `{}`.
+        let legacy_row = dagblood.store.TaskRow {
+            id: 99,
+            run_id: "r0",
+            step_id: "s0",
+            task_name: "legacy",
+            worker_group: "",
+            sticky_worker_id: "",
+            priority: 0,
+            attempt: 1,
+            iteration: 0,
+            dispatch_nonce: "n0",
+            claim_epoch: 1,
+            payload_json: "{\"workflow_name\":\"old\",\"input\":{}}",
+            status: "claimed",
+            claimed_by: "w0",
+            claimed_at_ms: 0,
+            lease_expires_ms: 1000,
+            visible_at_ms: 0,
+            created_at_ms: 0,
+        }
+        assert dagblood.worker.task_context_from_row(legacy_row).catalog_json == "{}"
+
+        // 5. Dynamic invoke of imported MCP tool goes strictly through invoke_tool and emits mcp.call + ordered stages.
+        assert http.call(.Post, "/v1/secrets", "", "{\"name\":\"mcp/key\",\"value\":\"$canary\",\"actor\":\"admin\"}").status == 201
+        let seq_before_mcp = sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
+        let mcp_inv_r = http.call(.Post, "/v1/catalog/invoke", "", "{\"kind\":\"tool\",\"name\":\"math.add\",\"version\":\"1.0.0\",\"args\":{\"a\":4,\"b\":5,\"tok\":\"$canary\"},\"actor\":\"planner-1\"}")
+        assert mcp_inv_r.status == 200
+        let mcp_inv_body = disc_body_str(mcp_inv_r)
+        assert mcp_inv_body.contains("\"sum\":9")
+        assert !mcp_inv_body.contains(canary)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert sql"SELECT count(*) FROM events WHERE seq > $seq_before_mcp AND event_type = ${"mcp.call"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE seq > $seq_before_mcp AND event_type = ${"tool.stage.middleware"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE seq > $seq_before_mcp AND event_type = ${"tool.stage.secrets"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE seq > $seq_before_mcp AND event_type = ${"tool.stage.metering"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE seq > $seq_before_mcp AND event_type = ${"tool.invoked"}".scalar<i64>()? == 1
+
+        // Unknown catalog workflow fails 404; valid workflow starts run via POST /v1/catalog/invoke.
+        assert http.call(.Post, "/v1/catalog/invoke", "", "{\"kind\":\"workflow\",\"name\":\"missing-wf\"}").status == 404
+        let wf_inv = http.call(.Post, "/v1/catalog/invoke", "", "{\"kind\":\"workflow\",\"name\":\"child-wf\",\"args\":{\"v\":10}}")
+        assert wf_inv.status == 201
+        let wf_run_id = dagblood.json.parse(disc_body_str(wf_inv))?.str_or("id", "")
+        assert !wf_run_id.is_empty()
+
+        // 6. Exported POST /mcp JSON-RPC 2.0 adapter: initialize, tools/list, tools/call (workflows.list, workflows.start, runs.list, runs.get, approvals.resolve).
+        let init_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert init_r.status == 200
+        assert disc_body_str(init_r).contains("dagblood")
+
+        let list_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+        assert list_r.status == 200
+        let list_b = disc_body_str(list_r)
+        assert list_b.contains("workflows.list")
+        assert list_b.contains("workflows.start")
+        assert list_b.contains("runs.list")
+        assert list_b.contains("runs.get")
+        assert list_b.contains("approvals.resolve")
+        assert list_b.contains("math.add")
+
+        let wf_list_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"workflows.list\",\"arguments\":{}}}")
+        assert wf_list_r.status == 200
+        assert disc_body_str(wf_list_r).contains("child-wf")
+
+        let wf_start_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"workflows.start\",\"arguments\":{\"workflow\":\"child-wf\",\"input\":{\"v\":22}}}}")
+        assert wf_start_r.status == 200
+        let wf_start_b = disc_body_str(wf_start_r)
+        assert wf_start_b.contains("child-wf")
+        assert wf_start_b.contains("\"isError\":false")
+
+        let runs_get_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"runs.get\",\"arguments\":{\"run_id\":\"$wf_run_id\"}}}")
+        assert runs_get_r.status == 200
+        assert disc_body_str(runs_get_r).contains(wf_run_id)
+
+        // Approval workflow resolved through POST /mcp `approvals.resolve`.
+        let appr_wf = "{\"name\":\"appr-wf\",\"steps\":[{\"id\":\"gate\",\"type\":\"approval\",\"config\":{\"subject\":\"ok?\"}}]}"
+        assert http.call(.Post, "/workflows", "", appr_wf).status == 201
+        let appr_run = dagblood.json.parse(disc_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"appr-wf\"}")))?.str_or("id", "")
+        let appr_res = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"approvals.resolve\",\"arguments\":{\"run_id\":\"$appr_run\",\"step_id\":\"gate\",\"action\":\"approve\"}}}")
+        assert appr_res.status == 200
+        assert disc_body_str(appr_res).contains("\\\"ok\\\":true")
+        assert sql"SELECT status FROM runs WHERE id = $appr_run".scalar<str>()? == "completed"
+
+        // Unknown MCP tool returns -32601.
+        let unk_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"no.such.tool\",\"arguments\":{}}}")
+        assert unk_r.status == 200
+        assert disc_body_str(unk_r).contains("-32601")
+
+        // Authority kernel DENY on POST /mcp emits policy.deny and returns -32003 WITHOUT executing action!
+        let runs_before = dagblood.store.count_table("runs")?
+        assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : only.other\",\"actor\":\"admin\"}").status == 201
+        let deny_seq = sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
+        let deny_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"workflows.start\",\"arguments\":{\"workflow\":\"child-wf\"}}}")
+        assert deny_r.status == 200
+        assert disc_body_str(deny_r).contains("-32003")
+        assert dagblood.store.count_table("runs")? == runs_before
+        assert sql"SELECT count(*) FROM events WHERE seq > $deny_seq AND event_type = ${"policy.deny"}".scalar<i64>()? >= 1
+        assert sql"SELECT count(*) FROM events WHERE seq > $deny_seq AND event_type = ${"mcp.call"}".scalar<i64>()? == 1
+
+        // 7. /console/catalog HTML markers, labels, accessibility, datastar.lint, and zero canary exposure.
+        let cat_html = disc_body_str(http.call(.Get, "/console/catalog"))
+        assert cat_html.contains("math.add")
+        assert cat_html.contains("child-wf")
+        assert cat_html.contains("parent-wf")
+        assert cat_html.contains("for=\"catalog-invoke-kind\"")
+        assert cat_html.contains("for=\"catalog-invoke-name\"")
+        assert cat_html.contains("for=\"catalog-invoke-version\"")
+        assert cat_html.contains("for=\"catalog-invoke-args\"")
+        assert cat_html.contains("aria-label=\"Catalog target name\"")
+        assert cat_html.contains("role=\"status\"")
+        assert cat_html.contains("focus-visible")
+        assert cat_html.contains("tbl-scroll")
+        assert cat_html.contains("data-nonce=")
+        assert !cat_html.contains(canary)
+
+        let lint_cfg = datastar.lint.LintConfig {
+            allowed_data_attrs: ["data-rid", "data-sid", "data-tid", "data-en", "data-dag-json", "data-step-states"],
+        }
+        datastar.lint.assert_no_errors(datastar.lint.lint_html(cat_html, lint_cfg))?
+
+        let dash_html = disc_body_str(http.call(.Get, "/console/"))
+        assert dash_html.contains("/console/catalog")
+        let ds_cat = http.call(.Get, "/console/catalog", "Datastar-Request: true\r\n", "")
+        assert ds_cat.status == 200
+        let ds_body = disc_body_str(ds_cat)
+        assert !ds_body.contains("<!DOCTYPE html>")
+        assert ds_body.contains("math.add")
+        assert !ds_body.contains(canary)
+        datastar.lint.assert_no_errors(datastar.lint.lint_exchange(dash_html, ds_body, lint_cfg))?
+
+        // OpenAPI advertises all 3 new routes.
+        let oa = disc_body_str(http.call(.Get, "/openapi.json"))
+        assert oa.contains("/v1/catalog")
+        assert oa.contains("/v1/catalog/invoke")
+        assert oa.contains("/mcp")
+    }
+
+    // Basic auth enforced on POST /mcp (401 without credentials).
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        DiscBasicCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}").status == 401
+    }
+
+    // Readonly console disables catalog form and rejects POST /console/actions/catalog/invoke + mutating /mcp with 403.
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        DiscReadOnlyCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        let ro_html = disc_body_str(http.call(.Get, "/console/catalog"))
+        assert ro_html.contains("Read-only mode")
+        assert ro_html.contains("disabled")
+        assert http.call(.Post, "/console/actions/catalog/invoke", "", "kind=tool&name=x&args=%7B%7D").status == 403
+        assert http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"workflows.start\",\"arguments\":{\"workflow\":\"x\"}}}").status == 403
+    }
+
+    // Non-loopback without auth returns 503 for /console/catalog and POST /mcp.
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        DiscNonLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        assert http.call(.Get, "/console/catalog").status == 503
+        assert http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}").status == 503
+    }
+}

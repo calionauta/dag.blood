@@ -1,0 +1,1254 @@
+namespace dagblood.tools
+
+/// Declarative registration payload for an immutable tool version.
+pub struct RegisterToolRequest {
+    pub name: str,
+    pub version: str,
+    pub transport_kind: str,
+    pub commands_json: str,
+    pub positional_args_json: str = "[]",
+    pub options_json: str = "{}",
+    pub constraints_json: str = "{}",
+    pub streams_json: str = "{}",
+    pub result_schema_json: str = "{}",
+    pub error_cases_json: str = "[]",
+    pub middleware_json: str = "[]",
+    pub description: str = "",
+    pub actor: str = "system",
+}
+
+/// Summary metadata for a registered tool and its latest version.
+pub struct ToolSummary {
+    pub name: str,
+    pub latest_version: str,
+    pub latest_revision_hash: str,
+    pub description: str,
+    pub created_by: str,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub versions: Vec<str>,
+}
+
+/// Full immutable revision detail for one `(name, version)`.
+pub struct ToolDetail {
+    pub tool: dagblood.store.ToolRow,
+    pub revisions: Vec<dagblood.store.ToolRevisionRow>,
+}
+
+/// Result of registering an immutable tool version.
+pub struct RegisterToolResult {
+    pub revision: dagblood.store.ToolRevisionRow,
+    pub created: bool,
+}
+
+/// Request submitted to the single host-side `invoke_tool` entrypoint.
+pub struct InvokeToolRequest {
+    pub name: str,
+    pub version: str = "",
+    pub args_json: str = "{}",
+    pub priority: i64 = 0,
+    pub idempotency_key: str = "",
+    pub actor: str = "",
+    pub recipient: str = "",
+    pub owner: str = "",
+    pub env: str = "",
+    pub workflow_name: str = "",
+    pub workflow_grants: Option<Vec<str>> = .None,
+    pub run_id: str = "",
+    pub step_id: str = "",
+    pub iteration: i64 = 0,
+    pub seq: i64 = 0,
+    pub workflow_middleware_json: str = "[]",
+    pub step_grants: Option<Vec<str>> = .None,
+    pub worker_grants: Option<Vec<str>> = .None,
+    pub effect_key: str = "",
+    pub max_retries: i64 = 0,
+    pub claim_epoch: i64 = 0,
+}
+
+/// Structured result returned by `invoke_tool`.
+/// - `http` / `mcp`: HTTP status and redacted response body.
+/// - `worker_group`: status `202` and durable receipt JSON.
+pub struct InvokeToolResult {
+    pub status: u16,
+    pub tool: str,
+    pub version: str,
+    pub revision_hash: str,
+    pub transport: str,
+    pub body_json: str,
+    pub queue_id: i64 = 0,
+    pub replayed: bool = false,
+}
+
+/// Prepared transport execution output before metering/event emission.
+priv struct TransportOutcome {
+    status: u16,
+    body_text: str,
+    queue_id: i64 = 0,
+}
+
+/// Placeholder secret-resolution context threaded through recursive JSON scanning.
+priv struct SecretCtx {
+    actor: str,
+    recipient: str,
+    owner: str,
+    workflow_name: str,
+    run_id: str,
+    step_id: str,
+    workflow_grants: Option<Vec<str>>,
+    step_grants: Option<Vec<str>>,
+    worker_grants: Option<Vec<str>>,
+}
+
+priv fn is_tool_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '/'
+}
+
+priv fn is_tool_version_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '+'
+}
+
+priv fn has_dotdot_segment(s: str) -> bool {
+    s == ".." || s.starts_with("../") || s.ends_with("/..") || s.contains("/../")
+}
+
+/// Validate a tool name identifier (no whitespace, no traversal, 1..=128 bytes).
+pub fn validate_tool_name(name: str) -> Result<(), str> {
+    if name.is_empty() {
+        return .Err("tool name must not be empty")
+    }
+    if name.len() > 128 {
+        return .Err("tool name must be at most 128 bytes")
+    }
+    if name.starts_with("/") || name.ends_with("/") || name.contains("//") {
+        return .Err("tool name must not start/end with '/' or contain '//'")
+    }
+    if has_dotdot_segment(name) {
+        return .Err("tool name must not contain '..' path traversal")
+    }
+    let raw = std.bytes.of_str(name)
+    for b in raw.view_of() {
+        if !is_tool_name_char(b) {
+            return .Err("tool name contains invalid character (allowed: [a-zA-Z0-9._/-])")
+        }
+    }
+    .Ok(())
+}
+
+/// Validate a tool version identifier (no whitespace, no '/', no traversal, 1..=64 bytes).
+pub fn validate_tool_version(version: str) -> Result<(), str> {
+    if version.is_empty() {
+        return .Err("tool version must not be empty")
+    }
+    if version.len() > 64 {
+        return .Err("tool version must be at most 64 bytes")
+    }
+    if version == "." || version == ".." || version.contains("..") {
+        return .Err("tool version must not contain '..' path traversal")
+    }
+    let raw = std.bytes.of_str(version)
+    for b in raw.view_of() {
+        if !is_tool_version_char(b) {
+            return .Err("tool version contains invalid character (allowed: [a-zA-Z0-9._+-])")
+        }
+    }
+    .Ok(())
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for b in raw.view_of() {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let bld = std.text.Builder.new()
+    bld.push_utf8_lossy(out.view_of())
+    bld.finish()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for b in raw.view_of() {
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let bld = std.text.Builder.new()
+    bld.push_utf8_lossy(out.view_of())
+    bld.finish()
+}
+
+/// Validate declared transport kind. Host shell/exec transports are strictly rejected.
+pub fn validate_transport_kind(kind: str) -> Result<str, dagblood.errors.EngineError> {
+    let k = ascii_lower(kind.trim())
+    match k {
+        "http" | "mcp" | "worker_group" => .Ok(k)
+        "shell" | "exec" | "bash" | "sh" | "cmd" | "powershell" | "subprocess" | "command" | "cli" => {
+            .Err(dagblood.errors.EngineError.bad_request("host shell transport '$k' is forbidden; declared transports are: http, mcp, worker_group"))
+        }
+        "" => .Err(dagblood.errors.EngineError.bad_request("transport_kind is required (http, mcp, or worker_group)")),
+        other => .Err(dagblood.errors.EngineError.bad_request("unsupported transport_kind '$other' (allowed: http, mcp, worker_group)")),
+    }
+}
+
+priv fn validate_http_url(url: str) -> Result<(), dagblood.errors.EngineError> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return .Err(dagblood.errors.EngineError.bad_request("commands.url is required for http/mcp transport"))
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return .Err(dagblood.errors.EngineError.bad_request("commands.url must use http:// or https://"))
+    }
+    .Ok(())
+}
+
+priv fn validate_http_method(method: str) -> Result<str, dagblood.errors.EngineError> {
+    let m = if method.trim().is_empty() { "POST" } else { ascii_upper(method.trim()) }
+    match m {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => .Ok(m)
+        other => .Err(dagblood.errors.EngineError.bad_request("unsupported HTTP method '$other'")),
+    }
+}
+
+priv fn parse_json_or_bad(label: str, raw: str, fallback: str) -> Result<dagblood.json.JsonVal, dagblood.errors.EngineError> {
+    let src = if raw.trim().is_empty() { fallback } else { raw }
+    try {
+        .Ok(dagblood.json.parse(src)?)
+    } catch {
+        dagblood.json.JsonError { message } => {
+            .Err(dagblood.errors.EngineError.bad_request("$label must be valid JSON: $message"))
+        }
+    }
+}
+
+priv fn validate_commands_descriptor(
+    transport: str,
+    commands_val: dagblood.json.JsonVal,
+) -> Result<(), dagblood.errors.EngineError> {
+    if !(commands_val is .Obj(_)) {
+        return .Err(dagblood.errors.EngineError.bad_request("commands must be a JSON object"))
+    }
+    match transport {
+        "http" => {
+            validate_http_url(commands_val.str_or("url", ""))?
+            let _ = validate_http_method(commands_val.str_or("method", "POST"))?
+            .Ok(())
+        }
+        "mcp" => {
+            validate_http_url(commands_val.str_or("url", ""))?
+            .Ok(())
+        }
+        "worker_group" => {
+            let task_name = commands_val.str_or("task_name", commands_val.str_or("task", ""))
+            let group = commands_val.str_or("worker_group", commands_val.str_or("task_group", ""))
+            if !group.is_empty() && !dagblood.subject.is_valid_worker_group(group) {
+                return .Err(dagblood.errors.EngineError.bad_request("invalid worker_group '$group'"))
+            }
+            if !task_name.is_empty() && !dagblood.subject.is_valid_task_name(task_name) {
+                return .Err(dagblood.errors.EngineError.bad_request("invalid task_name '$task_name'"))
+            }
+            .Ok(())
+        }
+        _ => .Err(dagblood.errors.EngineError.bad_request("invalid transport '$transport'")),
+    }
+}
+
+/// Deterministic BLAKE3 digest of all immutable tool revision fields.
+pub fn compute_revision_hash(
+    name: str,
+    version: str,
+    transport_kind: str,
+    commands_json: str,
+    positional_args_json: str,
+    options_json: str,
+    constraints_json: str,
+    streams_json: str,
+    result_schema_json: str,
+    error_cases_json: str,
+    middleware_json: str,
+) -> str {
+    let canonical = "{\"name\":${dagblood.json.quote(name)},\"version\":${dagblood.json.quote(version)},\"transport_kind\":${dagblood.json.quote(transport_kind)},\"commands\":$commands_json,\"positional_args\":$positional_args_json,\"options\":$options_json,\"constraints\":$constraints_json,\"streams\":$streams_json,\"result_schema\":$result_schema_json,\"error_cases\":$error_cases_json,\"middleware\":$middleware_json}"
+    let raw = std.bytes.of_str(canonical)
+    let digest = std.hash.blake3(raw.view_of())
+    dagblood.html.to_hex(digest)
+}
+
+priv fn actor_or_system(actor: str) -> str {
+    let t = actor.trim()
+    if t.is_empty() { "system" } else { t.clone() }
+}
+
+/// Register an immutable `(name, version)` tool revision.
+/// Conflicting payload for an existing `(name, version)` returns `409 Conflict`.
+/// Host shell transports return `400 Bad Request`.
+pub fn register_tool(
+    req: RegisterToolRequest,
+    now_ms: i64,
+) -> Result<RegisterToolResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if validate_tool_name(req.name) is .Err(msg) {
+        return .Err(dagblood.errors.EngineError.bad_request(msg))
+    }
+    if validate_tool_version(req.version) is .Err(msg) {
+        return .Err(dagblood.errors.EngineError.bad_request(msg))
+    }
+    let transport = match validate_transport_kind(req.transport_kind) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let cmd_v = match parse_json_or_bad("commands", req.commands_json, "{}") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if validate_commands_descriptor(transport, cmd_v) is .Err(e) {
+        return .Err(e)
+    }
+    let pos_v = match parse_json_or_bad("positional_args", req.positional_args_json, "[]") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let opt_v = match parse_json_or_bad("options", req.options_json, "{}") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let con_v = match parse_json_or_bad("constraints", req.constraints_json, "{}") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let str_v = match parse_json_or_bad("streams", req.streams_json, "{}") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let res_v = match parse_json_or_bad("result_schema", req.result_schema_json, "{}") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let err_v = match parse_json_or_bad("error_cases", req.error_cases_json, "[]") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let mw_v = match parse_json_or_bad("middleware", req.middleware_json, "[]") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let mw_j = match dagblood.policy.validate_middleware_json(mw_v.to_json()) {
+        .Ok(norm) => norm
+        .Err(msg) => return .Err(dagblood.errors.EngineError.bad_request("invalid tool middleware: $msg"))
+    }
+    let cmd_j = cmd_v.to_json()
+    let pos_j = pos_v.to_json()
+    let opt_j = opt_v.to_json()
+    let con_j = con_v.to_json()
+    let str_j = str_v.to_json()
+    let res_j = res_v.to_json()
+    let err_j = err_v.to_json()
+    let rev_hash = compute_revision_hash(req.name, req.version, transport, cmd_j, pos_j, opt_j, con_j, str_j, res_j, err_j, mw_j)
+
+    let existing_opt = get_tool_revision_opt(req.name, req.version)?
+    if existing_opt is .Some(existing) {
+        if existing.revision_hash == rev_hash {
+            return .Ok(RegisterToolResult { revision: existing, created: false })
+        }
+        return .Err(dagblood.errors.EngineError.conflict("tool '${req.name}@${req.version}' already exists with a different immutable definition"))
+    }
+
+    let who = actor_or_system(req.actor)
+    let desc = req.description.trim().clone()
+    let _ = sql"INSERT INTO tools_revisions (name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms) VALUES (${req.name}, ${req.version}, $rev_hash, $transport, $cmd_j, $pos_j, $opt_j, $con_j, $str_j, $res_j, $err_j, $mw_j, $desc, $who, $now_ms)".exec()?
+
+    let tool_exists = sql"SELECT count(*) FROM tools WHERE name = ${req.name}".scalar<i64>()?
+    if tool_exists > 0 {
+        let _ = sql"UPDATE tools SET latest_version = ${req.version}, latest_revision_hash = $rev_hash, description = $desc, updated_at_ms = $now_ms WHERE name = ${req.name}".exec()?
+    } else {
+        let _ = sql"INSERT INTO tools (name, latest_version, latest_revision_hash, description, created_by, created_at_ms, updated_at_ms) VALUES (${req.name}, ${req.version}, $rev_hash, $desc, $who, $now_ms, $now_ms)".exec()?
+    }
+
+    let ev_payload = "{\"tool\":${dagblood.json.quote(req.name)},\"version\":${dagblood.json.quote(req.version)},\"revision_hash\":${dagblood.json.quote(rev_hash)},\"transport\":${dagblood.json.quote(transport)},\"actor\":${dagblood.json.quote(who)}}"
+    dagblood.store.append_event("", "", "tool.registered", 0, 0, ev_payload, now_ms)?
+    dagblood.store.record_audit(who, "tool.register", "tool", "${req.name}@${req.version}", ev_payload, now_ms)?
+
+    let row = sql"SELECT name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms FROM tools_revisions WHERE name = ${req.name} AND version = ${req.version}".query_one<dagblood.store.ToolRevisionRow>()?
+    .Ok(RegisterToolResult { revision: row, created: true })
+}
+
+/// Check whether an immutable `(name, version)` revision exists.
+pub fn tool_version_exists(name: str, version: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM tools_revisions WHERE name = $name AND version = $version".scalar<i64>()?
+    n > 0
+}
+
+/// Load a specific immutable tool revision if present.
+pub fn get_tool_revision_opt(
+    name: str,
+    version: str,
+) -> Option<dagblood.store.ToolRevisionRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms FROM tools_revisions WHERE name = $name AND version = $version".query_opt<dagblood.store.ToolRevisionRow>()?
+}
+
+/// List all registered tools with their immutable version lists.
+pub fn list_tools() -> Vec<ToolSummary> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, latest_version, latest_revision_hash, description, created_by, created_at_ms, updated_at_ms FROM tools ORDER BY name ASC".query_as<dagblood.store.ToolRow>()?
+    let out: Vec<ToolSummary> = []
+    for r in rows {
+        let revs = sql"SELECT name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms FROM tools_revisions WHERE name = ${r.name} ORDER BY created_at_ms DESC, version DESC".query_as<dagblood.store.ToolRevisionRow>()?
+        let vs: Vec<str> = []
+        for rv in revs {
+            vs.push(rv.version.clone())
+        }
+        out.push(ToolSummary {
+            name: r.name.clone(),
+            latest_version: r.latest_version.clone(),
+            latest_revision_hash: r.latest_revision_hash.clone(),
+            description: r.description.clone(),
+            created_by: r.created_by.clone(),
+            created_at_ms: r.created_at_ms,
+            updated_at_ms: r.updated_at_ms,
+            versions: move vs,
+        })
+    }
+    move out
+}
+
+/// Fetch summary and all immutable revisions for one tool name.
+pub fn get_tool(name: str) -> Result<ToolDetail, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if validate_tool_name(name) is .Err(msg) {
+        return .Err(dagblood.errors.EngineError.bad_request(msg))
+    }
+    let tool_opt = sql"SELECT name, latest_version, latest_revision_hash, description, created_by, created_at_ms, updated_at_ms FROM tools WHERE name = $name".query_opt<dagblood.store.ToolRow>()?
+    let .Some(tool) = tool_opt else {
+        return .Err(dagblood.errors.EngineError.not_found("tool '$name' not found"))
+    }
+    let revs = sql"SELECT name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms FROM tools_revisions WHERE name = $name ORDER BY created_at_ms DESC, version DESC".query_as<dagblood.store.ToolRevisionRow>()?
+    .Ok(ToolDetail { tool, revisions: move revs })
+}
+
+/// Fetch one full immutable revision metadata row.
+pub fn get_tool_version(
+    name: str,
+    version: str,
+) -> Result<dagblood.store.ToolRevisionRow, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if validate_tool_name(name) is .Err(msg) {
+        return .Err(dagblood.errors.EngineError.bad_request(msg))
+    }
+    if validate_tool_version(version) is .Err(msg) {
+        return .Err(dagblood.errors.EngineError.bad_request(msg))
+    }
+    match get_tool_revision_opt(name, version)? {
+        .Some(rev) => .Ok(rev)
+        .None => .Err(dagblood.errors.EngineError.not_found("tool '$name@$version' not found"))
+    }
+}
+
+/// Resolve an explicit pinned version or the tool's latest version.
+priv fn resolve_tool_revision(
+    name: str,
+    version: str,
+) -> Result<dagblood.store.ToolRevisionRow, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if validate_tool_name(name) is .Err(msg) {
+        return .Err(dagblood.errors.EngineError.bad_request(msg))
+    }
+    let ver = if version.trim().is_empty() {
+        let latest = sql"SELECT latest_version FROM tools WHERE name = $name".scalar_opt<str>()?
+        let .Some(lv) = latest else {
+            return .Err(dagblood.errors.EngineError.not_found("tool '$name' not found"))
+        }
+        lv
+    } else {
+        let v = version.trim().clone()
+        if validate_tool_version(v) is .Err(msg) {
+            return .Err(dagblood.errors.EngineError.bad_request(msg))
+        }
+        v
+    }
+    match get_tool_revision_opt(name, ver)? {
+        .Some(rev) => .Ok(rev)
+        .None => .Err(dagblood.errors.EngineError.not_found("tool '$name@$ver' not found"))
+    }
+}
+
+/// Serialize a `ToolRevisionRow` to full JSON.
+pub fn revision_to_json(r: dagblood.store.ToolRevisionRow) -> str {
+    "{\"name\":${dagblood.json.quote(r.name)},\"version\":${dagblood.json.quote(r.version)},\"revision_hash\":${dagblood.json.quote(r.revision_hash)},\"transport_kind\":${dagblood.json.quote(r.transport_kind)},\"commands\":${r.commands_json},\"positional_args\":${r.positional_args_json},\"options\":${r.options_json},\"constraints\":${r.constraints_json},\"streams\":${r.streams_json},\"result_schema\":${r.result_schema_json},\"error_cases\":${r.error_cases_json},\"middleware\":${r.middleware_json},\"description\":${dagblood.json.quote(r.description)},\"created_by\":${dagblood.json.quote(r.created_by)},\"created_at_ms\":${r.created_at_ms}}"
+}
+
+/// Serialize a `ToolSummary` to JSON.
+pub fn summary_to_json(s: ToolSummary) -> str {
+    "{\"name\":${dagblood.json.quote(s.name)},\"latest_version\":${dagblood.json.quote(s.latest_version)},\"latest_revision_hash\":${dagblood.json.quote(s.latest_revision_hash)},\"description\":${dagblood.json.quote(s.description)},\"created_by\":${dagblood.json.quote(s.created_by)},\"created_at_ms\":${s.created_at_ms},\"updated_at_ms\":${s.updated_at_ms},\"versions\":${dagblood.json.str_array_json(s.versions)}}"
+}
+
+/// Stage 1: Authority gate (runs strictly before secret resolution).
+priv fn stage_authority_gate(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    now_ms: i64,
+) -> Result<dagblood.authority.AuthDecision, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    dagblood.authority.enforce(dagblood.authority.AuthRequest {
+        run_id: req.run_id.clone(),
+        step_id: req.step_id.clone(),
+        workflow_name: req.workflow_name.clone(),
+        actor: req.actor.clone(),
+        env: req.env.clone(),
+        resource_type: "tool",
+        owner: req.owner.clone(),
+        recipient: req.recipient.clone(),
+        operation: "invoke",
+        target: rev.name.clone(),
+        workflow_grants: req.workflow_grants.clone(),
+        step_grants: req.step_grants.clone(),
+        worker_grants: req.worker_grants.clone(),
+    }, now_ms)?
+}
+
+/// Stage 2: Declarative middleware chain (`env -> workflow -> tool`).
+priv fn stage_middleware_hook(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    now_ms: i64,
+) -> Result<str, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let ctx = dagblood.policy.PolicyContext {
+        run_id: req.run_id.clone(),
+        step_id: req.step_id.clone(),
+        iteration: req.iteration,
+        seq: req.seq,
+        workflow_name: req.workflow_name.clone(),
+        actor: req.actor.clone(),
+        recipient: req.recipient.clone(),
+        owner: req.owner.clone(),
+        env: req.env.clone(),
+        payload_json: req.args_json.clone(),
+        workflow_grants: req.workflow_grants.clone(),
+        step_grants: req.step_grants.clone(),
+        worker_grants: req.worker_grants.clone(),
+        workflow_middleware_json: req.workflow_middleware_json.clone(),
+        tool_middleware_json: rev.middleware_json.clone(),
+        is_tool_call: true,
+    }
+    match dagblood.policy.evaluate_chain(ctx, now_ms)? {
+        .Ok(outcome) => {
+            let stages_json = dagblood.json.str_array_json(outcome.executed_stages)
+            let ev_payload = "{\"tool\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"stage\":\"middleware\",\"executed_count\":${outcome.executed_stages.len()},\"replayed_count\":${outcome.replayed_count},\"executed_stages\":$stages_json}"
+            dagblood.store.append_event(req.run_id, req.step_id, "tool.stage.middleware", 0, req.iteration, ev_payload, now_ms)?
+            .Ok(outcome.payload_json)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv struct ResolvedJson {
+    val: dagblood.json.JsonVal,
+    count: i64,
+}
+
+priv fn is_secret_handle_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        || b == '"' || b == '\'' || b == ',' || b == ';'
+        || b == '&' || b == ')' || b == ']' || b == '}'
+        || b == '?' || b == '#' || b == '<' || b == '>'
+}
+
+priv fn resolve_secrets_in_str(
+    s: str,
+    ctx: SecretCtx,
+    now_ms: i64,
+) -> Result<(str, i64), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if !s.contains("secret://") {
+        return .Ok((s.clone(), 0))
+    }
+    let raw = std.bytes.of_str(s)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let count: i64 = 0
+    let prefix = "secret://"
+    while i < n {
+        let rest = s[i..n]
+        let found: Option<u64> = try rest.find(prefix)
+        match found {
+            .None => {
+                out.push_str(rest)
+                break
+            }
+            .Some(rel) => {
+                if rel > 0 {
+                    out.push_str(s[i..i + rel])
+                }
+                let start = i + rel
+                let end = start + prefix.len()
+                while end < n && !is_secret_handle_delim(bytes[end]) {
+                    end += 1
+                }
+                let handle = s[start..end].clone()
+                let parsed_ref = match dagblood.secrets.parse_secret_ref(handle) {
+                    .Ok(r) => r
+                    .Err(msg) => return .Err(dagblood.errors.EngineError.bad_request("invalid secret handle '$handle': $msg"))
+                }
+                let revealed = match dagblood.secrets.reveal_secret(dagblood.secrets.RevealRequest {
+                    name: parsed_ref.name,
+                    revision: parsed_ref.revision,
+                    actor: ctx.actor.clone(),
+                    recipient: ctx.recipient.clone(),
+                    owner: ctx.owner.clone(),
+                    workflow_name: ctx.workflow_name.clone(),
+                    run_id: ctx.run_id.clone(),
+                    step_id: ctx.step_id.clone(),
+                    workflow_grants: ctx.workflow_grants.clone(),
+                    step_grants: ctx.step_grants.clone(),
+                    worker_grants: ctx.worker_grants.clone(),
+                }, now_ms)? {
+                    .Ok(rv) => rv
+                    .Err(e) => return .Err(e)
+                }
+                out.push_str(revealed.value)
+                count += 1
+                i = end
+            }
+        }
+    }
+    .Ok((out.finish(), count))
+}
+
+priv fn resolve_secrets_in_json(
+    val: dagblood.json.JsonVal,
+    ctx: SecretCtx,
+    now_ms: i64,
+) -> Result<ResolvedJson, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    match val {
+        .Str(s) => match resolve_secrets_in_str(s, ctx, now_ms)? {
+            .Ok((resolved, cnt)) => .Ok(ResolvedJson { val: .Str(resolved), count: cnt })
+            .Err(e) => .Err(e)
+        }
+        .Arr(items) => {
+            let out: Vec<dagblood.json.JsonVal> = []
+            let total: i64 = 0
+            for item in items {
+                match resolve_secrets_in_json(item, ctx, now_ms)? {
+                    .Ok(rv) => {
+                        total += rv.count
+                        out.push(rv.val)
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .Ok(ResolvedJson { val: .Arr(move out), count: total })
+        }
+        .Obj(entries) => {
+            let out: Vec<(str, dagblood.json.JsonVal)> = []
+            let total: i64 = 0
+            for entry in entries {
+                match resolve_secrets_in_json(entry.1, ctx, now_ms)? {
+                    .Ok(rv) => {
+                        total += rv.count
+                        out.push((entry.0.clone(), rv.val))
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .Ok(ResolvedJson { val: .Obj(move out), count: total })
+        }
+        other => .Ok(ResolvedJson { val: other.dup(), count: 0 })
+    }
+}
+
+priv fn stage_emit_secrets(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    resolved_count: i64,
+    deferred: bool,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let payload = "{\"tool\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"stage\":\"secrets\",\"resolved_count\":$resolved_count,\"deferred\":$deferred}"
+    dagblood.store.append_event(req.run_id, req.step_id, "tool.stage.secrets", 0, req.iteration, payload, now_ms)?
+}
+
+priv fn stage_emit_effect_journal(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    mode: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let payload = "{\"tool\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"stage\":\"effect_journal\",\"mode\":${dagblood.json.quote(mode)}}"
+    dagblood.store.append_event(req.run_id, req.step_id, "tool.stage.effect_journal", 0, req.iteration, payload, now_ms)?
+}
+
+priv fn stage_emit_mcp_call(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    cmd_val: dagblood.json.JsonVal,
+    status: u16,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let server = cmd_val.str_or("server", "")
+    let remote_tool = cmd_val.str_or("tool_name", rev.name.clone())
+    let payload = "{\"direction\":\"import\",\"tool\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"server\":${dagblood.json.quote(server)},\"remote_tool\":${dagblood.json.quote(remote_tool)},\"status\":$status,\"actor\":${dagblood.json.quote(req.actor)},\"run_id\":${dagblood.json.quote(req.run_id)},\"step_id\":${dagblood.json.quote(req.step_id)}}"
+    dagblood.store.append_event(req.run_id, req.step_id, "mcp.call", 0, req.iteration, payload, now_ms)?
+}
+
+priv fn tool_journal_enabled(req: InvokeToolRequest, rev: dagblood.store.ToolRevisionRow) -> bool {
+    (rev.transport_kind == "http" || rev.transport_kind == "mcp")
+        && (!req.run_id.is_empty() || !req.effect_key.is_empty())
+}
+
+priv fn tool_effect_key(req: InvokeToolRequest, rev: dagblood.store.ToolRevisionRow) -> str {
+    if !req.effect_key.is_empty() {
+        req.effect_key.clone()
+    } else {
+        "${rev.transport_kind}:${rev.name}@${rev.version}"
+    }
+}
+
+priv fn tool_max_retries(req: InvokeToolRequest) -> i64 needs { sql.Db } fails { sql.Error } {
+    if req.max_retries > 0 {
+        return req.max_retries
+    }
+    if !req.run_id.is_empty() && !req.step_id.is_empty() {
+        return dagblood.effects.step_max_retries(req.run_id, req.step_id)?
+    }
+    dagblood.effects.DEFAULT_MAX_RETRIES
+}
+
+/// Stage 4: Effect journal replay lookup (runs BEFORE secret resolution and BEFORE `http.Client`).
+priv fn stage_effect_journal_hook(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    now_ms: i64,
+) -> Result<Option<InvokeToolResult>, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if !tool_journal_enabled(req, rev) {
+        return .Ok(.None)
+    }
+    let eff_key = tool_effect_key(req, rev)
+    if dagblood.effects.validate_effect_key(eff_key) is .Err(e) {
+        return .Err(e)
+    }
+    let max_retries = tool_max_retries(req)?
+    let existing_opt = dagblood.effects.find_effect(req.run_id, req.step_id, req.iteration, eff_key, 0)?
+    let .Some(existing) = existing_opt else {
+        return .Ok(.None)
+    }
+    if existing.status == "recorded" {
+        dagblood.effects.emit_replayed(existing.clone(), now_ms)?
+        return .Ok(.Some(InvokeToolResult {
+            status: 200,
+            tool: rev.name.clone(),
+            version: rev.version.clone(),
+            revision_hash: rev.revision_hash.clone(),
+            transport: rev.transport_kind.clone(),
+            body_json: existing.result_json.clone(),
+            replayed: true,
+        }))
+    }
+    if existing.status == "permanent_error" {
+        let msg = if existing.error_message.is_empty() { "permanent effect error" } else { existing.error_message.clone() }
+        return .Err(dagblood.errors.EngineError { status: 422, code: "permanent_effect_error", message: msg })
+    }
+    if existing.retry_count >= max_retries {
+        let msg = if existing.error_message.is_empty() { "effect retry budget exhausted for iteration" } else { existing.error_message.clone() }
+        return .Err(dagblood.errors.EngineError { status: 502, code: "effect_retries_exhausted", message: msg })
+    }
+    .Ok(.None)
+}
+
+/// Stage 6: Metering hook backed by shared `src/metering.blood` (`usage_ledger`).
+priv fn stage_metering_hook(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    res: InvokeToolResult,
+    now_ms: i64,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let bytes = res.body_json.len().to_i64()
+    dagblood.metering.record_usage(
+        req.run_id.clone(),
+        req.workflow_name.clone(),
+        req.step_id.clone(),
+        req.iteration,
+        0,
+        0.0,
+        bytes,
+        1,
+        "tool:${rev.name}@${rev.version}",
+        now_ms,
+    )?
+    let ev_payload = "{\"tool\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"stage\":\"metering\",\"bytes\":$bytes,\"calls\":1,\"status\":${res.status}}"
+    dagblood.store.append_event(req.run_id, req.step_id, "tool.stage.metering", 0, req.iteration, ev_payload, now_ms)?
+    if !req.run_id.is_empty() {
+        match dagblood.metering.evaluate_run_budgets_and_quotas(req.run_id, req.step_id, req.iteration, now_ms)? {
+            .Ok(_) => return .Ok(())
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+/// Stage 7: Emit typed `tool.invoked` event into the unified `events` log (secret-redacted).
+priv fn stage_emit_tool_invoked(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    res: InvokeToolResult,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let payload = "{\"tool\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"revision_hash\":${dagblood.json.quote(rev.revision_hash)},\"transport\":${dagblood.json.quote(rev.transport_kind)},\"status\":${res.status},\"queue_id\":${res.queue_id},\"actor\":${dagblood.json.quote(req.actor)},\"run_id\":${dagblood.json.quote(req.run_id)},\"step_id\":${dagblood.json.quote(req.step_id)}}"
+    dagblood.store.append_event(req.run_id, req.step_id, "tool.invoked", 0, 0, payload, now_ms)?
+}
+
+priv fn apply_args_template(tpl: str, args_val: dagblood.json.JsonVal) -> str {
+    if !tpl.contains("{{") {
+        return tpl.clone()
+    }
+    let out = tpl.clone()
+    if args_val is .Obj(entries) {
+        for entry in entries {
+            let token = "{{${entry.0}}}"
+            if out.contains(token) {
+                let replacement = match entry.1 {
+                    .Str(s) => s.clone()
+                    other => other.to_json()
+                }
+                out = replace_token(out, token, replacement)
+            }
+        }
+    }
+    out
+}
+
+priv fn replace_token(haystack: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() || !haystack.contains(needle) {
+        return haystack.clone()
+    }
+    let out = std.text.Builder.new()
+    let pos: u64 = 0
+    while pos <= haystack.len() {
+        let rest = haystack[pos..haystack.len()]
+        let found: Option<u64> = try rest.find(needle)
+        match found {
+            .None => {
+                out.push_str(rest)
+                break
+            }
+            .Some(rel) => {
+                out.push_str(rest[0..rel])
+                out.push_str(replacement)
+                pos = pos + rel + needle.len()
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn parse_http_method_enum(m: str) -> http.Method {
+    match m {
+        "GET" => .Get
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        "HEAD" => .Head
+        _ => .Post
+    }
+}
+
+priv fn apply_headers_from_json(
+    move req: http.ClientRequest,
+    headers_opt: Option<dagblood.json.JsonVal>,
+) -> Result<http.ClientRequest, dagblood.errors.EngineError> {
+    let cur = move req
+    if headers_opt is .Some(.Obj(entries)) {
+        for entry in entries {
+            let hv = match entry.1 {
+                .Str(s) => s.clone()
+                other => other.to_json()
+            }
+            cur = try { cur.with_header(entry.0, hv)? } catch {
+                _ => return .Err(dagblood.errors.EngineError.bad_request("invalid header '${entry.0}'"))
+            }
+        }
+    }
+    .Ok(move cur)
+}
+
+priv fn exec_http_transport(
+    cmd_val: dagblood.json.JsonVal,
+    args_val: dagblood.json.JsonVal,
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { http.Client } {
+    let url = apply_args_template(cmd_val.str_or("url", ""), args_val)
+    if validate_http_url(url) is .Err(e) {
+        return .Err(e)
+    }
+    let method_str = match validate_http_method(cmd_val.str_or("method", "POST")) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let method = parse_http_method_enum(method_str)
+    let req0 = http.ClientRequest.new(method, url)
+    let req1 = match apply_headers_from_json(move req0, cmd_val.get("headers")) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let req2 = match method {
+        .Get | .Head | .Delete => move req1
+        _ => {
+            let body_str = match cmd_val.get("body") {
+                .Some(.Str(s)) => apply_args_template(s, args_val)
+                .Some(.Null) | .None => args_val.to_json()
+                .Some(other) => other.to_json()
+            }
+            req1.with_json_body(body_str)
+        }
+    }
+    let resp = try { http.Client.execute(req2)? } catch {
+        e => return .Err(dagblood.errors.EngineError { status: 502, code: "transport_error", message: "http transport failed: $e" })
+    }
+    let bld = std.text.Builder.new()
+    bld.push_utf8_lossy(resp.body.view_of())
+    .Ok(TransportOutcome { status: resp.status, body_text: bld.finish() })
+}
+
+priv fn exec_mcp_transport(
+    rev: dagblood.store.ToolRevisionRow,
+    cmd_val: dagblood.json.JsonVal,
+    args_val: dagblood.json.JsonVal,
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { http.Client, std.sys.Random } {
+    let url = apply_args_template(cmd_val.str_or("url", ""), args_val)
+    if validate_http_url(url) is .Err(e) {
+        return .Err(e)
+    }
+    let remote_tool = cmd_val.str_or("tool_name", rev.name.clone())
+    let rpc_id = dagblood.store.gen_id("mcp")
+    let rpc_body = "{\"jsonrpc\":\"2.0\",\"id\":${dagblood.json.quote(rpc_id)},\"method\":\"tools/call\",\"params\":{\"name\":${dagblood.json.quote(remote_tool)},\"arguments\":${args_val.to_json()}}}"
+    let req0 = http.ClientRequest.new(.Post, url).with_json_body(rpc_body)
+    let req1 = match apply_headers_from_json(move req0, cmd_val.get("headers")) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let resp = try { http.Client.execute(req1)? } catch {
+        e => return .Err(dagblood.errors.EngineError { status: 502, code: "transport_error", message: "mcp transport failed: $e" })
+    }
+    let bld = std.text.Builder.new()
+    bld.push_utf8_lossy(resp.body.view_of())
+    .Ok(TransportOutcome { status: resp.status, body_text: bld.finish() })
+}
+
+priv fn enqueue_worker_group_tool(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    cmd_val: dagblood.json.JsonVal,
+    safe_args_json: str,
+    now_ms: i64,
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let group = cmd_val.str_or("worker_group", cmd_val.str_or("task_group", ""))
+    let task_name = cmd_val.str_or("task_name", cmd_val.str_or("task", rev.name.clone()))
+    let priority = if req.priority != 0 { req.priority } else { cmd_val.i64_or("priority", 0) }
+    let nonce = dagblood.store.gen_secret_token()
+    let inv_id = dagblood.store.gen_id("inv")
+    let redacted_args = dagblood.store.redact_text(safe_args_json)?
+    let payload = "{\"invocation_id\":${dagblood.json.quote(inv_id)},\"run_id\":${dagblood.json.quote(req.run_id)},\"step_id\":${dagblood.json.quote(req.step_id)},\"dispatch_nonce\":${dagblood.json.quote(nonce)},\"claim_epoch\":0,\"tool\":{\"name\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"revision_hash\":${dagblood.json.quote(rev.revision_hash)},\"transport\":\"worker_group\"},\"input\":$redacted_args}"
+    let _ = sql"INSERT INTO task_queue (run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms) VALUES (${req.run_id}, ${req.step_id}, $task_name, $group, ${""}, $priority, 1, 0, $nonce, 0, $payload, ${"pending"}, ${""}, 0, 0, $now_ms, $now_ms)".exec()?
+    let qid = sql"SELECT last_insert_rowid()".scalar<i64>()?
+    let receipt = "{\"status\":\"accepted\",\"transport\":\"worker_group\",\"queue_id\":$qid,\"invocation_id\":${dagblood.json.quote(inv_id)},\"tool\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"revision_hash\":${dagblood.json.quote(rev.revision_hash)},\"worker_group\":${dagblood.json.quote(group)},\"task_name\":${dagblood.json.quote(task_name)}}"
+    .Ok(TransportOutcome { status: 202, body_text: receipt, queue_id: qid })
+}
+
+priv fn finalize_body_json(raw_body: str) -> str needs { sql.Db } fails { sql.Error } {
+    let redacted = dagblood.store.redact_text(raw_body)?
+    let trimmed = redacted.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    try {
+        let parsed = dagblood.json.parse(trimmed)?
+        parsed.to_json()
+    } catch {
+        _ => "{\"raw\":${dagblood.json.quote(redacted)}}"
+    }
+}
+
+priv fn exec_http_or_mcp_once(
+    rev: dagblood.store.ToolRevisionRow,
+    r_cmd: dagblood.json.JsonVal,
+    r_args: dagblood.json.JsonVal,
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { std.sys.Random, http.Client } {
+    if rev.transport_kind == "http" {
+        exec_http_transport(r_cmd, r_args)
+    } else {
+        exec_mcp_transport(rev, r_cmd, r_args)
+    }
+}
+
+priv fn exec_http_or_mcp_and_emit(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    r_cmd: dagblood.json.JsonVal,
+    r_args: dagblood.json.JsonVal,
+    now_ms: i64,
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+    let outcome = exec_http_or_mcp_once(rev.clone(), r_cmd.clone(), r_args)
+    if rev.transport_kind == "mcp" {
+        let st: u16 = match outcome {
+            .Ok(out) => out.status
+            .Err(e) => e.status
+        }
+        stage_emit_mcp_call(req, rev, r_cmd, st, now_ms)?
+    }
+    outcome
+}
+
+priv fn exec_http_or_mcp_with_journal(
+    req: InvokeToolRequest,
+    rev: dagblood.store.ToolRevisionRow,
+    r_cmd: dagblood.json.JsonVal,
+    r_args: dagblood.json.JsonVal,
+    now_ms: i64,
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+    if !tool_journal_enabled(req, rev) {
+        let out = exec_http_or_mcp_and_emit(req, rev.clone(), r_cmd, r_args, now_ms)?
+        stage_emit_effect_journal(req, rev, "skipped", now_ms)?
+        return out
+    }
+    let eff_key = tool_effect_key(req, rev)
+    let max_retries = tool_max_retries(req)?
+    loop {
+        let outcome = exec_http_or_mcp_and_emit(req, rev.clone(), r_cmd.clone(), r_args.clone(), now_ms)?
+        match outcome {
+            .Ok(out) if out.status < 400 => {
+                let safe_body = finalize_body_json(out.body_text.clone())?
+                let _ = dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+                    run_id: req.run_id.clone(),
+                    step_id: req.step_id.clone(),
+                    iteration: req.iteration,
+                    effect_key: eff_key.clone(),
+                    surface: "http_tool",
+                    claim_epoch: req.claim_epoch,
+                    is_error: false,
+                    result_json: safe_body,
+                    max_retries,
+                }, now_ms)?
+                return .Ok(out)
+            }
+            .Ok(out) => {
+                let safe_err = dagblood.store.redact_text(out.body_text.clone())?
+                let rec = match dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+                    run_id: req.run_id.clone(),
+                    step_id: req.step_id.clone(),
+                    iteration: req.iteration,
+                    effect_key: eff_key.clone(),
+                    surface: "http_tool",
+                    claim_epoch: req.claim_epoch,
+                    is_error: true,
+                    status_code: out.status.to_i64(),
+                    error_message: safe_err,
+                    max_retries,
+                }, now_ms)? {
+                    .Ok(r) => r
+                    .Err(e) => return .Err(e)
+                }
+                if !rec.retryable {
+                    return .Ok(out)
+                }
+            }
+            .Err(e) => {
+                let safe_err = dagblood.store.redact_text(e.message.clone())?
+                let rec = match dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+                    run_id: req.run_id.clone(),
+                    step_id: req.step_id.clone(),
+                    iteration: req.iteration,
+                    effect_key: eff_key.clone(),
+                    surface: "http_tool",
+                    claim_epoch: req.claim_epoch,
+                    is_error: true,
+                    status_code: e.status.to_i64(),
+                    error_code: e.code.clone(),
+                    error_message: safe_err,
+                    max_retries,
+                }, now_ms)? {
+                    .Ok(r) => r
+                    .Err(err2) => return .Err(err2)
+                }
+                if !rec.retryable {
+                    return .Err(e.clone())
+                }
+            }
+        }
+    }
+}
+
+/// THE single host-side tool invocation pipeline.
+/// Ordered stages:
+///   1. Authority gate (`tool:invoke`, denies with `403` BEFORE middleware/secrets/transport)
+///   2. Middleware hook (`env -> workflow -> tool`, emits `tool.stage.middleware`)
+///   3. Effect journal replay lookup (on cache hit skips secret reveal & outbound transport)
+///   4. Secret resolution (`secret://<name>@<revision>` via `dagblood.secrets.reveal_secret`, emits `tool.stage.secrets`)
+///   5. Declared transport execution (`http` | `mcp` | `worker_group`; emits `mcp.call` for `mcp`) + journal record (`effect.recorded` / `tool.stage.effect_journal`)
+///   6. Metering hook (`src/metering.blood`, emits `tool.stage.metering`)
+///   7. Typed `tool.invoked` event in unified `events` (redacted)
+pub fn invoke_tool(
+    req: InvokeToolRequest,
+    now_ms: i64,
+) -> Result<InvokeToolResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+    let rev = match resolve_tool_revision(req.name, req.version)? {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+
+    // Stage 1: Authority gate (before any middleware or secret resolution!)
+    let _ = match stage_authority_gate(req, rev, now_ms)? {
+        .Ok(dec) => dec
+        .Err(e) => return .Err(e)
+    }
+
+    // Stage 2: Declarative middleware chain (env -> workflow -> tool)
+    let mw_args_json = match stage_middleware_hook(req, rev, now_ms)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+
+    // Parse inputs before resolving secrets
+    let args_val = match parse_json_or_bad("args", mw_args_json, "{}") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cmd_val = match parse_json_or_bad("commands", rev.commands_json, "{}") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+
+    // Pre-flight quota gate before journal replay metering, secret resolution, or live transport.
+    if !req.run_id.is_empty() {
+        if dagblood.metering.check_run_quota_preflight(req.run_id, req.step_id, req.iteration, 1, now_ms)? is .Err(e) {
+            return .Err(e)
+        }
+    }
+
+    // Stage 3a: Effect journal replay lookup (avoids secret reveal & HTTP call on cache hit)
+    match stage_effect_journal_hook(req, rev, now_ms)? {
+        .Err(e) => return .Err(e)
+        .Ok(.Some(replayed)) => {
+            if stage_metering_hook(req, rev, replayed, now_ms)? is .Err(e) {
+                return .Err(e)
+            }
+            stage_emit_tool_invoked(req, rev, replayed, now_ms)?
+            return .Ok(replayed)
+        }
+        .Ok(.None) => ()
+    }
+
+    let sec_ctx = SecretCtx {
+        actor: req.actor.clone(),
+        recipient: req.recipient.clone(),
+        owner: req.owner.clone(),
+        workflow_name: req.workflow_name.clone(),
+        run_id: req.run_id.clone(),
+        step_id: req.step_id.clone(),
+        workflow_grants: req.workflow_grants.clone(),
+        step_grants: req.step_grants.clone(),
+        worker_grants: req.worker_grants.clone(),
+    }
+
+    // Stage 4 & 5: Secret resolution + declared transport execution + effect journal record
+    let outcome: Result<TransportOutcome, dagblood.errors.EngineError> = match rev.transport_kind {
+        "worker_group" => {
+            // Never persist resolved plaintext secret values into task_queue.
+            stage_emit_secrets(req, rev, 0, true, now_ms)?
+            let wg_out = enqueue_worker_group_tool(req, rev, cmd_val, args_val.to_json(), now_ms)?
+            stage_emit_effect_journal(req, rev, "worker_group", now_ms)?
+            wg_out
+        }
+        "http" | "mcp" => {
+            let r_args = match resolve_secrets_in_json(args_val, sec_ctx, now_ms)? {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let r_cmd = match resolve_secrets_in_json(cmd_val, sec_ctx, now_ms)? {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            stage_emit_secrets(req, rev, r_args.count + r_cmd.count, false, now_ms)?
+            exec_http_or_mcp_with_journal(req, rev, r_cmd.val, r_args.val, now_ms)?
+        }
+        other => .Err(dagblood.errors.EngineError.bad_request("unsupported transport '$other'")),
+    }
+    let out = match outcome {
+        .Ok(o) => o
+        .Err(e) => {
+            let err_res = InvokeToolResult {
+                status: e.status,
+                tool: rev.name.clone(),
+                version: rev.version.clone(),
+                revision_hash: rev.revision_hash.clone(),
+                transport: rev.transport_kind.clone(),
+                body_json: e.to_json(),
+            }
+            let _ = stage_metering_hook(req, rev, err_res, now_ms)?
+            stage_emit_tool_invoked(req, rev, err_res, now_ms)?
+            return .Err(e)
+        }
+    }
+
+    let safe_body = finalize_body_json(out.body_text)?
+    let res = InvokeToolResult {
+        status: out.status,
+        tool: rev.name.clone(),
+        version: rev.version.clone(),
+        revision_hash: rev.revision_hash.clone(),
+        transport: rev.transport_kind.clone(),
+        body_json: safe_body,
+        queue_id: out.queue_id,
+    }
+
+    // Stage 6: Metering hook (shared src/metering.blood)
+    if stage_metering_hook(req, rev, res, now_ms)? is .Err(e) {
+        stage_emit_tool_invoked(req, rev, res, now_ms)?
+        return .Err(e)
+    }
+
+    // Stage 7: Typed event into unified events log
+    stage_emit_tool_invoked(req, rev, res, now_ms)?
+    .Ok(res)
+}
+
+/// Emit `tool.invoked` for a pinned `worker_group` workflow step enqueued inside `engine_advance`.
+/// Keeps `engine_advance` free of `http.Client` so pure-DB engine tests continue to run untouched.
+pub fn record_worker_group_dispatch(
+    run_id: str,
+    step_id: str,
+    rev: dagblood.store.ToolRevisionRow,
+    queue_id: i64,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let payload = "{\"tool\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"revision_hash\":${dagblood.json.quote(rev.revision_hash)},\"transport\":\"worker_group\",\"status\":202,\"queue_id\":$queue_id,\"run_id\":${dagblood.json.quote(run_id)},\"step_id\":${dagblood.json.quote(step_id)}}"
+    dagblood.store.append_event(run_id, step_id, "tool.invoked", 0, 0, payload, now_ms)?
+}
+
+/// List recent `tool.invoked` events from the unified `events` log.
+pub fn list_recent_invocations(limit: i64 = 50) -> Vec<dagblood.store.EventRow> needs { sql.Db } fails { sql.Error } {
+    let lim = if limit <= 0 || limit > 200 { 50 } else { limit }
+    sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE event_type = ${"tool.invoked"} ORDER BY seq DESC LIMIT $lim".query_as<dagblood.store.EventRow>()?
+}
+
+/// Format the pinned tool metadata JSON block embedded in queued task payloads.
+pub fn pinned_tool_meta_json(rev: dagblood.store.ToolRevisionRow) -> str {
+    "{\"name\":${dagblood.json.quote(rev.name)},\"version\":${dagblood.json.quote(rev.version)},\"revision_hash\":${dagblood.json.quote(rev.revision_hash)},\"transport\":${dagblood.json.quote(rev.transport_kind)},\"commands\":${rev.commands_json}}"
+}
+
+/// Resolve declared `worker_group` and `task_name` from a `worker_group` tool revision.
+pub fn worker_group_target(rev: dagblood.store.ToolRevisionRow) -> (str, str) {
+    let cmd_v = try { dagblood.json.parse(rev.commands_json)? } catch { _ => dagblood.json.JsonVal.Null }
+    let grp = cmd_v.str_or("worker_group", cmd_v.str_or("task_group", ""))
+    let tname = cmd_v.str_or("task_name", cmd_v.str_or("task", rev.name.clone()))
+    (grp, tname)
+}

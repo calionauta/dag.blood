@@ -1,0 +1,312 @@
+namespace dagblood.tests
+
+layer GovDefaultCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+layer GovAllowCrashCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            allow_simulate_crash: true,
+        }
+    }
+}
+
+priv fn gov_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn gov_parse_json(raw: str) -> dagblood.json.JsonVal {
+    let opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(raw)
+    match opt {
+        .Some(v) => v
+        .None => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn gov_poll_task(worker_id: str, task_name: str) -> (i64, i64, str, str) needs { http.App } {
+    let poll = http.call(
+        .Post,
+        "/v1/tasks/poll",
+        "",
+        "{\"worker_id\":\"$worker_id\",\"protocol_version\":\"v2\",\"tasks\":[\"$task_name\"],\"groups\":[]}",
+    )
+    assert poll.status == 200
+    let body = gov_body_str(poll)
+    let j = gov_parse_json(body)
+    let tval = j.get("task") ?? .Null
+    let qid = j.i64_or("queue_id", 0)
+    let ep = j.i64_or("claim_epoch", tval.i64_or("claim_epoch", 0))
+    let nonce = j.str_or("dispatch_nonce", tval.str_or("dispatch_nonce", ""))
+    let rid = tval.str_or("run_id", "")
+    let sid = tval.str_or("step_id", "")
+    assert qid > 0
+    assert ep > 0
+    assert !nonce.is_empty()
+    (qid, ep, nonce, "${rid}.${sid}")
+}
+
+priv fn gov_verify_env_parser() {
+    assert dagblood.governance.parse_allow_simulate_crash("") == .Ok(false)
+    assert dagblood.governance.parse_allow_simulate_crash("false") == .Ok(false)
+    assert dagblood.governance.parse_allow_simulate_crash("FALSE") == .Ok(false)
+    assert dagblood.governance.parse_allow_simulate_crash("true") == .Ok(true)
+    assert dagblood.governance.parse_allow_simulate_crash("TRUE") == .Ok(true)
+    assert dagblood.governance.parse_allow_simulate_crash("True") == .Ok(true)
+    assert dagblood.governance.parse_allow_simulate_crash("yes") is .Err(_)
+    assert dagblood.governance.parse_allow_simulate_crash("1") is .Err(_)
+}
+
+priv fn gov_verify_cli_smoke() {
+    let p_mig = dagblood.cli.positional_args(["--server", "http://127.0.0.1:8080", "run", "migrate", "run_1", "abc123"])
+    assert p_mig.len() == 4 && p_mig[0] == "run" && p_mig[1] == "migrate" && p_mig[2] == "run_1" && p_mig[3] == "abc123"
+    let p_pause = dagblood.cli.positional_args(["run", "pause", "run_1"])
+    assert p_pause.len() == 3 && p_pause[0] == "run" && p_pause[1] == "pause" && p_pause[2] == "run_1"
+    let p_res = dagblood.cli.positional_args(["run", "resume", "run_1"])
+    assert p_res.len() == 3 && p_res[0] == "run" && p_res[1] == "resume" && p_res[2] == "run_1"
+    let p_rev = dagblood.cli.positional_args(["run", "revert", "run_1", "0"])
+    assert p_rev.len() == 4 && p_rev[0] == "run" && p_rev[1] == "revert" && p_rev[2] == "run_1" && p_rev[3] == "0"
+    let p_crash = dagblood.cli.positional_args(["simulate-crash", "run_1", "2", "nonce_x"])
+    assert p_crash.len() == 4 && p_crash[0] == "simulate-crash" && p_crash[1] == "run_1" && p_crash[2] == "2" && p_crash[3] == "nonce_x"
+}
+
+priv fn gov_register_def(json_body: str) -> str needs { http.App } {
+    let r = http.call(.Post, "/workflows", "", json_body)
+    assert r.status == 201
+    let j = gov_parse_json(gov_body_str(r))
+    j.str_or("def_hash", "")
+}
+
+priv fn gov_start_run(wf_name: str, input_json: str) -> str needs { http.App } {
+    let r = http.call(.Post, "/runs", "", "{\"workflow\":\"$wf_name\",\"input\":$input_json}")
+    assert r.status == 201
+    let j = gov_parse_json(gov_body_str(r))
+    j.str_or("id", "")
+}
+
+priv fn gov_verify_migration_and_pause_resume() needs { sql.Db, std.sys.Random, http.App } fails { sql.Error } {
+    let v1_json = "{\"name\":\"govwf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"s1\",\"task\":\"gov.s1\"},{\"id\":\"s2\",\"task\":\"gov.s2\",\"depends_on\":[\"s1\"]}]}"
+    let v1_hash = gov_register_def(v1_json)
+    let v2_compat_json = "{\"name\":\"govwf\",\"version\":\"2.0\",\"input_schema\":{\"type\":\"object\",\"required\":[\"ok\"]},\"steps\":[{\"id\":\"s1\",\"task\":\"gov.s1\",\"output_schema\":{\"type\":\"object\",\"required\":[\"n\"]}},{\"id\":\"s2\",\"task\":\"gov.s2\",\"depends_on\":[\"s1\"]},{\"id\":\"s3\",\"task\":\"gov.s3\",\"depends_on\":[\"s2\"]}]}"
+    let v2_compat_hash = gov_register_def(v2_compat_json)
+    let v2_removed_json = "{\"name\":\"govwf\",\"version\":\"2.1\",\"steps\":[{\"id\":\"s2\",\"task\":\"gov.s2\"}]}"
+    let v2_removed_hash = gov_register_def(v2_removed_json)
+    let v2_kind_json = "{\"name\":\"govwf\",\"version\":\"2.2\",\"steps\":[{\"id\":\"s1\",\"type\":\"sleep\",\"config\":{\"duration\":\"1s\"}},{\"id\":\"s2\",\"task\":\"gov.s2\",\"depends_on\":[\"s1\"]}]}"
+    let v2_kind_hash = gov_register_def(v2_kind_json)
+    let v2_schema_bad_json = "{\"name\":\"govwf\",\"version\":\"2.3\",\"steps\":[{\"id\":\"s1\",\"task\":\"gov.s1\",\"output_schema\":{\"type\":\"object\",\"required\":[\"missing_key\"]}},{\"id\":\"s2\",\"task\":\"gov.s2\",\"depends_on\":[\"s1\"]}]}"
+    let v2_schema_bad_hash = gov_register_def(v2_schema_bad_json)
+
+    // Pin a run to v1.
+    assert http.call(.Post, "/workflows", "", v1_json).status == 201
+    let run_id = gov_start_run("govwf", "{\"ok\":true}")
+    let (qid1, ep1, nonce1, tid1) = gov_poll_task("w1", "gov.s1")
+
+    // migrate-midstep-refused: running/claimed step -> 409, old def_hash untouched, no queued migration.
+    let mid_resp = http.call(.Post, "/runs/$run_id/migrate", "", "{\"def_hash\":\"$v2_compat_hash\"}")
+    assert mid_resp.status == 409
+    assert gov_body_str(mid_resp).contains("migration_mid_step_refused")
+    assert sql"SELECT def_hash FROM runs WHERE id = $run_id".scalar<str>()? == v1_hash
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"run.migrated"}".scalar<i64>()? == 0
+
+    // pause-resume: pause while s1 is running, insert a due timer for this run.
+    let pause_resp = http.call(.Post, "/runs/$run_id/pause", "", "{}")
+    assert pause_resp.status == 200
+    assert dagblood.store.is_run_paused(run_id)?
+    let _ = sql"INSERT INTO timers (kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired) VALUES (${"advance"}, $run_id, ${""}, 0, 0, 1, ${"{}"}, 0)".exec()?
+    let _ = dagblood.engine.tick_once(10_000)?
+    // Timer belonging to paused run MUST remain unfired!
+    assert sql"SELECT count(*) FROM timers WHERE run_id = $run_id AND fired = 0".scalar<i64>()? == 1
+
+    // Already-running fenced completion MUST still succeed while paused, without dispatching s2!
+    let comp_resp = http.call(
+        .Post,
+        "/v1/tasks/$tid1/resolve",
+        "",
+        "{\"queue_id\":$qid1,\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"action\":\"complete\",\"output\":{\"n\":42}}",
+    )
+    assert comp_resp.status == 200
+    assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"s1"}".scalar<str>()? == "completed"
+    assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"s2"}".scalar<str>()? == "pending"
+
+    // migrate-incompatible-state-refused: removed completed step, kind mismatch, failing output_schema -> 409.
+    let bad1 = http.call(.Post, "/runs/$run_id/migrate", "", "{\"def_hash\":\"$v2_removed_hash\"}")
+    assert bad1.status == 409 && gov_body_str(bad1).contains("migration_incompatible_state")
+    let bad2 = http.call(.Post, "/runs/$run_id/migrate", "", "{\"def_hash\":\"$v2_kind_hash\"}")
+    assert bad2.status == 409 && gov_body_str(bad2).contains("migration_incompatible_state")
+    let bad3 = http.call(.Post, "/runs/$run_id/migrate", "", "{\"def_hash\":\"$v2_schema_bad_hash\"}")
+    assert bad3.status == 409 && gov_body_str(bad3).contains("migration_incompatible_state")
+    assert sql"SELECT def_hash FROM runs WHERE id = $run_id".scalar<str>()? == v1_hash
+
+    // missing revision -> 404.
+    assert http.call(.Post, "/runs/$run_id/migrate", "", "{\"def_hash\":\"nonexistent\"}").status == 404
+
+    // migrate-ok: clean step boundary + compatible def_hash (while paused).
+    let ok_mig = http.call(.Post, "/runs/$run_id/migrate", "", "{\"def_hash\":\"$v2_compat_hash\"}")
+    assert ok_mig.status == 200
+    assert sql"SELECT def_hash FROM runs WHERE id = $run_id".scalar<str>()? == v2_compat_hash
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"run.migrated"}".scalar<i64>()? == 1
+
+    // resume restarts dispatch (s2 dispatched) and timer now fires!
+    let res_resp = http.call(.Post, "/runs/$run_id/resume", "", "{}")
+    assert res_resp.status == 200
+    assert !dagblood.store.is_run_paused(run_id)?
+    assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"s2"}".scalar<str>()? == "running"
+    let _ = dagblood.engine.tick_once(10_000)?
+    assert sql"SELECT count(*) FROM timers WHERE run_id = $run_id AND kind = ${"advance"} AND fired = 0".scalar<i64>()? == 0
+
+    // Terminal run refuses migration with 409.
+    assert http.call(.Post, "/runs/$run_id/cancel", "", "{}").status == 200
+    assert http.call(.Post, "/runs/$run_id/migrate", "", "{\"def_hash\":\"$v1_hash\"}").status == 409
+}
+
+priv fn gov_verify_revert_retains_history() needs { sql.Db, http.App } fails { sql.Error } {
+    let _ = gov_register_def("{\"name\":\"revwf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"a\",\"task\":\"rev.a\"},{\"id\":\"b\",\"task\":\"rev.b\",\"depends_on\":[\"a\"]}]}")
+    let run_id = gov_start_run("revwf", "{}")
+
+    // Complete step a (creates checkpoint after step a) and step b (completes run).
+    let (qa, ea, na, ta) = gov_poll_task("w1", "rev.a")
+    assert http.call(.Post, "/v1/tasks/$ta/resolve", "", "{\"queue_id\":$qa,\"claim_epoch\":$ea,\"dispatch_nonce\":\"$na\",\"action\":\"complete\",\"output\":{\"v\":1}}").status == 200
+    let (qb, eb, nb, tb) = gov_poll_task("w1", "rev.b")
+    assert http.call(.Post, "/v1/tasks/$tb/resolve", "", "{\"queue_id\":$qb,\"claim_epoch\":$eb,\"dispatch_nonce\":\"$nb\",\"action\":\"complete\",\"output\":{\"v\":2}}").status == 200
+    assert sql"SELECT status FROM runs WHERE id = $run_id".scalar<str>()? == "completed"
+
+    let ck_before = sql"SELECT count(*) FROM sg_checkpoints WHERE run_id = $run_id".scalar<i64>()?
+    let ev_before = sql"SELECT count(*) FROM events WHERE run_id = $run_id".scalar<i64>()?
+    assert ck_before >= 3
+
+    // Non-destructive revert to rev 1 (after step a completed, before step b completed).
+    let rev_resp = http.call(.Post, "/runs/$run_id/revert", "", "{\"revision\":1}")
+    assert rev_resp.status == 200
+    let rev_body = gov_body_str(rev_resp)
+    assert rev_body.contains("\"reverted_from_revision\":1")
+
+    // Earlier state restored: a completed with v=1, b restored to pending, run reopened to running.
+    assert sql"SELECT status FROM runs WHERE id = $run_id".scalar<str>()? == "running"
+    assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"a"}".scalar<str>()? == "completed"
+    assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"b"}".scalar<str>()? == "pending"
+
+    // ALL prior checkpoints & events retained (new head appended!).
+    assert sql"SELECT count(*) FROM sg_checkpoints WHERE run_id = $run_id".scalar<i64>()? == ck_before + 1
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id".scalar<i64>()? == ev_before + 1
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"run.reverted"}".scalar<i64>()? == 1
+
+    let .Some(lineage) = dagblood.sg_bridge.inspect_run_lineage(run_id) else {
+        assert false
+        return
+    }
+    assert lineage.revert_count == 1
+    let last_node = lineage.revisions[lineage.revisions.len() - 1]
+    assert last_node.is_revert
+    assert last_node.reverted_from_revision == 1
+    let chain_res = dagblood.sg_bridge.trace_run_revision_chain(run_id, last_node.revision)?
+    assert chain_res is .Ok(_)
+    if chain_res is .Ok(c) {
+        assert !c.is_empty()
+    }
+}
+
+priv fn gov_verify_simulate_crash_disabled_default() needs { sql.Db, http.App } fails { sql.Error } {
+    let _ = gov_register_def("{\"name\":\"crashwf\",\"steps\":[{\"id\":\"s1\",\"task\":\"crash.s1\"}]}")
+    let run_id = gov_start_run("crashwf", "{}")
+    let (qid, ep, nonce, _tid) = gov_poll_task("w1", "crash.s1")
+
+    let resp = http.call(
+        .Post,
+        "/runs/$run_id/simulate-crash",
+        "",
+        "{\"claim_epoch\":$ep,\"dispatch_nonce\":\"$nonce\",\"step_id\":\"s1\"}",
+    )
+    assert resp.status == 403
+    assert gov_body_str(resp).contains("simulate_crash_disabled")
+    // Zero side effects: claim still held with identical epoch & nonce.
+    assert sql"SELECT status FROM task_queue WHERE id = $qid".scalar<str>()? == "claimed"
+    assert sql"SELECT claim_epoch FROM task_queue WHERE id = $qid".scalar<i64>()? == ep
+    assert sql"SELECT dispatch_nonce FROM task_queue WHERE id = $qid".scalar<str>()? == nonce
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"run.crash_simulated"}".scalar<i64>()? == 0
+    assert sql"SELECT count(*) FROM audit_log WHERE action = ${"governance.simulate_crash"}".scalar<i64>()? == 0
+}
+
+priv fn gov_verify_simulate_crash_enabled_fenced() needs { sql.Db, http.App } fails { sql.Error } {
+    let _ = gov_register_def("{\"name\":\"crashok\",\"steps\":[{\"id\":\"s1\",\"task\":\"crashok.s1\"}]}")
+    let run_id = gov_start_run("crashok", "{}")
+    let (qid, ep, nonce, tid) = gov_poll_task("w1", "crashok.s1")
+
+    // Missing / malformed / stale fences -> 409, zero side effects.
+    assert http.call(.Post, "/runs/$run_id/simulate-crash", "", "{}").status == 409
+    assert http.call(.Post, "/runs/$run_id/simulate-crash", "", "{\"claim_epoch\":0,\"dispatch_nonce\":\"$nonce\"}").status == 409
+    assert http.call(.Post, "/runs/$run_id/simulate-crash", "", "{\"claim_epoch\":$ep,\"dispatch_nonce\":\"\"}").status == 409
+    assert http.call(.Post, "/runs/$run_id/simulate-crash", "", "{\"claim_epoch\":$ep,\"dispatch_nonce\":\"wrong-nonce\"}").status == 409
+    assert http.call(.Post, "/runs/$run_id/simulate-crash", "", "{\"claim_epoch\":${ep + 99},\"dispatch_nonce\":\"$nonce\"}").status == 409
+    assert sql"SELECT status FROM task_queue WHERE id = $qid".scalar<str>()? == "claimed"
+    assert sql"SELECT claim_epoch FROM task_queue WHERE id = $qid".scalar<i64>()? == ep
+
+    // Valid fence -> 200, lease reclaimed to pending, epoch+nonce rotated, nonce NEVER echoed!
+    let ok = http.call(
+        .Post,
+        "/runs/$run_id/simulate-crash",
+        "",
+        "{\"claim_epoch\":$ep,\"dispatch_nonce\":\"$nonce\",\"step_id\":\"s1\"}",
+    )
+    assert ok.status == 200
+    let ok_body = gov_body_str(ok)
+    assert !ok_body.contains(nonce)
+    let new_nonce = sql"SELECT dispatch_nonce FROM task_queue WHERE id = $qid".scalar<str>()?
+    let new_epoch = sql"SELECT claim_epoch FROM task_queue WHERE id = $qid".scalar<i64>()?
+    assert new_epoch == ep + 1
+    assert new_nonce != nonce
+    assert !ok_body.contains(new_nonce)
+    assert sql"SELECT status FROM task_queue WHERE id = $qid".scalar<str>()? == "pending"
+
+    // Old worker's fence is now stale -> 409 rejected!
+    let stale_res = http.call(
+        .Post,
+        "/v1/tasks/$tid/resolve",
+        "",
+        "{\"queue_id\":$qid,\"claim_epoch\":$ep,\"dispatch_nonce\":\"$nonce\",\"action\":\"complete\",\"output\":{\"late\":true}}",
+    )
+    assert stale_res.status == 409
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"run.crash_simulated"}".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM audit_log WHERE action = ${"governance.simulate_crash"}".scalar<i64>()? == 1
+    let audit_details = sql"SELECT details_json FROM audit_log WHERE action = ${"governance.simulate_crash"} LIMIT 1".scalar<str>()?
+    assert !audit_details.contains(nonce)
+    assert !audit_details.contains(new_nonce)
+}
+
+test "run_governance_table" {
+    gov_verify_env_parser()
+    gov_verify_cli_smoke()
+
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovDefaultCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        gov_verify_migration_and_pause_resume()?
+        gov_verify_revert_retains_history()?
+        gov_verify_simulate_crash_disabled_default()?
+        assert sql"SELECT count(*) FROM audit_log WHERE action = ${"governance.migrate"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM audit_log WHERE action = ${"governance.pause"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM audit_log WHERE action = ${"governance.resume"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM audit_log WHERE action = ${"governance.revert"}".scalar<i64>()? == 1
+    }
+
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovAllowCrashCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        gov_verify_simulate_crash_enabled_fenced()?
+    }
+}

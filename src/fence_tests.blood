@@ -142,6 +142,59 @@ test "fence_stale_worker_rejected_no_side_effects" {
         assert dagblood.store.count_table("task_logs")? == logs_p
         assert dagblood.store.count_table("events")? == ev_p
         // Ordered extension point: T6 effects, T7 stream append, T9 workspace and T11 usage stale-write rows are appended here.
+        // T6 stale/missing/malformed fence row for POST /v1/tasks/{id}/effects/{effect_key}.
+        let r_eff = http.call(.Post, "/runs", "", "{\"workflow\":\"fencewf\",\"input\":{\"v\":3}}")
+        assert r_eff.status == 201
+        let run_eff = dagblood.json.parse(fence_body_str(r_eff))?.str_or("id", "")
+        let poll_eff1 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-eff-old\",\"tasks\":[\"fence.echo\"],\"protocol_version\":\"v2\"}")
+        assert poll_eff1.status == 200
+        let (qid_e1, old_ep_e, old_nonce_e, _te1) = fence_poll_task(fence_body_str(poll_eff1))
+        let _ = sql"UPDATE task_queue SET lease_expires_ms = 1 WHERE id = $qid_e1".exec()?
+        assert dagblood.engine.tick_once(dagblood.store.now_ms() + 100)? >= 1
+        let poll_eff2 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-eff-new\",\"tasks\":[\"fence.echo\"],\"protocol_version\":\"v2\"}")
+        assert poll_eff2.status == 200
+        let (_qid_e2, new_ep_e, new_nonce_e, _te2) = fence_poll_task(fence_body_str(poll_eff2))
+        assert new_ep_e > old_ep_e && new_nonce_e != old_nonce_e
+        let eff_base = dagblood.store.count_table("step_effects")?
+        let ev_eff_base = dagblood.store.count_table("events")?
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/effects/charge", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$old_ep_e,\"dispatch_nonce\":\"$old_nonce_e\",\"result\":{\"ok\":1}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/effects/charge", "", "{\"protocol_version\":\"v2\",\"result\":{\"ok\":1}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/effects/charge", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$new_ep_e,\"dispatch_nonce\":\"\",\"result\":{\"ok\":1}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/effects/charge", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":\"bad\",\"dispatch_nonce\":\"$new_nonce_e\",\"result\":{\"ok\":1}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/effects/model", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$old_ep_e,\"dispatch_nonce\":\"$old_nonce_e\",\"result\":{\"text\":\"stale\"}}").status == 409
+        assert dagblood.store.count_table("step_effects")? == eff_base
+        assert dagblood.store.count_table("events")? == ev_eff_base
+        // T7 stale/missing/malformed fence row for POST /v1/tasks/{id}/stream/append.
+        let sid_base = dagblood.store.count_table("stream_idempotency")?
+        let ev_str_base = dagblood.store.count_table("events")?
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/stream/append", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$old_ep_e,\"dispatch_nonce\":\"$old_nonce_e\",\"idempotency_key\":\"k-stale\",\"payload\":{\"chunk\":\"x\"}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/stream/append", "", "{\"protocol_version\":\"v2\",\"idempotency_key\":\"k-miss\",\"payload\":{\"chunk\":\"x\"}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/stream/append", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$new_ep_e,\"dispatch_nonce\":\"\",\"idempotency_key\":\"k-empty\",\"payload\":{\"chunk\":\"x\"}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/stream/append", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":\"bad\",\"dispatch_nonce\":\"$new_nonce_e\",\"idempotency_key\":\"k-mal\",\"payload\":{\"chunk\":\"x\"}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/stream/append", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$new_ep_e,\"dispatch_nonce\":\"bad nonce!\",\"idempotency_key\":\"k-badn\",\"payload\":{\"chunk\":\"x\"}}").status == 409
+        assert dagblood.store.count_table("stream_idempotency")? == sid_base
+        assert dagblood.store.count_table("events")? == ev_str_base
+        // T9 stale/missing/malformed fence row for PUT and GET /v1/tasks/{id}/workspace/*path.
+        let ws_base = dagblood.store.count_table("workspace_files")?
+        let ev_ws_base = dagblood.store.count_table("events")?
+        assert http.call(.Put, "/v1/tasks/${run_eff}.s1/workspace/stale.txt", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$old_ep_e,\"dispatch_nonce\":\"$old_nonce_e\",\"content\":\"stale\"}").status == 409
+        assert http.call(.Put, "/v1/tasks/${run_eff}.s1/workspace/miss.txt", "", "{\"protocol_version\":\"v2\",\"content\":\"miss\"}").status == 409
+        assert http.call(.Put, "/v1/tasks/${run_eff}.s1/workspace/empty.txt", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$new_ep_e,\"dispatch_nonce\":\"\",\"content\":\"empty\"}").status == 409
+        assert http.call(.Put, "/v1/tasks/${run_eff}.s1/workspace/mal.txt", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":\"bad\",\"dispatch_nonce\":\"$new_nonce_e\",\"content\":\"mal\"}").status == 409
+        assert http.call(.Get, "/v1/tasks/${run_eff}.s1/workspace/stale.txt?protocol_version=v2&claim_epoch=$old_ep_e&dispatch_nonce=$old_nonce_e").status == 409
+        assert http.call(.Get, "/v1/tasks/${run_eff}.s1/workspace/miss.txt?protocol_version=v2").status == 409
+        assert dagblood.store.count_table("workspace_files")? == ws_base
+        assert dagblood.store.count_table("events")? == ev_ws_base
+        // T11 stale/missing/malformed fence row for POST /v1/tasks/{id}/usage.
+        let usage_base = dagblood.store.count_table("usage_ledger")?
+        let ev_usage_base = dagblood.store.count_table("events")?
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$old_ep_e,\"dispatch_nonce\":\"$old_nonce_e\",\"tokens\":10,\"calls\":1}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/usage", "", "{\"protocol_version\":\"v2\",\"tokens\":10,\"calls\":1}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$new_ep_e,\"dispatch_nonce\":\"\",\"tokens\":10,\"calls\":1}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":\"bad\",\"dispatch_nonce\":\"$new_nonce_e\",\"tokens\":10,\"calls\":1}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_eff}.s1/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$new_ep_e,\"dispatch_nonce\":\"bad nonce!\",\"tokens\":10,\"calls\":1}").status == 409
+        assert dagblood.store.count_table("usage_ledger")? == usage_base
+        assert dagblood.store.count_table("events")? == ev_usage_base
     }
 }
 

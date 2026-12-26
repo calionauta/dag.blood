@@ -1,0 +1,784 @@
+namespace dagblood.workspace
+
+pub const DEFAULT_WORKSPACE_QUOTA_BYTES: i64 = 67_108_864
+pub const DEFAULT_ARTIFACT_WAIT_MS: i64 = 5_000
+priv const MAX_WORKSPACE_FILE_BYTES: u64 = 67_108_864
+priv const ARTIFACT_POLL_INTERVAL_MS: i64 = 20
+
+/// Metadata row for a committed file tracked in a run's workspace.
+@derive(sql.Row)
+pub struct WorkspaceFileRow {
+    pub run_id: str,
+    pub rel_path: str,
+    pub size_bytes: i64,
+    pub blob_hash: str,
+    pub producing_step_id: str,
+    pub committed: i64,
+    pub seed_content: str,
+    pub updated_at_ms: i64,
+}
+
+/// Summary of a run's workspace quota, usage, and committed files.
+pub struct WorkspaceSummary {
+    pub run_id: str,
+    pub quota_bytes: i64,
+    pub used_bytes: i64,
+    pub file_count: i64,
+    pub files: Vec<WorkspaceFileRow>,
+}
+
+/// Committed artifact bytes and metadata returned by bounded artifact serving.
+pub struct ArtifactResult {
+    pub rel_path: str,
+    pub bytes: Vec<u8>,
+    pub blob_hash: str,
+    pub producing_step_id: str,
+    pub size_bytes: i64,
+}
+
+@derive(sql.Row)
+priv struct RunWorkspaceMeta {
+    def_hash: str,
+    workspace_quota_bytes: i64,
+}
+
+@derive(sql.Row)
+priv struct SnapIdStateRow {
+    id: i64,
+    state_json: str,
+}
+
+/// Parse a non-negative integer setting (returns `default_val` when empty).
+pub fn parse_non_neg_i64(raw: str, default_val: i64) -> Result<i64, str> {
+    dagblood.snapshots.parse_non_neg_i64(raw, default_val)
+}
+
+/// Parse `DAGBLOOD_WORKSPACE_QUOTA_BYTES` (default 64 MiB).
+pub fn parse_workspace_quota_bytes(raw: str) -> Result<i64, str> {
+    parse_non_neg_i64(raw, DEFAULT_WORKSPACE_QUOTA_BYTES)
+}
+
+/// Parse `DAGBLOOD_ARTIFACT_WAIT_MS` (default 5000 ms).
+pub fn parse_artifact_wait_ms(raw: str) -> Result<i64, str> {
+    parse_non_neg_i64(raw, DEFAULT_ARTIFACT_WAIT_MS)
+}
+
+/// Resolve the default workspace quota from an explicit override or `app_settings`.
+pub fn effective_default_quota_bytes(cfg_override: i64 = -1) -> i64 needs { sql.Db } fails { sql.Error } {
+    if cfg_override >= 0 {
+        return cfg_override
+    }
+    let raw = dagblood.store.app_setting_get("dagblood_workspace_quota_bytes", "")?
+    match parse_workspace_quota_bytes(raw) {
+        .Ok(n) => n
+        .Err(_) => DEFAULT_WORKSPACE_QUOTA_BYTES
+    }
+}
+
+/// Resolve the effective artifact wait timeout from an explicit override or `app_settings`.
+pub fn effective_artifact_wait_ms(cfg_override: i64 = -1) -> i64 needs { sql.Db } fails { sql.Error } {
+    if cfg_override >= 0 {
+        return cfg_override
+    }
+    let raw = dagblood.store.app_setting_get("dagblood_artifact_wait_ms", "")?
+    match parse_artifact_wait_ms(raw) {
+        .Ok(n) => n
+        .Err(_) => DEFAULT_ARTIFACT_WAIT_MS
+    }
+}
+
+/// Extract workflow-level `workspace.quota_bytes` from pinned `workflow_def_revisions`.
+priv fn workflow_quota_for_def_hash(def_hash: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if def_hash.is_empty() {
+        return 0
+    }
+    let def_json_opt = sql"SELECT def_json FROM workflow_def_revisions WHERE def_hash = $def_hash".scalar_opt<str>()?
+    let .Some(def_json) = def_json_opt else { return 0 }
+    let wf_opt: Option<dagblood.dag.WorkflowDef> = try dagblood.dag.parse_workflow_json(def_json)
+    match wf_opt {
+        .Some(wf) => match wf.workspace {
+            .Some(ws) if ws.has_quota && ws.quota_bytes > 0 => ws.quota_bytes
+            _ => 0
+        }
+        .None => 0
+    }
+}
+
+/// Resolve effective quota for a run:
+/// `runs.workspace_quota_bytes (> 0)` > workflow `workspace.quota_bytes (> 0)` > `app_settings` default.
+pub fn effective_run_quota_bytes(
+    run_id: str,
+    cfg_override: i64 = -1,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let meta_opt = sql"SELECT def_hash, workspace_quota_bytes FROM runs WHERE id = $run_id".query_opt<RunWorkspaceMeta>()?
+    if meta_opt is .Some(meta) {
+        if meta.workspace_quota_bytes > 0 {
+            return meta.workspace_quota_bytes
+        }
+        let wf_q = workflow_quota_for_def_hash(meta.def_hash)?
+        if wf_q > 0 {
+            return wf_q
+        }
+    }
+    effective_default_quota_bytes(cfg_override)?
+}
+
+/// Validate a run identifier so it cannot escape `<data_dir>/workspaces/`.
+pub fn validate_run_id(run_id: str) -> Result<str, dagblood.errors.EngineError> {
+    let r = run_id.trim().clone()
+    if r.is_empty() || r == "." || r == ".." {
+        return .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", "invalid run_id"))
+    }
+    if r.contains("/") || r.contains("\\") || r.contains("..") {
+        return .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", "run_id must not contain path separators or '..'"))
+    }
+    for b in std.bytes.of_str(r).view_of() {
+        if b == 0u8 {
+            return .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", "run_id must not contain null byte"))
+        }
+    }
+    .Ok(r)
+}
+
+/// Normalize and validate a relative workspace file path using T5's `validate_path_containment`.
+pub fn normalize_rel_path(rel_path: str) -> Result<str, dagblood.errors.EngineError> {
+    let raw = match dagblood.policy.validate_path_containment(".", rel_path) {
+        .Ok(p) => p
+        .Err(e) => {
+            if e.status == 403 {
+                return .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", e.message))
+            }
+            return .Err(e)
+        }
+    }
+    let clean = if raw.starts_with("./") { raw[2..raw.len()].clone() } else { raw }
+    if clean.is_empty() || clean == "." {
+        return .Err(dagblood.errors.EngineError.bad_request("workspace path must name a file"))
+    }
+    .Ok(clean)
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    dagblood.snapshots.trim_trailing_slash(p)
+}
+
+priv fn join_path(base: str, rel: str) -> str {
+    dagblood.snapshots.join_path(base, rel)
+}
+
+priv fn parent_dir_of(full_path: str) -> str {
+    let bs = std.bytes.of_str(full_path)
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs.byte(i) == '/' {
+            if i == 0 { return "/" }
+            return full_path[0..i].clone()
+        }
+    }
+    "."
+}
+
+/// Compute `<data_dir>/workspaces/<run_id>` after validating `data_dir` and `run_id`.
+pub fn workspace_root_dir(
+    data_dir: str,
+    run_id: str,
+) -> Result<str, dagblood.errors.EngineError> {
+    let dd = data_dir.trim().clone()
+    if dd.is_empty() {
+        return .Err(dagblood.errors.EngineError.bad_request("data_dir must not be empty"))
+    }
+    let safe_run = match validate_run_id(run_id) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    .Ok(join_path(join_path(dd, "workspaces"), safe_run))
+}
+
+priv fn lstat_is_symlink(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    st.kind is .Symlink
+}
+
+priv fn check_lstat_root(ws_root: str) -> Result<(), dagblood.errors.EngineError> needs { std.sys.Fs } {
+    let root_sym: Result<bool, std.sys.IoError> = try lstat_is_symlink(ws_root)
+    match root_sym {
+        .Ok(true) => .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", "workspace root must not be a symlink"))
+        _ => .Ok(())
+    }
+}
+
+priv fn walk_segments_no_symlink(
+    ws_root: str,
+    norm_rel: str,
+) -> Result<Option<str>, dagblood.errors.EngineError> needs { std.sys.Fs } {
+    let cur = trim_trailing_slash(ws_root)
+    let deepest_existing: Option<str> = match (try std.sys.Fs.lstat(cur)) {
+        .Ok(_) => .Some(cur.clone())
+        .Err(_) => .None
+    }
+    for seg in norm_rel.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        cur = join_path(cur, seg)
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(cur)
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    return .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", "symlink segment rejected in workspace path: $seg"))
+                }
+                deepest_existing = .Some(cur.clone())
+            }
+            .Err(_) => break
+        }
+    }
+    .Ok(move deepest_existing)
+}
+
+priv fn verify_resolved_inside(
+    ws_root: str,
+    existing_path: str,
+) -> Result<(), dagblood.errors.EngineError> needs { std.sys.Fs } {
+    let root_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(ws_root)
+    let .Ok(resolved_root_raw) = root_res else { return .Ok(()) }
+    let resolved_root = trim_trailing_slash(resolved_root_raw)
+    let tgt_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(existing_path)
+    let .Ok(resolved_tgt_raw) = tgt_res else { return .Ok(()) }
+    let resolved_tgt = trim_trailing_slash(resolved_tgt_raw)
+    let prefix = if resolved_root == "/" { "/" } else { "${resolved_root}/" }
+    if resolved_tgt != resolved_root && !resolved_tgt.starts_with(prefix) {
+        return .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", "resolved path escapes workspace root"))
+    }
+    .Ok(())
+}
+
+/// Enforce both T5 string path containment and OS-level symlink/resolve containment.
+pub fn check_path_and_symlinks(
+    ws_root: str,
+    rel_path: str,
+) -> Result<(str, str), dagblood.errors.EngineError> needs { std.sys.Fs } {
+    let norm_rel = match normalize_rel_path(rel_path) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let full_path = match dagblood.policy.validate_path_containment(ws_root, norm_rel) {
+        .Ok(p) => p
+        .Err(e) => return .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", e.message))
+    }
+    if check_lstat_root(ws_root) is .Err(e) {
+        return .Err(e)
+    }
+    let deepest = match walk_segments_no_symlink(ws_root, norm_rel) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    if deepest is .Some(existing) {
+        if verify_resolved_inside(ws_root, existing) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok((norm_rel, full_path))
+}
+
+priv fn ensure_run_exists(run_id: str) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if n == 0 {
+        return .Err(dagblood.errors.EngineError.not_found("run not found: $run_id"))
+    }
+    .Ok(())
+}
+
+priv fn ensure_run_ws_root(
+    data_dir: str,
+    run_id: str,
+) -> Result<str, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if ensure_run_exists(run_id)? is .Err(e) {
+        return .Err(e)
+    }
+    workspace_root_dir(data_dir, run_id)
+}
+
+priv fn ensure_ws_dir_ready(
+    data_dir: str,
+    run_id: str,
+) -> Result<str, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ws_root = match ensure_run_ws_root(data_dir, run_id)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if check_lstat_root(ws_root) is .Err(e) {
+        return .Err(e)
+    }
+    let mk_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(ws_root)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if mk_res is .Err(io_err) {
+        return .Err(dagblood.errors.EngineError.internal("workspace_io_error", "failed to create workspace root: $io_err"))
+    }
+    .Ok(ws_root)
+}
+
+priv fn ensure_run_ws_target(
+    data_dir: str,
+    run_id: str,
+    rel_path: str,
+) -> Result<(str, str, str), dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ws_root = match ensure_run_ws_root(data_dir, run_id)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    match check_path_and_symlinks(ws_root, rel_path) {
+        .Ok((norm, full_path)) => .Ok((ws_root, norm, full_path))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn select_committed_file_row(
+    run_id: str,
+    rel_path: str,
+) -> Option<WorkspaceFileRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms FROM workspace_files WHERE run_id = $run_id AND rel_path = $rel_path AND committed = 1".query_opt<WorkspaceFileRow>()?
+}
+
+/// Validate a run-start workspace quota override and workflow seed total (SQLite-only).
+/// Emits `"workspace.quota_rejected"` and returns `413` if initial seeds exceed the effective quota.
+pub fn check_start_run_workspace(
+    wf: dagblood.dag.WorkflowDef,
+    quota_override: i64,
+    now_ms: i64,
+) -> Result<i64, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if quota_override < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("workspace_quota_bytes must be >= 0"))
+    }
+    let wf_quota = match wf.workspace {
+        .Some(ws) if ws.has_quota && ws.quota_bytes > 0 => ws.quota_bytes
+        _ => 0
+    }
+    let eff_quota = if quota_override > 0 {
+        quota_override
+    } else if wf_quota > 0 {
+        wf_quota
+    } else {
+        effective_default_quota_bytes()?
+    }
+    let seed_bytes: i64 = 0
+    if wf.workspace is .Some(ws) {
+        for f in ws.initial_files {
+            seed_bytes += f.content.len().to_i64()
+        }
+    }
+    if eff_quota > 0 && seed_bytes > eff_quota {
+        let ev = "{\"workflow\":${dagblood.json.quote(wf.name)},\"seed_bytes\":$seed_bytes,\"quota_bytes\":$eff_quota,\"reason\":\"initial_files_exceed_quota\"}"
+        dagblood.store.append_event("", "", "workspace.quota_rejected", 0, 0, ev, now_ms)?
+        return .Err(dagblood.errors.EngineError.payload_too_large("workspace_quota_exceeded", "initial workspace files ($seed_bytes bytes) exceed quota ($eff_quota bytes)"))
+    }
+    .Ok(if quota_override > 0 { quota_override } else { 0 })
+}
+
+/// Persist workflow `initial_files` metadata into `workspace_files` (SQLite-only for `start_run`).
+pub fn record_initial_seeds_sql(
+    run_id: str,
+    wf: dagblood.dag.WorkflowDef,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let .Some(ws) = wf.workspace else { return }
+    for f in ws.initial_files {
+        let norm_res = normalize_rel_path(f.path)
+        let .Ok(norm) = norm_res else { continue }
+        let sz = f.content.len().to_i64()
+        let content = f.content.clone()
+        let _ = sql"INSERT OR REPLACE INTO workspace_files (run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms) VALUES ($run_id, $norm, $sz, ${""}, ${""}, 1, $content, $now_ms)".exec()?
+    }
+}
+
+priv fn write_under_ws_root(
+    ws_root: str,
+    rel_path: str,
+    bytes: [u8],
+) -> Result<str, dagblood.errors.EngineError> needs { std.sys.Fs } {
+    let (norm, full_path) = match check_path_and_symlinks(ws_root, rel_path) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let parent = parent_dir_of(full_path)
+    let io_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(parent)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if io_res is .Err(io_err) {
+        return .Err(dagblood.errors.EngineError.internal("workspace_io_error", "failed to create workspace directory: $io_err"))
+    }
+    if check_path_and_symlinks(ws_root, norm) is .Err(e) {
+        return .Err(e)
+    }
+    let wr_res: Result<(), std.sys.IoError> = try {
+        dagblood.snapshots.write_blob_file_0600(full_path, bytes)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if wr_res is .Err(io_err) {
+        return .Err(dagblood.errors.EngineError.internal("workspace_io_error", "failed to write workspace file '$norm': $io_err"))
+    }
+    .Ok(norm)
+}
+
+priv fn store_and_write_ws_file(
+    data_dir: str,
+    ws_root: str,
+    norm: str,
+    data: Vec<u8>,
+    ts: i64,
+) -> Result<dagblood.snapshots.BlobMeta, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let meta = match dagblood.snapshots.put_blob(data_dir, "application/octet-stream", data.clone(), ts)? {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    if write_under_ws_root(ws_root, norm, data.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(meta)
+}
+
+/// Materialize unmaterialized initial seed files from SQLite onto `<data_dir>/workspaces/<run_id>`.
+pub fn materialize_run_workspace(
+    data_dir: str,
+    run_id: str,
+    now_ms: i64 = 0,
+) -> Result<i64, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let ws_root = match ensure_ws_dir_ready(data_dir, run_id)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
+    let rows = sql"SELECT run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms FROM workspace_files WHERE run_id = $run_id AND committed = 1 ORDER BY rel_path ASC".query_as<WorkspaceFileRow>()?
+    let written: i64 = 0
+    for row in rows {
+        let (norm, full_path) = match check_path_and_symlinks(ws_root, row.rel_path) {
+            .Ok(pair) => pair
+            .Err(e) => return .Err(e)
+        }
+        let exists = try { std.sys.Fs.exists(full_path)? } catch { _ => false }
+        if exists { continue }
+        if row.producing_step_id.is_empty() && row.blob_hash.is_empty() {
+            let bs = std.bytes.of_str(row.seed_content)
+            let data = bs.view_of().to_vec()
+            let meta = match store_and_write_ws_file(data_dir, ws_root, norm, data, ts)? {
+                .Ok(m) => m
+                .Err(e) => return .Err(e)
+            }
+            let _ = sql"UPDATE workspace_files SET blob_hash = ${meta.hash} WHERE run_id = $run_id AND rel_path = $norm".exec()?
+            written += 1
+        }
+    }
+    .Ok(written)
+}
+
+/// Write a committed file into a run's workspace with symlink containment and quota enforcement.
+/// On quota rejection, emits `"workspace.quota_rejected"` and returns `413` with zero mutation.
+pub fn write_workspace_file(
+    data_dir: str,
+    run_id: str,
+    rel_path: str,
+    data: Vec<u8>,
+    producing_step_id: str,
+    cfg_quota_override: i64 = -1,
+    now_ms: i64 = 0,
+) -> Result<WorkspaceFileRow, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
+    let (ws_root, norm, _full_path) = match ensure_run_ws_target(data_dir, run_id, rel_path)? {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let used_bytes = sql"SELECT coalesce(sum(size_bytes), 0) FROM workspace_files WHERE run_id = $run_id AND committed = 1".scalar<i64>()?
+    let prev_bytes = sql"SELECT coalesce(size_bytes, 0) FROM workspace_files WHERE run_id = $run_id AND rel_path = $norm".scalar_opt<i64>()? ?? 0
+    let new_len = data.len().to_i64()
+    let projected = used_bytes - prev_bytes + new_len
+    let quota = effective_run_quota_bytes(run_id, cfg_quota_override)?
+    if quota > 0 && projected > quota {
+        let ev = "{\"path\":${dagblood.json.quote(norm)},\"bytes\":$new_len,\"prev_bytes\":$prev_bytes,\"used_bytes\":$used_bytes,\"projected_bytes\":$projected,\"quota_bytes\":$quota}"
+        dagblood.store.append_event(run_id, producing_step_id, "workspace.quota_rejected", 0, 0, ev, ts)?
+        return .Err(dagblood.errors.EngineError.payload_too_large("workspace_quota_exceeded", "workspace write ($projected bytes) exceeds quota ($quota bytes)"))
+    }
+    let meta = match store_and_write_ws_file(data_dir, ws_root, norm, data, ts)? {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let _ = sql"INSERT OR REPLACE INTO workspace_files (run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms) VALUES ($run_id, $norm, $new_len, ${meta.hash}, $producing_step_id, 1, ${""}, $ts)".exec()?
+    let ev = "{\"path\":${dagblood.json.quote(norm)},\"size_bytes\":$new_len,\"blob_hash\":${dagblood.json.quote(meta.hash)},\"producing_step_id\":${dagblood.json.quote(producing_step_id)}}"
+    dagblood.store.append_event(run_id, producing_step_id, "workspace.file_written", 0, 0, ev, ts)?
+    let saved = sql"SELECT run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms FROM workspace_files WHERE run_id = $run_id AND rel_path = $norm".query_one<WorkspaceFileRow>()?
+    .Ok(saved)
+}
+
+/// List committed workspace files and quota summary for a run (SQLite-only).
+pub fn list_workspace_summary(
+    run_id: str,
+    cfg_quota_override: i64 = -1,
+) -> Result<WorkspaceSummary, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if ensure_run_exists(run_id)? is .Err(e) {
+        return .Err(e)
+    }
+    let files = sql"SELECT run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms FROM workspace_files WHERE run_id = $run_id AND committed = 1 ORDER BY rel_path ASC".query_as<WorkspaceFileRow>()?
+    let used_bytes: i64 = 0
+    for f in files {
+        used_bytes += f.size_bytes
+    }
+    let quota_bytes = effective_run_quota_bytes(run_id, cfg_quota_override)?
+    let file_count = files.len().to_i64()
+    .Ok(WorkspaceSummary { run_id: run_id.clone(), quota_bytes, used_bytes, file_count, files: move files })
+}
+
+priv fn read_disk_file_nofollow(
+    full_path: str,
+    rel_path: str,
+) -> Result<Vec<u8>, dagblood.errors.EngineError> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(full_path)? } catch { _ => false }
+    if !exists {
+        return .Err(dagblood.errors.EngineError.not_found("workspace file not present on disk: $rel_path"))
+    }
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try {
+        let b = std.sys.Fs.read_regular_bounded_nofollow(full_path, MAX_WORKSPACE_FILE_BYTES)?
+        .Ok(b.into_vec())
+    } catch {
+        e => .Err(e)
+    }
+    match raw_res {
+        .Ok(v) => .Ok(move v)
+        .Err(io_err) => .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", "refused reading '$rel_path': $io_err"))
+    }
+}
+
+/// Read a committed file from a run's workspace after path and OS symlink verification.
+pub fn read_workspace_file(
+    data_dir: str,
+    run_id: str,
+    rel_path: str,
+) -> Result<(WorkspaceFileRow, Vec<u8>), dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let (_ws_root, norm, full_path) = match ensure_run_ws_target(data_dir, run_id, rel_path)? {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let .Some(row) = select_committed_file_row(run_id, norm)? else {
+        return .Err(dagblood.errors.EngineError.not_found("workspace file not found: $norm"))
+    }
+    let bytes = match read_disk_file_nofollow(full_path, norm) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok((row, move bytes))
+}
+
+priv fn build_workspace_state_json(files: Vec<WorkspaceFileRow>) -> str {
+    let items: Vec<str> = []
+    for f in files {
+        items.push("{\"rel_path\":${dagblood.json.quote(f.rel_path)},\"size_bytes\":${f.size_bytes},\"producing_step_id\":${dagblood.json.quote(f.producing_step_id)},\"blob_hash\":${dagblood.json.quote(f.blob_hash)}}")
+    }
+    "{\"workspace_files\":${dagblood.json.raw_array_json(items)}}"
+}
+
+/// Snapshot all committed workspace files into a multipart checkpoint via `dagblood.snapshots`.
+pub fn snapshot_run_workspace(
+    data_dir: str,
+    run_id: str,
+    step_id: str,
+    now_ms: i64 = 0,
+) -> Result<dagblood.snapshots.RunSnapshot, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let ws_root = match ensure_run_ws_root(data_dir, run_id)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
+    let rows = sql"SELECT run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms FROM workspace_files WHERE run_id = $run_id AND committed = 1 ORDER BY rel_path ASC".query_as<WorkspaceFileRow>()?
+    let parts: Vec<dagblood.snapshots.BlobPart> = []
+    for row in rows {
+        let (_norm, full_path) = match check_path_and_symlinks(ws_root, row.rel_path) {
+            .Ok(pair) => pair
+            .Err(e) => return .Err(e)
+        }
+        let disk_res = read_disk_file_nofollow(full_path, row.rel_path)
+        let bytes = match disk_res {
+            .Ok(v) => v
+            .Err(_) => {
+                if !row.blob_hash.is_empty() {
+                    match dagblood.snapshots.get_blob(data_dir, row.blob_hash)? {
+                        .Ok(b) => b
+                        .Err(e) => return .Err(e)
+                    }
+                } else {
+                    std.bytes.of_str(row.seed_content).view_of().to_vec()
+                }
+            }
+        }
+        parts.push(dagblood.snapshots.BlobPart {
+            name: row.rel_path.clone(),
+            content_type: "application/octet-stream",
+            data: move bytes,
+        })
+    }
+    let state_json = build_workspace_state_json(rows)
+    let snap = match dagblood.snapshots.save_multipart_checkpoint(data_dir, run_id, step_id, "workspace", state_json, parts, ts)? {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let refs = sql"SELECT snapshot_id, part_name, blob_hash FROM snapshot_blob_refs WHERE snapshot_id = ${snap.id}".query_as<dagblood.snapshots.SnapshotBlobRefRow>()?
+    for r in refs {
+        let _ = sql"UPDATE workspace_files SET blob_hash = ${r.blob_hash} WHERE run_id = $run_id AND rel_path = ${r.part_name}".exec()?
+    }
+    .Ok(snap)
+}
+
+priv fn parse_producer_map(state_json: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(state_json)
+    if parsed_opt is .Some(root) {
+        if root.get("workspace_files") is .Some(.Arr(items)) {
+            for item in items {
+                let rp = item.str_or("rel_path", "")
+                let ps = item.str_or("producing_step_id", "")
+                if !rp.is_empty() && !ps.is_empty() {
+                    out.insert(rp, ps)
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Restore workspace files onto `<data_dir>/workspaces/<run_id>` from a `"workspace"` snapshot
+/// (latest revision when `revision <= 0`) without altering `runs.output_json` or `step_states`.
+pub fn restore_run_workspace(
+    data_dir: str,
+    run_id: str,
+    revision: i64 = 0,
+    now_ms: i64 = 0,
+) -> Result<i64, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let ws_root = match ensure_ws_dir_ready(data_dir, run_id)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let snap_opt: Option<SnapIdStateRow> = if revision > 0 {
+        sql"SELECT id, state_json FROM run_snapshots WHERE run_id = $run_id AND revision = $revision".query_opt<SnapIdStateRow>()?
+    } else {
+        sql"SELECT id, state_json FROM run_snapshots WHERE run_id = $run_id AND kind = ${"workspace"} ORDER BY revision DESC LIMIT 1".query_opt<SnapIdStateRow>()?
+    }
+    let .Some(snap) = snap_opt else {
+        return .Err(dagblood.errors.EngineError.not_found("workspace snapshot not found for run $run_id"))
+    }
+    let producers = parse_producer_map(snap.state_json)
+    let refs = sql"SELECT snapshot_id, part_name, blob_hash FROM snapshot_blob_refs WHERE snapshot_id = ${snap.id} ORDER BY part_name ASC".query_as<dagblood.snapshots.SnapshotBlobRefRow>()?
+    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
+    let restored: i64 = 0
+    for r in refs {
+        let bytes = match dagblood.snapshots.get_blob(data_dir, r.blob_hash)? {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        let norm = match write_under_ws_root(ws_root, r.part_name, bytes.view_of()) {
+            .Ok(n) => n
+            .Err(e) => return .Err(e)
+        }
+        let prod = producers.get(norm) ?? ""
+        let sz = bytes.len().to_i64()
+        let _ = sql"INSERT OR REPLACE INTO workspace_files (run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms) VALUES ($run_id, $norm, $sz, ${r.blob_hash}, $prod, 1, ${""}, $ts)".exec()?
+        restored += 1
+    }
+    let ev = "{\"snapshot_id\":${snap.id},\"restored_files\":$restored}"
+    dagblood.store.append_event(run_id, "", "workspace.restored", 0, 0, ev, ts)?
+    .Ok(restored)
+}
+
+priv fn is_step_failed_terminal(status: str) -> bool {
+    status == "failed" || status == "cancelled" || status == "timed_out" || status == "skipped"
+}
+
+priv fn try_serve_committed_artifact(
+    run_id: str,
+    norm_rel: str,
+    full_path: str,
+) -> Result<ArtifactResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let .Some(row) = select_committed_file_row(run_id, norm_rel)? else {
+        return .Err(dagblood.errors.EngineError.not_found("artifact not found: $norm_rel"))
+    }
+    let bytes = match read_disk_file_nofollow(full_path, norm_rel) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(ArtifactResult {
+        rel_path: norm_rel.clone(),
+        bytes: move bytes,
+        blob_hash: row.blob_hash,
+        producing_step_id: row.producing_step_id,
+        size_bytes: row.size_bytes,
+    })
+}
+
+/// Serve a committed artifact with bounded wait on its producing step.
+/// Never returns partial/uncommitted bytes: returns `409 artifact_producer_failed` on failed/cancelled
+/// producer or `504 artifact_wait_timeout` when the bounded wait deadline expires.
+pub fn serve_run_artifact(
+    data_dir: str,
+    run_id: str,
+    rel_path: str,
+    step_id_param: str = "",
+    wait_ms_override: i64 = -1,
+) -> Result<ArtifactResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let (_ws_root, norm, full_path) = match ensure_run_ws_target(data_dir, run_id, rel_path)? {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let wait_ms = effective_artifact_wait_ms(wait_ms_override)?
+    let timer = std.time.Timer.start()
+    loop () {
+        let row_opt = select_committed_file_row(run_id, norm)?
+        let prod_step = if !step_id_param.trim().is_empty() {
+            step_id_param.trim().clone()
+        } else {
+            match row_opt {
+                .Some(r) => r.producing_step_id.clone()
+                .None => ""
+            }
+        }
+        if prod_step.is_empty() {
+            return try_serve_committed_artifact(run_id, norm, full_path)?
+        }
+        let st_opt = sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = $prod_step".scalar_opt<str>()?
+        match st_opt {
+            .None => return try_serve_committed_artifact(run_id, norm, full_path)?
+            .Some(st) if st == "completed" => return try_serve_committed_artifact(run_id, norm, full_path)?
+            .Some(st) if is_step_failed_terminal(st) => {
+                return .Err(dagblood.errors.EngineError.conflict_code("artifact_producer_failed", "producing step '$prod_step' ended with status '$st'"))
+            }
+            .Some(_) => {
+                let elapsed = timer.elapsed_ms().to_i64()
+                if elapsed >= wait_ms {
+                    return .Err(dagblood.errors.EngineError.gateway_timeout("artifact_wait_timeout", "timed out after ${wait_ms}ms waiting for step '$prod_step'"))
+                }
+                let rem = wait_ms - elapsed
+                let step = if rem < ARTIFACT_POLL_INTERVAL_MS { rem } else { ARTIFACT_POLL_INTERVAL_MS }
+                if step > 0 {
+                    std.time.sleep(std.time.millis(step))
+                }
+                continue()
+            }
+        }
+    }
+}
+
+/// Render a `WorkspaceFileRow` as redacted JSON.
+pub fn workspace_file_to_json(f: WorkspaceFileRow) -> str {
+    "{\"path\":${dagblood.json.quote(f.rel_path)},\"size_bytes\":${f.size_bytes},\"blob_hash\":${dagblood.json.quote(f.blob_hash)},\"producing_step_id\":${dagblood.json.quote(f.producing_step_id)},\"committed\":${f.committed == 1},\"updated_at_ms\":${f.updated_at_ms}}"
+}
+
+/// Render a `WorkspaceSummary` as JSON.
+pub fn workspace_summary_to_json(s: WorkspaceSummary) -> str {
+    let items: Vec<str> = []
+    for f in s.files {
+        items.push(workspace_file_to_json(f))
+    }
+    "{\"run_id\":${dagblood.json.quote(s.run_id)},\"quota_bytes\":${s.quota_bytes},\"used_bytes\":${s.used_bytes},\"file_count\":${s.file_count},\"files\":${dagblood.json.raw_array_json(items)}}"
+}

@@ -40,6 +40,86 @@ priv fn step_in_list(xs: Vec<str>, target: str) -> bool {
     false
 }
 
+priv fn validate_workspace_config(wf_name: str, ws: WorkspaceConfig) fails { ValidationError } {
+    if ws.has_quota && ws.quota_bytes < 0 {
+        fail ValidationError { message: "workflow '$wf_name' workspace.quota_bytes must be >= 0" }
+    }
+    let seen: Vec<str> = []
+    let total_bytes: i64 = 0
+    for f in ws.initial_files {
+        let norm_raw = match dagblood.policy.validate_path_containment(".", f.path) {
+            .Ok(p) => p
+            .Err(e) => fail ValidationError { message: "workflow '$wf_name' workspace seed '${f.path}': ${e.message}" },
+        }
+        let norm = if norm_raw.starts_with("./") { norm_raw[2..norm_raw.len()].clone() } else { norm_raw }
+        if norm.is_empty() || norm == "." {
+            fail ValidationError { message: "workflow '$wf_name' workspace seed path must name a file" }
+        }
+        if step_in_list(seen, norm) {
+            fail ValidationError { message: "workflow '$wf_name' duplicate workspace seed path '$norm'" }
+        }
+        seen.push(norm)
+        total_bytes += f.content.len().to_i64()
+        if ws.has_quota && ws.quota_bytes > 0 && total_bytes > ws.quota_bytes {
+            fail ValidationError { message: "workflow '$wf_name' workspace initial_files ($total_bytes bytes) exceed quota_bytes (${ws.quota_bytes})" }
+        }
+    }
+}
+
+priv fn validate_quotas(wf_name: str, q: QuotaConfig) fails { ValidationError } {
+    if q.tokens < 0 {
+        fail ValidationError { message: "workflow '$wf_name' quotas.tokens must be >= 0" }
+    }
+    if q.cost < 0.0 || q.cost != q.cost {
+        fail ValidationError { message: "workflow '$wf_name' quotas.cost must be >= 0" }
+    }
+    if q.calls < 0 {
+        fail ValidationError { message: "workflow '$wf_name' quotas.calls must be >= 0" }
+    }
+    if q.bytes < 0 {
+        fail ValidationError { message: "workflow '$wf_name' quotas.bytes must be >= 0" }
+    }
+}
+
+priv fn validate_wait_targets(
+    step_id: str,
+    step_kind: str,
+    single_label: str,
+    list_label: str,
+    single_val: str,
+    list_vals: Vec<str>,
+    has_list: bool,
+    wait_mode: str,
+) fails { ValidationError } {
+    if wait_mode != "" && wait_mode != "all" && wait_mode != "any" {
+        fail ValidationError { message: "step '$step_id': $step_kind wait_mode '$wait_mode' must be 'all' or 'any'" }
+    }
+    let has_single = !single_val.is_empty()
+    let list_set = has_list || !list_vals.is_empty()
+    if has_single && list_set {
+        fail ValidationError { message: "step '$step_id': $step_kind cannot set both '$single_label' and '$list_label'" }
+    }
+    if has_single {
+        if single_val.trim().is_empty() {
+            fail ValidationError { message: "step '$step_id': $step_kind '$single_label' must not be blank" }
+        }
+        return
+    }
+    if !list_set || list_vals.is_empty() {
+        fail ValidationError { message: "step '$step_id': $step_kind requires config.$single_label or non-empty config.$list_label" }
+    }
+    let seen: Vec<str> = []
+    for name in list_vals {
+        if name.trim().is_empty() {
+            fail ValidationError { message: "step '$step_id': $step_kind config.$list_label contains a blank name" }
+        }
+        if step_in_list(seen, name) {
+            fail ValidationError { message: "step '$step_id': $step_kind config.$list_label contains duplicate name '$name'" }
+        }
+        seen.push(name.clone())
+    }
+}
+
 /// Validate all 15 dagnats workflow rules, including acyclicity via `graph.DiGraph.toposort()`.
 // bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
 pub fn validate(wf: WorkflowDef) fails { ValidationError } {
@@ -61,6 +141,22 @@ pub fn validate(wf: WorkflowDef) fails { ValidationError } {
     }
     if wf.cancel_on.len() > MAX_CANCEL_ON {
         fail ValidationError { message: "cancel_on supports at most $MAX_CANCEL_ON signals" }
+    }
+    if wf.has_grants {
+        if dagblood.authority.validate_grants_list(wf.grants) is .Err(e) {
+            fail ValidationError { message: "workflow '${wf.name}' grants: $e" }
+        }
+    }
+    if !wf.middleware_json.trim().is_empty() && wf.middleware_json.trim() != "[]" {
+        if dagblood.policy.validate_middleware_json(wf.middleware_json) is .Err(e) {
+            fail ValidationError { message: "workflow '${wf.name}' middleware: $e" }
+        }
+    }
+    if wf.workspace is .Some(ws) {
+        validate_workspace_config(wf.name, ws)?
+    }
+    if wf.quotas is .Some(q) {
+        validate_quotas(wf.name, q)?
     }
 
     // Rule 3: unique step IDs + build index map
@@ -86,14 +182,24 @@ pub fn validate(wf: WorkflowDef) fails { ValidationError } {
     // Validate each step
     for i in 0..wf.steps.len() {
         let st = wf.steps[i]
-        // Rule 4: task charset vs taskless step types
+        // Rule 4: task charset vs taskless step types (pinned tool steps may omit legacy task)
         if st.step_type.requires_task() {
-            if !dagblood.subject.is_valid_task_name(st.task) {
-                fail ValidationError { message: "step '${st.id}': invalid or empty task name '${st.task}'" }
+            if st.tool is .None || !st.task.is_empty() {
+                if !dagblood.subject.is_valid_task_name(st.task) {
+                    fail ValidationError { message: "step '${st.id}': invalid or empty task name '${st.task}'" }
+                }
             }
         } else {
             if !st.task.is_empty() {
                 fail ValidationError { message: "step '${st.id}' of type '${st.step_type.as_str()}' must not specify a task" }
+            }
+        }
+        if st.tool is .Some(tp) {
+            if dagblood.tools.validate_tool_name(tp.name) is .Err(msg) {
+                fail ValidationError { message: "step '${st.id}': invalid tool.name: $msg" }
+            }
+            if dagblood.tools.validate_tool_version(tp.version) is .Err(msg) {
+                fail ValidationError { message: "step '${st.id}': invalid tool.version: $msg" }
             }
         }
 
@@ -157,6 +263,12 @@ pub fn validate(wf: WorkflowDef) fails { ValidationError } {
                 if cfg.max_iterations <= 0 {
                     fail ValidationError { message: "step '${st.id}': agent_loop max_iterations must be > 0" }
                 }
+                if cfg.budget_warn_at < 0 || cfg.budget_force_at < 0 {
+                    fail ValidationError { message: "step '${st.id}': agent_loop budget_warn_at and budget_force_at must be >= 0" }
+                }
+                if cfg.budget_warn_at > 0 && cfg.budget_force_at > 0 && cfg.budget_warn_at > cfg.budget_force_at {
+                    fail ValidationError { message: "step '${st.id}': agent_loop budget_warn_at (${cfg.budget_warn_at}) must be <= budget_force_at (${cfg.budget_force_at})" }
+                }
             }
             .Sleep => {
                 if st.config_json.trim().is_empty() {
@@ -180,20 +292,22 @@ pub fn validate(wf: WorkflowDef) fails { ValidationError } {
                 }
             }
             .SubWorkflow => {
+                if st.config_json.trim().is_empty() {
+                    fail ValidationError { message: "step '${st.id}': sub_workflow requires config.workflow or non-empty config.workflows" }
+                }
                 let cfg = try { parse_sub_workflow_config(st.config_json)? } catch {
                     dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': $message" }
                 }
-                if cfg.workflow.trim().is_empty() {
-                    fail ValidationError { message: "step '${st.id}': sub_workflow requires config.workflow" }
-                }
+                validate_wait_targets(st.id, "sub_workflow", "workflow", "workflows", cfg.workflow, cfg.workflows, cfg.has_workflows, cfg.wait_mode)?
             }
             .WaitForEvent => {
+                if st.config_json.trim().is_empty() {
+                    fail ValidationError { message: "step '${st.id}': wait_for_event requires config.signal or non-empty config.signals" }
+                }
                 let cfg = try { parse_wait_for_event_config(st.config_json)? } catch {
                     dagblood.json.JsonError { message } => fail ValidationError { message: "step '${st.id}': $message" }
                 }
-                if cfg.signal.trim().is_empty() {
-                    fail ValidationError { message: "step '${st.id}': wait_for_event requires config.signal" }
-                }
+                validate_wait_targets(st.id, "wait_for_event", "signal", "signals", cfg.signal, cfg.signals, cfg.has_signals, cfg.wait_mode)?
             }
             .Approval => {
                 try { parse_approval_config(st.config_json)? } catch {
@@ -247,6 +361,18 @@ pub fn validate(wf: WorkflowDef) fails { ValidationError } {
         }
         if !dagblood.subject.is_valid_worker_group(st.worker_group) {
             fail ValidationError { message: "step '${st.id}': invalid worker_group '${st.worker_group}'" }
+        }
+
+        // Validate step required_capabilities and optional step grants
+        for cap in st.required_capabilities {
+            if dagblood.authority.validate_capability_decl(cap) is .Err(e) {
+                fail ValidationError { message: "step '${st.id}': invalid required_capability '$cap': $e" }
+            }
+        }
+        if st.has_grants {
+            if dagblood.authority.validate_grants_list(st.grants) is .Err(e) {
+                fail ValidationError { message: "step '${st.id}': invalid grants: $e" }
+            }
         }
 
         // Validate output_schema JSON if present

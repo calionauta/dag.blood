@@ -1,0 +1,491 @@
+namespace dagblood.streams
+
+@derive(sql.Row)
+priv struct RunStreamMetaRow {
+    retained_min_seq: i64,
+    parent_run_id: str,
+    parent_seq: i64,
+}
+
+@derive(sql.Row)
+priv struct StreamIdemRow {
+    event_seq: i64,
+    event_type: str,
+}
+
+@derive(sql.Row)
+priv struct StreamEventDbRow {
+    seq: i64,
+    run_id: str,
+    step_id: str,
+    event_type: str,
+    payload_json: str,
+    created_at_ms: i64,
+}
+
+/// Stream watermark and fork-lineage metadata stored on `runs`.
+pub struct RunStreamMeta {
+    pub run_id: str,
+    pub retained_min_seq: i64,
+    pub parent_run_id: str,
+    pub parent_seq: i64,
+}
+
+/// Result of an idempotent append into the unified `events` log.
+pub struct StreamAppendResult {
+    pub run_id: str,
+    pub idempotency_key: str,
+    pub seq: i64,
+    pub event_type: str,
+    pub duplicate: bool,
+}
+
+/// One redacted, scrubbed stream event projected directly from `events`.
+pub struct StreamEventItem {
+    pub seq: i64,
+    pub run_id: str,
+    pub step_id: str,
+    pub event_type: str,
+    pub payload_json: str,
+    pub created_at_ms: i64,
+}
+
+/// Catch-up page returned by `read_run_stream`.
+pub struct StreamPage {
+    pub run_id: str,
+    pub after_seq: i64,
+    pub next_seq: i64,
+    pub retained_min_seq: i64,
+    pub parent_run_id: str,
+    pub parent_seq: i64,
+    pub events: Vec<StreamEventItem>,
+}
+
+/// Typed `410` error details when a stream cursor falls behind `retained_min_seq`.
+pub struct StreamExpired {
+    pub error: dagblood.errors.EngineError,
+    pub run_id: str,
+    pub retained_min_seq: i64,
+    pub requested_after_seq: i64,
+}
+
+/// Error union for `read_run_stream`.
+pub enum StreamReadError {
+    Engine(dagblood.errors.EngineError),
+    Expired(StreamExpired),
+}
+
+pub fn StreamReadError.status(e: StreamReadError) -> u16 {
+    match e {
+        .Engine(err) => err.status
+        .Expired(exp) => exp.error.status
+    }
+}
+
+pub fn StreamReadError.code(e: StreamReadError) -> str {
+    match e {
+        .Engine(err) => err.code.clone()
+        .Expired(exp) => exp.error.code.clone()
+    }
+}
+
+pub fn StreamReadError.to_json(e: StreamReadError) -> str {
+    match e {
+        .Engine(err) => err.to_json()
+        .Expired(exp) =>
+            "{\"error\":${dagblood.json.quote(exp.error.code)},\"message\":${dagblood.json.quote(exp.error.message)},\"run_id\":${dagblood.json.quote(exp.run_id)},\"retained_min_seq\":${exp.retained_min_seq},\"requested_after_seq\":${exp.requested_after_seq}}"
+    }
+}
+
+priv fn is_sensitive_key(k: str) -> bool {
+    k == "dispatch_nonce"
+        || k == "approval_token"
+        || k == "token"
+        || k == "nonce"
+        || k == "secret"
+        || k == "password"
+}
+
+priv fn scrub_json_val(move v: dagblood.json.JsonVal) -> dagblood.json.JsonVal {
+    match v {
+        .Obj(entries) => {
+            let out: Vec<(str, dagblood.json.JsonVal)> = []
+            for entry in entries {
+                if is_sensitive_key(entry.0) {
+                    continue
+                }
+                out.push((entry.0.clone(), scrub_json_val(move entry.1.clone())))
+            }
+            .Obj(move out)
+        }
+        .Arr(items) => {
+            let out: Vec<dagblood.json.JsonVal> = []
+            for item in items {
+                out.push(scrub_json_val(move item.clone()))
+            }
+            .Arr(move out)
+        }
+        other => other
+    }
+}
+
+/// Remove fence/token/secret fields recursively and redact stored secret values.
+pub fn scrub_stream_json_str(payload_json: str) -> str needs { sql.Db } fails { sql.Error } {
+    let trimmed = payload_json.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(trimmed)
+    let scrubbed = match parsed_opt {
+        .Some(v) => scrub_json_val(move v).to_json()
+        .None => trimmed.clone()
+    }
+    dagblood.store.redact_text(scrubbed)?
+}
+
+priv fn has_obj_key(entries: Vec<(str, dagblood.json.JsonVal)>, key: str) -> bool {
+    for entry in entries {
+        if entry.0 == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wrap_payload_with_meta(
+    key: str,
+    move val: dagblood.json.JsonVal,
+    source: str,
+    actor: str,
+) -> str {
+    let out: Vec<(str, dagblood.json.JsonVal)> = [(key.clone(), move val)]
+    if !source.trim().is_empty() {
+        out.push(("source", .Str(source.trim().clone())))
+    }
+    if !actor.trim().is_empty() {
+        out.push(("actor", .Str(actor.trim().clone())))
+    }
+    dagblood.json.JsonVal.Obj(move out).to_json()
+}
+
+priv fn prepare_stream_payload(payload_json: str, source: str, actor: str) -> str {
+    let trimmed = payload_json.trim()
+    let raw = if trimmed.is_empty() { "{}" } else { trimmed }
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(raw)
+    match parsed_opt {
+        .Some(.Obj(entries)) => {
+            let out: Vec<(str, dagblood.json.JsonVal)> = []
+            let has_src = has_obj_key(entries, "source")
+            let has_act = has_obj_key(entries, "actor")
+            for entry in entries {
+                if is_sensitive_key(entry.0) {
+                    continue
+                }
+                out.push((entry.0.clone(), scrub_json_val(move entry.1.clone())))
+            }
+            if !source.trim().is_empty() && !has_src {
+                out.push(("source", .Str(source.trim().clone())))
+            }
+            if !actor.trim().is_empty() && !has_act {
+                out.push(("actor", .Str(actor.trim().clone())))
+            }
+            dagblood.json.JsonVal.Obj(move out).to_json()
+        }
+        .Some(other) => {
+            let clean = scrub_json_val(move other)
+            if source.trim().is_empty() && actor.trim().is_empty() {
+                return clean.to_json()
+            }
+            wrap_payload_with_meta("data", move clean, source, actor)
+        }
+        .None => wrap_payload_with_meta("text", .Str(raw.clone()), source, actor)
+    }
+}
+
+priv fn parse_nonneg_i64(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let bs = std.bytes.of_str(s)
+    for b in bs.view_of() {
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let v_opt: Option<i64> = try std.num.parse_i64(s)
+    match v_opt {
+        .Some(v) if v >= 0 => .Some(v)
+        _ => .None
+    }
+}
+
+/// Parse stream cursor with precedence: `?after_seq` query param, then `Last-Event-ID` header, else `0`.
+pub fn parse_cursor(query: str, last_event_id: Option<str>) -> Result<i64, dagblood.errors.EngineError> {
+    match dagblood.html.query_param(query, "after_seq") {
+        .Some(raw) => {
+            match parse_nonneg_i64(raw) {
+                .Some(n) => return .Ok(n)
+                .None => return .Err(dagblood.errors.EngineError.bad_request("invalid after_seq cursor"))
+            }
+        }
+        .None => ()
+    }
+    match last_event_id {
+        .Some(hdr) => {
+            let trimmed = hdr.trim()
+            if !trimmed.is_empty() {
+                match parse_nonneg_i64(trimmed) {
+                    .Some(n) => return .Ok(n)
+                    .None => return .Err(dagblood.errors.EngineError.bad_request("invalid Last-Event-ID cursor"))
+                }
+            }
+        }
+        .None => ()
+    }
+    .Ok(0)
+}
+
+/// Parse optional `?limit` query parameter (default 200, max 1000).
+pub fn parse_limit(query: str) -> Result<i64, dagblood.errors.EngineError> {
+    match dagblood.html.query_param(query, "limit") {
+        .Some(raw) => {
+            match parse_nonneg_i64(raw) {
+                .Some(n) if n > 0 => .Ok(if n > 1000 { 1000 } else { n })
+                _ => .Err(dagblood.errors.EngineError.bad_request("invalid limit parameter"))
+            }
+        }
+        .None => .Ok(200)
+    }
+}
+
+/// Return true when client asks for one-shot SSE framing.
+pub fn wants_sse(query: str, accept_header: Option<str>) -> bool {
+    if (dagblood.html.query_param(query, "format") ?? "") == "sse" {
+        return true
+    }
+    match accept_header {
+        .Some(a) => a.contains("text/event-stream")
+        .None => false
+    }
+}
+
+/// Load stream watermark and fork-lineage metadata for a run.
+pub fn get_run_stream_meta(run_id: str) -> Option<RunStreamMeta> needs { sql.Db } fails { sql.Error } {
+    let row_opt = sql"SELECT retained_min_seq, parent_run_id, parent_seq FROM runs WHERE id = $run_id".query_opt<RunStreamMetaRow>()?
+    match row_opt {
+        .Some(r) => .Some(RunStreamMeta {
+            run_id: run_id.clone(),
+            retained_min_seq: r.retained_min_seq,
+            parent_run_id: r.parent_run_id,
+            parent_seq: r.parent_seq,
+        })
+        .None => .None
+    }
+}
+
+/// Set the minimum retained event sequence watermark on a run (used by retention/pruning and tests).
+pub fn set_run_retained_watermark(
+    run_id: str,
+    min_seq: i64,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if min_seq < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("retained_min_seq must be >= 0"))
+    }
+    let updated = sql"UPDATE runs SET retained_min_seq = $min_seq WHERE id = $run_id".exec()?
+    if updated == 0 {
+        return .Err(dagblood.errors.EngineError.not_found("run not found"))
+    }
+    .Ok(())
+}
+
+/// Record fork-lineage metadata on a child run (used by fork/revert and tests).
+pub fn set_run_fork_lineage(
+    run_id: str,
+    parent_run_id: str,
+    parent_seq: i64,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if parent_seq < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("parent_seq must be >= 0"))
+    }
+    let updated = sql"UPDATE runs SET parent_run_id = $parent_run_id, parent_seq = $parent_seq WHERE id = $run_id".exec()?
+    if updated == 0 {
+        return .Err(dagblood.errors.EngineError.not_found("run not found"))
+    }
+    .Ok(())
+}
+
+/// Idempotently append a typed stream event into the unified `events` log.
+pub fn append_stream_event(
+    run_id: str,
+    idempotency_key: str,
+    event_type: str,
+    payload_json: str,
+    source: str,
+    actor: str,
+    step_id: str = "",
+    attempt: i64 = 0,
+    iteration: i64 = 0,
+    now_ms: i64 = 0,
+) -> Result<StreamAppendResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = idempotency_key.trim().clone()
+    if key.is_empty() {
+        return .Err(dagblood.errors.EngineError.bad_request("idempotency_key is required"))
+    }
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return .Err(dagblood.errors.EngineError.not_found("run not found"))
+    }
+    let existing = sql"SELECT event_seq, event_type FROM stream_idempotency WHERE run_id = $run_id AND idempotency_key = $key".query_opt<StreamIdemRow>()?
+    if existing is .Some(prev) {
+        return .Ok(StreamAppendResult {
+            run_id: run_id.clone(),
+            idempotency_key: key,
+            seq: prev.event_seq,
+            event_type: prev.event_type,
+            duplicate: true,
+        })
+    }
+    let etype = if event_type.trim().is_empty() { "stream.chunk" } else { event_type.trim().clone() }
+    let prepared = prepare_stream_payload(payload_json, source, actor)
+    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
+    dagblood.store.append_event(run_id, step_id, etype, attempt, iteration, prepared, ts)?
+    let seq = sql"SELECT last_insert_rowid()".scalar<i64>()?
+    let inserted = try {
+        sql"INSERT INTO stream_idempotency (run_id, idempotency_key, event_seq, event_type, created_at_ms) VALUES ($run_id, $key, $seq, $etype, $ts)".exec()?
+    } catch {
+        _ => 0
+    }
+    if inserted == 0 {
+        // Concurrent duplicate won the PRIMARY KEY race: clean up nothing if impossible, return winner.
+        let winner = sql"SELECT event_seq, event_type FROM stream_idempotency WHERE run_id = $run_id AND idempotency_key = $key".query_opt<StreamIdemRow>()?
+        if winner is .Some(prev) {
+            return .Ok(StreamAppendResult {
+                run_id: run_id.clone(),
+                idempotency_key: key,
+                seq: prev.event_seq,
+                event_type: prev.event_type,
+                duplicate: true,
+            })
+        }
+    }
+    .Ok(StreamAppendResult {
+        run_id: run_id.clone(),
+        idempotency_key: key,
+        seq,
+        event_type: etype,
+        duplicate: false,
+    })
+}
+
+priv fn db_row_to_stream_item(r: StreamEventDbRow) -> StreamEventItem needs { sql.Db } fails { sql.Error } {
+    let safe_payload = scrub_stream_json_str(r.payload_json)?
+    StreamEventItem {
+        seq: r.seq,
+        run_id: r.run_id.clone(),
+        step_id: r.step_id.clone(),
+        event_type: r.event_type.clone(),
+        payload_json: safe_payload,
+        created_at_ms: r.created_at_ms,
+    }
+}
+
+/// Read durable per-run stream events strictly after `after_seq` without mixing parent runs.
+pub fn read_run_stream(
+    run_id: str,
+    after_seq: i64,
+    limit: i64 = 200,
+) -> Result<StreamPage, StreamReadError> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if after_seq < 0 {
+        return .Err(.Engine(dagblood.errors.EngineError.bad_request("after_seq must be >= 0")))
+    }
+    let meta_opt = get_run_stream_meta(run_id)?
+    let .Some(meta) = meta_opt else {
+        return .Err(.Engine(dagblood.errors.EngineError.not_found("run not found")))
+    }
+    let eff_limit = if limit <= 0 { 200 } else if limit > 1000 { 1000 } else { limit }
+    if meta.retained_min_seq > 0 && after_seq < meta.retained_min_seq {
+        let now_ms = dagblood.store.now_ms()
+        let exp_payload = "{\"requested_after_seq\":$after_seq,\"retained_min_seq\":${meta.retained_min_seq}}"
+        dagblood.store.append_event(run_id, "", "stream.cursor_expired", 0, 0, exp_payload, now_ms)?
+        let g = dagblood.errors.EngineError.gone(
+            "stream_cursor_expired",
+            "stream cursor $after_seq expired; retained_min_seq is ${meta.retained_min_seq}",
+        )
+        return .Err(.Expired(StreamExpired {
+            error: g,
+            run_id: run_id.clone(),
+            retained_min_seq: meta.retained_min_seq,
+            requested_after_seq: after_seq,
+        }))
+    }
+    let rows = sql"SELECT seq, run_id, step_id, event_type, payload_json, created_at_ms FROM events WHERE run_id = $run_id AND seq > $after_seq ORDER BY seq ASC LIMIT $eff_limit".query_as<StreamEventDbRow>()?
+    let items: Vec<StreamEventItem> = []
+    let next_seq = after_seq
+    for r in rows {
+        next_seq = r.seq
+        items.push(db_row_to_stream_item(r)?)
+    }
+    .Ok(StreamPage {
+        run_id: run_id.clone(),
+        after_seq,
+        next_seq,
+        retained_min_seq: meta.retained_min_seq,
+        parent_run_id: meta.parent_run_id.clone(),
+        parent_seq: meta.parent_seq,
+        events: move items,
+    })
+}
+
+/// Fetch recent scrubbed stream events and latest `next_seq` for run-detail console rendering.
+pub fn list_recent_stream_events(
+    run_id: str,
+    limit: i64 = 50,
+) -> (i64, Vec<StreamEventItem>) needs { sql.Db } fails { sql.Error } {
+    let eff_limit = if limit <= 0 { 50 } else if limit > 500 { 500 } else { limit }
+    let max_seq = sql"SELECT coalesce(max(seq), 0) FROM events WHERE run_id = $run_id".scalar<i64>()?
+    let desc_rows = sql"SELECT seq, run_id, step_id, event_type, payload_json, created_at_ms FROM events WHERE run_id = $run_id ORDER BY seq DESC LIMIT $eff_limit".query_as<StreamEventDbRow>()?
+    let items: Vec<StreamEventItem> = []
+    let i = desc_rows.len()
+    while i > 0 {
+        i -= 1
+        items.push(db_row_to_stream_item(desc_rows[i])?)
+    }
+    (max_seq, move items)
+}
+
+/// Serialize one stream event item as JSON.
+pub fn stream_event_to_json(e: StreamEventItem) -> str {
+    let payload = if e.payload_json.trim().is_empty() { "{}" } else { e.payload_json }
+    "{\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"event_type\":${dagblood.json.quote(e.event_type)},\"payload\":$payload,\"created_at_ms\":${e.created_at_ms}}"
+}
+
+/// Serialize a `StreamAppendResult` as JSON.
+pub fn append_result_to_json(r: StreamAppendResult) -> str {
+    "{\"run_id\":${dagblood.json.quote(r.run_id)},\"idempotency_key\":${dagblood.json.quote(r.idempotency_key)},\"seq\":${r.seq},\"event_type\":${dagblood.json.quote(r.event_type)},\"duplicate\":${r.duplicate}}"
+}
+
+/// Serialize a `StreamPage` as JSON.
+pub fn stream_page_to_json(page: StreamPage) -> str {
+    let ev_items: Vec<str> = []
+    for e in page.events {
+        ev_items.push(stream_event_to_json(e))
+    }
+    "{\"run_id\":${dagblood.json.quote(page.run_id)},\"after_seq\":${page.after_seq},\"next_seq\":${page.next_seq},\"retained_min_seq\":${page.retained_min_seq},\"lineage\":{\"parent_run_id\":${dagblood.json.quote(page.parent_run_id)},\"parent_seq\":${page.parent_seq}},\"events\":${dagblood.json.raw_array_json(ev_items)}}"
+}
+
+/// Format a `StreamPage` as a one-shot SSE (`text/event-stream`) catch-up payload.
+pub fn stream_page_to_sse(page: StreamPage) -> str {
+    let out = std.text.Builder.new()
+    if !page.parent_run_id.is_empty() {
+        out.push_str(": parent_run_id=${page.parent_run_id} parent_seq=${page.parent_seq}\n")
+    }
+    if page.events.is_empty() {
+        out.push_str(": ok next_seq=${page.next_seq}\n\n")
+        return out.finish()
+    }
+    for e in page.events {
+        out.push_str("id: ${e.seq}\nevent: ${e.event_type}\ndata: ${stream_event_to_json(e)}\n\n")
+    }
+    out.finish()
+}

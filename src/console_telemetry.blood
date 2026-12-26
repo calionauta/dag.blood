@@ -39,7 +39,7 @@ priv fn scrub_secret_json(move v: dagblood.json.JsonVal) -> dagblood.json.JsonVa
         .Obj(entries) => {
             let out: Vec<(str, dagblood.json.JsonVal)> = []
             for entry in entries {
-                if entry.0 == "dispatch_nonce" || entry.0 == "approval_token" || entry.0 == "token" || entry.0 == "nonce" {
+                if entry.0 == "dispatch_nonce" || entry.0 == "approval_token" || entry.0 == "token" || entry.0 == "nonce" || entry.0 == "secret" || entry.0 == "password" {
                     continue
                 }
                 out.push((entry.0.clone(), scrub_secret_json(move entry.1.clone())))
@@ -335,7 +335,7 @@ pub fn build_live_telemetry_json(now_ms: i64) -> str needs { sql.Db } fails { sq
         out.push_str("{\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"type\":${dagblood.json.quote(e.event_type)},\"attempt\":${e.attempt},\"iteration\":${e.iteration},\"payload\":$payload_s,\"created_at_ms\":${e.created_at_ms}}")
     }
     out.push_str("]}")
-    out.finish()
+    dagblood.store.redact_text(out.finish())?
 }
 
 /// Build a non-blocking SSE frame delivering a full telemetry snapshot plus incremental events.
@@ -352,5 +352,5 @@ pub fn build_sse_frame(since_seq: i64, now_ms: i64) -> str needs { sql.Db } fail
             out.push_str("id: ${e.seq}\nevent: run_event\ndata: {\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"type\":${dagblood.json.quote(e.event_type)},\"created_at_ms\":${e.created_at_ms}}\n\n")
         }
     }
-    out.finish()
+    dagblood.store.redact_text(out.finish())?
 }

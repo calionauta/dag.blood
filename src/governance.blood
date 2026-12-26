@@ -1,0 +1,423 @@
+namespace dagblood.governance
+
+/// Result returned after migrating a run to a new workflow definition revision.
+pub struct MigrateResult {
+    pub run_id: str,
+    pub previous_def_hash: str,
+    pub def_hash: str,
+    pub workflow_version: str,
+    pub revision: i64,
+}
+
+/// Result returned after pausing or resuming a run.
+pub struct PauseResult {
+    pub run_id: str,
+    pub paused: bool,
+    pub paused_at_ms: i64,
+    pub revision: i64,
+}
+
+/// Result returned after a non-destructive run revert.
+pub struct RevertRunResult {
+    pub run_id: str,
+    pub previous_head_revision: i64,
+    pub reverted_from_revision: i64,
+    pub new_revision: i64,
+    pub def_hash: str,
+}
+
+/// Result returned after a fenced simulate-crash lease reclaim (never contains raw `dispatch_nonce`).
+pub struct SimulateCrashResult {
+    pub run_id: str,
+    pub step_id: str,
+    pub task_id: i64,
+    pub previous_claim_epoch: i64,
+    pub new_claim_epoch: i64,
+}
+
+pub fn MigrateResult.to_json(r: MigrateResult) -> str {
+    "{\"run_id\":${dagblood.json.quote(r.run_id)},\"previous_def_hash\":${dagblood.json.quote(r.previous_def_hash)},\"def_hash\":${dagblood.json.quote(r.def_hash)},\"workflow_version\":${dagblood.json.quote(r.workflow_version)},\"revision\":${r.revision}}"
+}
+
+pub fn PauseResult.to_json(r: PauseResult) -> str {
+    "{\"run_id\":${dagblood.json.quote(r.run_id)},\"paused\":${r.paused},\"paused_at_ms\":${r.paused_at_ms},\"revision\":${r.revision}}"
+}
+
+pub fn RevertRunResult.to_json(r: RevertRunResult) -> str {
+    "{\"run_id\":${dagblood.json.quote(r.run_id)},\"previous_head_revision\":${r.previous_head_revision},\"reverted_from_revision\":${r.reverted_from_revision},\"new_revision\":${r.new_revision},\"def_hash\":${dagblood.json.quote(r.def_hash)}}"
+}
+
+pub fn SimulateCrashResult.to_json(r: SimulateCrashResult) -> str {
+    "{\"run_id\":${dagblood.json.quote(r.run_id)},\"step_id\":${dagblood.json.quote(r.step_id)},\"task_id\":${r.task_id},\"previous_claim_epoch\":${r.previous_claim_epoch},\"new_claim_epoch\":${r.new_claim_epoch},\"lease_reclaimed\":true}"
+}
+
+/// Parse `DAGBLOOD_ALLOW_SIMULATE_CRASH` (default `false`; accepts `true`/`false` case-insensitively).
+pub fn parse_allow_simulate_crash(raw: str) -> Result<bool, str> {
+    let s = raw.trim()
+    if s.is_empty() || s == "false" || s == "FALSE" || s == "False" {
+        return .Ok(false)
+    }
+    if s == "true" || s == "TRUE" || s == "True" {
+        return .Ok(true)
+    }
+    .Err("must be 'true' or 'false'")
+}
+
+priv fn load_run_row(run_id: str) -> Option<dagblood.store.RunRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
+}
+
+priv fn load_step_rows(run_id: str) -> Vec<dagblood.store.StepStateRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
+}
+
+/// Record a governance checkpoint via `dagblood.sg_bridge`.
+pub fn record_run_checkpoint(
+    run_id: str,
+    node_id: str,
+    branch: str,
+    now_ms: i64,
+) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    dagblood.sg_bridge.record_run_checkpoint(run_id, node_id, branch, now_ms)?
+}
+
+priv fn ensure_baseline_checkpoint(run_id: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    dagblood.sg_bridge.ensure_baseline_checkpoint(run_id, now_ms)?
+}
+
+priv fn has_active_step_or_claim(run_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let running_steps = sql"SELECT count(*) FROM step_states WHERE run_id = $run_id AND status IN (${"running"}, ${"claimed"})".scalar<i64>()?
+    if running_steps > 0 {
+        return true
+    }
+    let claimed_tasks = sql"SELECT count(*) FROM task_queue WHERE run_id = $run_id AND status = ${"claimed"}".scalar<i64>()?
+    claimed_tasks > 0
+}
+
+priv fn validate_target_input_schema(
+    target_def_json: str,
+    run_input_json: str,
+) -> Result<(), dagblood.errors.EngineError> {
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(target_def_json)
+    let .Some(parsed) = parsed_opt else { return .Ok(()) }
+    match parsed.get("input_schema") {
+        .Some(schema_v) if !(schema_v is .Null) => {
+            let schema_json = schema_v.to_json()
+            let data = if run_input_json.trim().is_empty() { "{}" } else { run_input_json }
+            match dagblood.json.validate_schema(schema_json, data) {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err(dagblood.errors.EngineError.conflict_code("migration_incompatible_state", "run input incompatible with target input_schema: $e"))
+            }
+        }
+        _ => .Ok(())
+    }
+}
+
+priv fn validate_step_compatibility(
+    steps: Vec<dagblood.store.StepStateRow>,
+    target_wf: dagblood.dag.WorkflowDef,
+) -> Result<(), dagblood.errors.EngineError> {
+    for st in steps {
+        if !st.dynamic_parent_id.is_empty() {
+            continue
+        }
+        let .Some(tdef) = target_wf.find_step(st.step_id) else {
+            return .Err(dagblood.errors.EngineError.conflict_code(
+                "migration_incompatible_state",
+                "persisted step '${st.step_id}' does not exist in target workflow revision",
+            ))
+        }
+        let target_kind = tdef.step_type.as_str()
+        if st.step_type != target_kind {
+            return .Err(dagblood.errors.EngineError.conflict_code(
+                "migration_incompatible_state",
+                "step '${st.step_id}' kind mismatch: persisted '${st.step_type}' vs target '$target_kind'",
+            ))
+        }
+        if st.status == "completed" && !tdef.output_schema_json.is_empty() {
+            let out = if st.output_json.trim().is_empty() { "{}" } else { st.output_json }
+            if dagblood.json.validate_schema(tdef.output_schema_json, out) is .Err(e) {
+                return .Err(dagblood.errors.EngineError.conflict_code(
+                    "migration_incompatible_state",
+                    "completed step '${st.step_id}' output incompatible with target output_schema: $e",
+                ))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Migrate a non-terminal run at a clean step boundary to a compatible pinned `target_def_hash`.
+pub fn migrate_run(
+    run_id: str,
+    target_def_hash: str,
+    actor: str,
+    now_ms: i64,
+) -> Result<MigrateResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let hash = target_def_hash.trim()
+    if hash.is_empty() {
+        return .Err(dagblood.errors.EngineError.bad_request("def_hash is required"))
+    }
+    let .Some(run) = load_run_row(run_id)? else {
+        return .Err(dagblood.errors.EngineError.not_found("run '$run_id' not found"))
+    }
+    if dagblood.engine.is_run_terminal(run.status) {
+        return .Err(dagblood.errors.EngineError.conflict_code("migration_terminal_run", "cannot migrate terminal run '$run_id' (${run.status})"))
+    }
+    let target_def_opt = sql"SELECT def_json FROM workflow_def_revisions WHERE def_hash = $hash".scalar_opt<str>()?
+    let .Some(target_def_json) = target_def_opt else {
+        return .Err(dagblood.errors.EngineError.not_found("workflow revision '$hash' not found"))
+    }
+    if has_active_step_or_claim(run_id)? {
+        return .Err(dagblood.errors.EngineError.conflict_code(
+            "migration_mid_step_refused",
+            "cannot migrate run '$run_id' while a step is running or claimed",
+        ))
+    }
+    let target_wf = try { dagblood.dag.parse_workflow_json(target_def_json)? } catch {
+        dagblood.json.JsonError { message } => {
+            return .Err(dagblood.errors.EngineError.unprocessable("corrupt target workflow revision: $message"))
+        }
+    }
+    if validate_target_input_schema(target_def_json, run.input_json) is .Err(e) {
+        return .Err(e)
+    }
+    let steps = load_step_rows(run_id)?
+    if validate_step_compatibility(steps, target_wf) is .Err(e) {
+        return .Err(e)
+    }
+
+    ensure_baseline_checkpoint(run_id, now_ms)?
+    let prev_hash = run.def_hash.clone()
+    let _ = sql"UPDATE runs SET def_hash = $hash, workflow_version = ${target_wf.version} WHERE id = $run_id".exec()?
+    let rev = record_run_checkpoint(run_id, hash, "migrate", now_ms)? ?? 0
+    let details = "{\"previous_def_hash\":${dagblood.json.quote(prev_hash)},\"def_hash\":${dagblood.json.quote(hash)},\"workflow_version\":${dagblood.json.quote(target_wf.version)},\"revision\":$rev}"
+    dagblood.store.append_event(run_id, "", "run.migrated", 0, 0, details, now_ms)?
+    dagblood.store.record_audit(actor, "governance.migrate", "run", run_id, details, now_ms)?
+    .Ok(MigrateResult {
+        run_id: run_id.clone(),
+        previous_def_hash: prev_hash,
+        def_hash: hash.clone(),
+        workflow_version: target_wf.version.clone(),
+        revision: rev,
+    })
+}
+
+/// Persistently pause a run so no new steps dispatch and no timers fire until resumed.
+/// Already-running fenced step completions continue to succeed without dispatching downstream steps.
+pub fn pause_run(
+    run_id: str,
+    actor: str,
+    now_ms: i64,
+) -> Result<PauseResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let .Some(run) = load_run_row(run_id)? else {
+        return .Err(dagblood.errors.EngineError.not_found("run '$run_id' not found"))
+    }
+    if dagblood.engine.is_run_terminal(run.status) {
+        return .Err(dagblood.errors.EngineError.conflict_code("pause_terminal_run", "cannot pause terminal run '$run_id' (${run.status})"))
+    }
+    ensure_baseline_checkpoint(run_id, now_ms)?
+    let _ = sql"UPDATE runs SET paused = 1, paused_at_ms = $now_ms WHERE id = $run_id".exec()?
+    let rev = record_run_checkpoint(run_id, "pause", "pause", now_ms)? ?? 0
+    let details = "{\"paused\":true,\"paused_at_ms\":$now_ms,\"revision\":$rev}"
+    dagblood.store.append_event(run_id, "", "run.paused", 0, 0, details, now_ms)?
+    dagblood.store.record_audit(actor, "governance.pause", "run", run_id, details, now_ms)?
+    .Ok(PauseResult {
+        run_id: run_id.clone(),
+        paused: true,
+        paused_at_ms: now_ms,
+        revision: rev,
+    })
+}
+
+/// Clear persistent pause on a run and immediately trigger `advance_run`.
+pub fn resume_run(
+    run_id: str,
+    actor: str,
+    now_ms: i64,
+) -> Result<PauseResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(run) = load_run_row(run_id)? else {
+        return .Err(dagblood.errors.EngineError.not_found("run '$run_id' not found"))
+    }
+    if dagblood.engine.is_run_terminal(run.status) {
+        return .Err(dagblood.errors.EngineError.conflict_code("resume_terminal_run", "cannot resume terminal run '$run_id' (${run.status})"))
+    }
+    ensure_baseline_checkpoint(run_id, now_ms)?
+    let _ = sql"UPDATE runs SET paused = 0, paused_at_ms = 0 WHERE id = $run_id".exec()?
+    let rev = record_run_checkpoint(run_id, "resume", "resume", now_ms)? ?? 0
+    let details = "{\"paused\":false,\"revision\":$rev}"
+    dagblood.store.append_event(run_id, "", "run.resumed", 0, 0, details, now_ms)?
+    dagblood.store.record_audit(actor, "governance.resume", "run", run_id, details, now_ms)?
+    dagblood.engine.advance_run(run_id, now_ms)?
+    .Ok(PauseResult {
+        run_id: run_id.clone(),
+        paused: false,
+        paused_at_ms: 0,
+        revision: rev,
+    })
+}
+
+priv fn apply_reverted_snapshot(
+    run_id: str,
+    snapshot_json: str,
+    fallback_def_hash: str,
+) -> str needs { sql.Db } fails { sql.Error } {
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(snapshot_json)
+    let .Some(parsed) = parsed_opt else { return fallback_def_hash.clone() }
+    let def_hash = parsed.str_or("def_hash", fallback_def_hash)
+    let output_json = parsed.str_or("output_json", "")
+    let any_open = false
+    if parsed.get("step_states") is .Some(.Arr(step_vals)) {
+        for sv in step_vals {
+            let sid = sv.str_or("step_id", "")
+            if sid.is_empty() { continue }
+            let st = sv.str_or("status", "pending")
+            let att = sv.i64_or("attempt", 0)
+            let it = sv.i64_or("iteration", 0)
+            let out = sv.str_or("output_json", "")
+            let err = sv.str_or("error_text", "")
+            let ckpt = sv.str_or("checkpoint_data", "")
+            if st != "completed" && st != "skipped" {
+                any_open = true
+                let _ = sql"UPDATE step_states SET status = $st, attempt = $att, iteration = $it, output_json = $out, error_text = $err, checkpoint_data = $ckpt, dispatch_nonce = ${""}, completed_at_ms = 0 WHERE run_id = $run_id AND step_id = $sid".exec()?
+            } else {
+                let _ = sql"UPDATE step_states SET status = $st, attempt = $att, iteration = $it, output_json = $out, error_text = $err, checkpoint_data = $ckpt WHERE run_id = $run_id AND step_id = $sid".exec()?
+            }
+        }
+    }
+    let wf_ver_opt = sql"SELECT version FROM workflow_def_revisions WHERE def_hash = $def_hash".scalar_opt<str>()?
+    let next_status = if any_open { "running" } else { "completed" }
+    match wf_ver_opt {
+        .Some(v) => {
+            let _ = sql"UPDATE runs SET def_hash = $def_hash, workflow_version = $v, output_json = $output_json, status = $next_status, error_text = ${""}, completed_at_ms = 0 WHERE id = $run_id".exec()?
+        }
+        .None => {
+            let _ = sql"UPDATE runs SET def_hash = $def_hash, output_json = $output_json, status = $next_status, error_text = ${""}, completed_at_ms = 0 WHERE id = $run_id".exec()?
+        }
+    }
+    let _ = sql"UPDATE task_queue SET status = ${"cancelled"} WHERE run_id = $run_id AND status IN (${"pending"}, ${"claimed"})".exec()?
+    let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND fired = 0".exec()?
+    def_hash
+}
+
+/// Non-destructively revert `run_id` to `target_revision` using `stategraph.revert_run_raw`.
+/// Appends a new head revision referencing `target_revision` while preserving ALL prior
+/// `sg_checkpoints` revisions and `events` history untouched.
+pub fn revert_run(
+    run_id: str,
+    target_revision: i64,
+    actor: str,
+    now_ms: i64,
+) -> Result<RevertRunResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let .Some(run) = load_run_row(run_id)? else {
+        return .Err(dagblood.errors.EngineError.not_found("run '$run_id' not found"))
+    }
+    if target_revision < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("revision must be >= 0"))
+    }
+    if has_active_step_or_claim(run_id)? {
+        return .Err(dagblood.errors.EngineError.conflict_code(
+            "revert_mid_step_refused",
+            "cannot revert run '$run_id' while a step is running or claimed",
+        ))
+    }
+    let sg_res = match dagblood.sg_bridge.revert_via_stategraph(run_id, target_revision, now_ms)? {
+        .Ok(r) => r
+        .Err(e) => {
+            return match e.kind {
+                .RunNotFound | .RevisionNotFound => .Err(dagblood.errors.EngineError.not_found(e.message))
+                _ => .Err(dagblood.errors.EngineError.conflict_code("revert_refused", e.message))
+            }
+        }
+    }
+    let applied_def = apply_reverted_snapshot(run_id, sg_res.checkpoint.state_json, run.def_hash)?
+    let details = "{\"previous_head_revision\":${sg_res.previous_head_revision},\"reverted_from_revision\":${sg_res.reverted_from_revision},\"new_revision\":${sg_res.active_revision},\"def_hash\":${dagblood.json.quote(applied_def)}}"
+    dagblood.store.append_event(run_id, "", "run.reverted", 0, 0, details, now_ms)?
+    dagblood.store.record_audit(actor, "governance.revert", "run", run_id, details, now_ms)?
+    .Ok(RevertRunResult {
+        run_id: run_id.clone(),
+        previous_head_revision: sg_res.previous_head_revision,
+        reverted_from_revision: sg_res.reverted_from_revision,
+        new_revision: sg_res.active_revision,
+        def_hash: applied_def,
+    })
+}
+
+priv fn resolve_claimed_step_for_fence(
+    run_id: str,
+    step_id: str,
+    claim_epoch: i64,
+    dispatch_nonce: str,
+) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if !step_id.trim().is_empty() {
+        return .Some(step_id.trim().clone())
+    }
+    sql"SELECT step_id FROM task_queue WHERE run_id = $run_id AND status = ${"claimed"} AND claim_epoch = $claim_epoch AND dispatch_nonce = $dispatch_nonce ORDER BY id DESC LIMIT 1".scalar_opt<str>()?
+}
+
+/// Env-gated, claim-fence-verified simulate-crash primitive.
+/// Disabled by default (`403 simulate_crash_disabled`, zero side effects).
+/// When enabled, validates `(claim_epoch, dispatch_nonce)` via `store.verify_claim_fence` (`409` on mismatch),
+/// then immediately reclaims the active task lease and rotates epoch+nonce to invalidate the old worker.
+pub fn simulate_crash(
+    run_id: str,
+    claim_epoch: i64,
+    dispatch_nonce: str,
+    step_id: str,
+    allow_flag: bool,
+    actor: str,
+    now_ms: i64,
+) -> Result<SimulateCrashResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let setting_val = dagblood.store.app_setting_get("dagblood_allow_simulate_crash", "false")?
+    let setting_allow = match parse_allow_simulate_crash(setting_val) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if !allow_flag && !setting_allow {
+        return .Err(dagblood.errors.EngineError.forbidden_code(
+            "simulate_crash_disabled",
+            "simulate-crash is disabled; set DAGBLOOD_ALLOW_SIMULATE_CRASH=true in dev/test only",
+        ))
+    }
+    let .Some(_) = load_run_row(run_id)? else {
+        return .Err(dagblood.errors.EngineError.not_found("run '$run_id' not found"))
+    }
+    if claim_epoch <= 0 || dispatch_nonce.is_empty() || dispatch_nonce.trim() != dispatch_nonce {
+        return .Err(dagblood.errors.EngineError.conflict_code(
+            "stale_fence",
+            "simulate-crash requires explicit current claim_epoch > 0 and non-empty dispatch_nonce",
+        ))
+    }
+    let .Some(target_step) = resolve_claimed_step_for_fence(run_id, step_id, claim_epoch, dispatch_nonce)? else {
+        return .Err(dagblood.errors.EngineError.conflict_code(
+            "stale_fence",
+            "no active claimed task matching claim_epoch and dispatch_nonce",
+        ))
+    }
+    let fence = match dagblood.store.verify_claim_fence(run_id, target_step, 0, .None, .Some(claim_epoch), dispatch_nonce)? {
+        .Ok(f) => f
+        .Err(e) => return .Err(dagblood.errors.EngineError.conflict_code("stale_fence", e.message))
+    }
+    let task_opt = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE id = ${fence.task_id}".query_opt<dagblood.store.TaskRow>()?
+    let .Some(task) = task_opt else {
+        return .Err(dagblood.errors.EngineError.conflict_code("stale_fence", "active task row missing"))
+    }
+    let next_epoch = fence.claim_epoch + 1
+    let new_nonce = dagblood.store.rotate_dispatch_nonce(fence.dispatch_nonce.clone(), next_epoch, fence.task_id)
+    let new_payload = dagblood.store.update_task_payload_fence(task.payload_json.clone(), new_nonce.clone(), next_epoch)
+    let reclaimed = sql"UPDATE task_queue SET status = ${"pending"}, claimed_by = ${""}, claimed_at_ms = 0, lease_expires_ms = 0, claim_epoch = $next_epoch, dispatch_nonce = $new_nonce, payload_json = $new_payload WHERE id = ${fence.task_id} AND status = ${"claimed"} AND claim_epoch = ${fence.claim_epoch}".exec()?
+    if reclaimed == 0 {
+        return .Err(dagblood.errors.EngineError.conflict_code("stale_fence", "claim fence changed concurrently"))
+    }
+    let _ = sql"UPDATE step_states SET dispatch_nonce = $new_nonce, claim_epoch = $next_epoch WHERE run_id = $run_id AND step_id = ${fence.step_id}".exec()?
+    let details = "{\"step_id\":${dagblood.json.quote(fence.step_id)},\"task_id\":${fence.task_id},\"previous_claim_epoch\":${fence.claim_epoch},\"new_claim_epoch\":$next_epoch}"
+    dagblood.store.append_event(run_id, fence.step_id, "run.crash_simulated", task.attempt, task.iteration, details, now_ms)?
+    dagblood.store.record_audit(actor, "governance.simulate_crash", "run", run_id, details, now_ms)?
+    .Ok(SimulateCrashResult {
+        run_id: run_id.clone(),
+        step_id: fence.step_id.clone(),
+        task_id: fence.task_id,
+        previous_claim_epoch: fence.claim_epoch,
+        new_claim_epoch: next_epoch,
+    })
+}

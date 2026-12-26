@@ -1,0 +1,371 @@
+namespace dagblood.tests
+
+layer StreamsLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+layer StreamsReadonlyCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            readonly: true,
+        }
+    }
+}
+
+layer StreamsBasicCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+            password: "secret",
+        }
+    }
+}
+
+layer StreamsDisabledCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn stream_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn stream_hdr_str(r: http.Response, name: str) -> str {
+    match r.header(name) {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+}
+
+priv fn stream_poll_task(poll_body: str) -> (i64, i64, str) {
+    let parsed = try { dagblood.json.parse(poll_body)? } catch { _ => .Null }
+    let task_val = parsed.get("task") ?? .Null
+    let qid = parsed.i64_or("queue_id", 0)
+    let nonce = task_val.str_or("dispatch_nonce", "")
+    let epoch = task_val.i64_or("claim_epoch", 0)
+    (qid, epoch, nonce)
+}
+
+priv fn stream_has_i64(xs: Vec<i64>, target: i64) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stream_collect_json_seqs(body: str, mut seen: Vec<i64>) -> i64 {
+    let parsed = try { dagblood.json.parse(body)? } catch { _ => .Null }
+    let next_seq = parsed.i64_or("next_seq", 0)
+    if parsed.get("events") is .Some(.Arr(items)) {
+        for item in items {
+            let seq = item.i64_or("seq", 0)
+            assert seq > 0
+            assert !stream_has_i64(seen, seq)
+            seen.push(seq)
+        }
+    }
+    next_seq
+}
+
+priv fn stream_collect_sse_seqs(body: str, mut seen: Vec<i64>) -> i64 {
+    let last_id: i64 = 0
+    for line in body.lines() {
+        if line.starts_with("id: ") {
+            let raw = line[4..line.len()].trim()
+            let id_v: i64 = try { std.num.parse_i64(raw)? } catch { _ => 0 }
+            assert id_v > 0
+            assert !stream_has_i64(seen, id_v)
+            seen.push(id_v)
+            last_id = id_v
+        }
+    }
+    last_id
+}
+
+priv fn stream_assert_strict_increasing(xs: Vec<i64>) {
+    let i: u64 = 1
+    while i < xs.len() {
+        assert xs[i] > xs[i - 1]
+        i += 1
+    }
+}
+
+priv fn stream_assert_lineage_and_console(
+    parent_id: str,
+    child_id: str,
+    secret_val: str,
+    worker_nonce: str,
+) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.App, http.Client, dagblood.console.RuntimeConfig } fails { sql.Error, datastar.DatastarError } {
+    let parent_seq = sql"SELECT coalesce(max(seq), 0) FROM events WHERE run_id = $parent_id".scalar<i64>()?
+    dagblood.streams.set_run_fork_lineage(child_id, parent_id, parent_seq)?
+    assert http.call(.Post, "/runs/$child_id/stream/append", "", "{\"idempotency_key\":\"child-1\",\"event_type\":\"stream.chunk\",\"payload\":{\"msg\":\"child-only\"}}").status == 201
+
+    let child_json_resp = http.call(.Get, "/runs/$child_id/stream?after_seq=0")
+    assert child_json_resp.status == 200
+    assert stream_hdr_str(child_json_resp, "X-Dagblood-Parent-Run") == parent_id
+    assert stream_hdr_str(child_json_resp, "X-Dagblood-Parent-Seq") == "$parent_seq"
+    let child_body = stream_body_str(child_json_resp)
+    assert child_body.contains("\"parent_run_id\":\"$parent_id\"")
+    assert child_body.contains("\"parent_seq\":$parent_seq")
+    assert child_body.contains("child-only")
+    assert !child_body.contains("op-one")
+    assert !child_body.contains("worker-one")
+
+    let child_sse_resp = http.call(.Get, "/runs/$child_id/stream?format=sse&after_seq=0")
+    assert child_sse_resp.status == 200
+    let child_sse = stream_body_str(child_sse_resp)
+    assert child_sse.contains(": parent_run_id=$parent_id parent_seq=$parent_seq")
+    assert child_sse.contains("child-only")
+    assert !child_sse.contains("op-one")
+
+    // Console run-detail Stream section + datastar.lint + zero nonces/tokens/secrets.
+    let con_resp = http.call(.Get, "/console/runs/$child_id")
+    assert con_resp.status == 200
+    let con_html = stream_body_str(con_resp)
+    assert con_html.contains("data-stream-resume-seq=")
+    assert con_html.contains("retained_min_seq=")
+    assert con_html.contains("parent_run_id=$parent_id")
+    assert con_html.contains("parent_seq=$parent_seq")
+    assert !con_html.contains(secret_val)
+    assert !con_html.contains(worker_nonce)
+    assert !con_html.contains("tok-must-scrub")
+
+    let lint_cfg = datastar.lint.LintConfig {
+        allowed_data_attrs: [
+            "data-rid",
+            "data-sid",
+            "data-tid",
+            "data-en",
+            "data-dag-json",
+            "data-step-states",
+            "data-stream-resume-seq",
+        ],
+    }
+    let fs = datastar.lint.lint_html(con_html, lint_cfg)
+    datastar.lint.assert_no_errors(fs)?
+    for f in fs {
+        assert f.code != "UNKNOWN_ATTR"
+    }
+
+    let live_body = stream_body_str(http.call(.Get, "/console/api/live"))
+    assert !live_body.contains(secret_val)
+    assert !live_body.contains(worker_nonce)
+    assert !live_body.contains("tok-must-scrub")
+}
+
+priv fn stream_assert_catchup_and_expiry(
+    run_id: str,
+    child_id: str,
+    epoch: i64,
+    nonce: str,
+    secret_val: str,
+) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.App, http.Client, dagblood.console.RuntimeConfig } fails { sql.Error, dagblood.json.JsonError, datastar.DatastarError } {
+    // v2-only gate rejects absent/v1 protocol_version with 400.
+    assert http.call(.Post, "/v1/tasks/${run_id}.s1/stream/append", "", "{\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"idempotency_key\":\"v1-no\",\"payload\":{\"x\":1}}").status == 400
+    assert http.call(.Post, "/v1/tasks/${run_id}.s1/stream/append", "", "{\"protocol_version\":\"v1\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"idempotency_key\":\"v1-no\",\"payload\":{\"x\":1}}").status == 400
+
+    // Append event 1 (operator JSON body key) + secret/nonce/approval_token scrub check.
+    let op1 = http.call(.Post, "/runs/$run_id/stream/append", "", "{\"idempotency_key\":\"op-k1\",\"event_type\":\"stream.chunk\",\"payload\":{\"msg\":\"op-one\",\"secret_copy\":\"$secret_val\",\"dispatch_nonce\":\"$nonce\",\"approval_token\":\"tok-must-scrub\"}}")
+    assert op1.status == 201
+    let op1_json = dagblood.json.parse(stream_body_str(op1))?
+    let seq1 = op1_json.i64_or("seq", 0)
+    assert seq1 > 0 && !op1_json.bool_or("duplicate", true)
+
+    // Duplicate idempotency_key returns 200 with same seq and NO second events row.
+    let ev_after_op1 = dagblood.store.count_table("events")?
+    let op1_dup = http.call(.Post, "/runs/$run_id/stream/append", "", "{\"idempotency_key\":\"op-k1\",\"event_type\":\"stream.chunk\",\"payload\":{\"msg\":\"dup\"}}")
+    assert op1_dup.status == 200
+    let op1_dup_json = dagblood.json.parse(stream_body_str(op1_dup))?
+    assert op1_dup_json.i64_or("seq", 0) == seq1
+    assert op1_dup_json.bool_or("duplicate", false)
+    assert dagblood.store.count_table("events")? == ev_after_op1
+
+    // Malformed cursor validation -> 400.
+    assert http.call(.Get, "/runs/$run_id/stream?after_seq=-1").status == 400
+    assert http.call(.Get, "/runs/$run_id/stream?after_seq=abc").status == 400
+    assert http.call(.Get, "/runs/$run_id/stream", "Last-Event-ID: bad\r\n", "").status == 400
+
+    // Disconnect/reconnect poll #1 via JSON ?after_seq=0.
+    let seen: Vec<i64> = []
+    let p1 = http.call(.Get, "/runs/$run_id/stream?after_seq=0")
+    assert p1.status == 200
+    let p1_body = stream_body_str(p1)
+    assert !p1_body.contains(secret_val)
+    assert !p1_body.contains(nonce)
+    assert !p1_body.contains("tok-must-scrub")
+    let cursor1 = stream_collect_json_seqs(p1_body, mut seen)
+    assert cursor1 == seq1
+
+    // Append event 2 (v2 fenced worker) + duplicate check.
+    let wk1 = http.call(.Post, "/v1/tasks/${run_id}.s1/stream/append", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"idempotency_key\":\"wk-k1\",\"event_type\":\"stream.delta\",\"payload\":{\"msg\":\"worker-one\"}}")
+    assert wk1.status == 201
+    let wk1_seq = dagblood.json.parse(stream_body_str(wk1))?.i64_or("seq", 0)
+    assert wk1_seq > seq1
+    let ev_after_wk1 = dagblood.store.count_table("events")?
+    let wk1_dup = http.call(.Post, "/v1/tasks/${run_id}.s1/stream/append", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"idempotency_key\":\"wk-k1\",\"payload\":{\"msg\":\"worker-dup\"}}")
+    assert wk1_dup.status == 200
+    assert dagblood.json.parse(stream_body_str(wk1_dup))?.i64_or("seq", 0) == wk1_seq
+    assert dagblood.store.count_table("events")? == ev_after_wk1
+
+    // Disconnect/reconnect poll #2 via Last-Event-ID + Accept: text/event-stream.
+    let p2 = http.call(.Get, "/runs/$run_id/stream", "Last-Event-ID: $cursor1\r\nAccept: text/event-stream\r\n", "")
+    assert p2.status == 200
+    assert stream_hdr_str(p2, "Content-Type").contains("text/event-stream")
+    let p2_body = stream_body_str(p2)
+    assert p2_body.contains("event: stream.delta")
+    assert p2_body.contains("worker-one")
+    let cursor2 = stream_collect_sse_seqs(p2_body, mut seen)
+    assert cursor2 == wk1_seq
+
+    // Append event 3 (operator Idempotency-Key header).
+    let op2 = http.call(.Post, "/runs/$run_id/stream/append", "Idempotency-Key: op-hdr-k2\r\n", "{\"event_type\":\"stream.done\",\"payload\":{\"msg\":\"op-two\"}}")
+    assert op2.status == 201
+    let op2_seq = dagblood.json.parse(stream_body_str(op2))?.i64_or("seq", 0)
+    assert op2_seq > wk1_seq
+
+    // Disconnect/reconnect poll #3 via ?after_seq precedence over stale Last-Event-ID.
+    let p3 = http.call(.Get, "/runs/$run_id/stream?after_seq=$cursor2", "Last-Event-ID: 0\r\n", "")
+    assert p3.status == 200
+    let cursor3 = stream_collect_json_seqs(stream_body_str(p3), mut seen)
+    assert cursor3 == op2_seq
+    stream_assert_strict_increasing(seen)
+    assert stream_has_i64(seen, seq1)
+    assert stream_has_i64(seen, wk1_seq)
+    assert stream_has_i64(seen, op2_seq)
+
+    // Expiry: advance retained_min_seq -> cursor < retained_min_seq returns 410 + stream.cursor_expired event.
+    dagblood.streams.set_run_retained_watermark(run_id, op2_seq)?
+    let exp_before = sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"stream.cursor_expired"}".scalar<i64>()?
+    let expired_resp = http.call(.Get, "/runs/$run_id/stream?after_seq=$cursor1")
+    assert expired_resp.status == 410
+    let exp_json = dagblood.json.parse(stream_body_str(expired_resp))?
+    assert exp_json.str_or("error", "") == "stream_cursor_expired"
+    assert exp_json.i64_or("retained_min_seq", 0) == op2_seq
+    assert exp_json.i64_or("requested_after_seq", -1) == cursor1
+    let exp_after = sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"stream.cursor_expired"}".scalar<i64>()?
+    assert exp_after == exp_before + 1
+    assert http.call(.Get, "/runs/$run_id/stream?after_seq=$op2_seq").status == 200
+
+    stream_assert_lineage_and_console(run_id, child_id, secret_val, nonce)?
+}
+
+test "stream_disconnect_reconnect_exactly_once" {
+    // readonly -> 403
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        sql.sqlite.Memory,
+        StreamsReadonlyCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"rosw\",\"steps\":[{\"id\":\"s1\",\"task\":\"s.ro\"}]}").status == 201
+        let rid = dagblood.json.parse(stream_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"rosw\"}")))?.str_or("id", "")
+        assert http.call(.Post, "/runs/$rid/stream/append", "", "{\"idempotency_key\":\"k-ro\",\"payload\":{\"c\":1}}").status == 403
+    }
+
+    // non-loopback disabled -> 503
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        sql.sqlite.Memory,
+        StreamsDisabledCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"dissw\",\"steps\":[{\"id\":\"s1\",\"task\":\"s.dis\"}]}").status == 201
+        let rid = dagblood.json.parse(stream_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"dissw\"}")))?.str_or("id", "")
+        assert http.call(.Post, "/runs/$rid/stream/append", "", "{\"idempotency_key\":\"k-dis\",\"payload\":{\"c\":1}}").status == 503
+    }
+
+    // basic auth without creds -> 401; valid creds -> 201
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        sql.sqlite.Memory,
+        StreamsBasicCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"basicsw\",\"steps\":[{\"id\":\"s1\",\"task\":\"s.bas\"}]}").status == 201
+        let rid = dagblood.json.parse(stream_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"basicsw\"}")))?.str_or("id", "")
+        let unauth = http.call(.Post, "/runs/$rid/stream/append", "", "{\"idempotency_key\":\"k-bas\",\"payload\":{\"c\":1}}")
+        assert unauth.status == 401
+        assert stream_hdr_str(unauth, "WWW-Authenticate").contains("Basic")
+        let authed = http.call(.Post, "/runs/$rid/stream/append", "Authorization: Basic b3A6c2VjcmV0\r\n", "{\"idempotency_key\":\"k-bas\",\"payload\":{\"c\":1}}")
+        assert authed.status == 201
+    }
+
+    // Full catch-up, idempotency, expiry, v2 fence, lineage, console, lint, and redaction.
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        sql.sqlite.Memory,
+        StreamsLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        let secret_val = "stream-super-secret-value-991"
+        assert http.call(.Post, "/v1/secrets", "", "{\"name\":\"stream/key\",\"value\":\"$secret_val\"}").status == 201
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"streamwf\",\"steps\":[{\"id\":\"s1\",\"task\":\"stream.gen\"}]}").status == 201
+        let run_id = dagblood.json.parse(stream_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"streamwf\",\"input\":{\"v\":1}}")))?.str_or("id", "")
+        let child_id = dagblood.json.parse(stream_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"streamwf\",\"input\":{\"v\":2}}")))?.str_or("id", "")
+
+        let poll = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-stream\",\"tasks\":[\"stream.gen\"],\"protocol_version\":\"v2\"}")
+        assert poll.status == 200
+        let (_qid, epoch, nonce) = stream_poll_task(stream_body_str(poll))
+        assert epoch > 0 && !nonce.is_empty()
+
+        stream_assert_catchup_and_expiry(run_id, child_id, epoch, nonce, secret_val)?
+    }
+}
