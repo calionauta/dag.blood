@@ -249,6 +249,26 @@ test "console basic and forward auth checks" {
     assert dagblood.console.check_auth(fwd_cfg, .None, .Some("alice")) is .Ok("alice")
 }
 
+priv fn console_lint_cfg(move allows: Vec<datastar.lint.LintAllow>) -> datastar.lint.LintConfig {
+    datastar.lint.LintConfig {
+        strict_pro: true,
+        allowed_data_attrs: [
+            "data-rid",
+            "data-sid",
+            "data-tok",
+            "data-tid",
+            "data-en",
+            "data-dag-json",
+            "data-step-states",
+        ],
+        forbidden_suppressions: [
+            "CROSSREF_ORPHAN_SELECTOR",
+            "FORM_SUBMIT_MISSING",
+        ],
+        allows: move allows,
+    }
+}
+
 test "console html and datastar sse pass datastar.lint with zero errors" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
@@ -258,17 +278,7 @@ test "console html and datastar sse pass datastar.lint with zero errors" {
         assert r_start.status == 201
         let run_id = dagblood.json.parse(resp_body_str(r_start))?.str_or("id", "")
 
-        let cfg = datastar.lint.LintConfig {
-            allowed_data_attrs: [
-                "data-rid",
-                "data-sid",
-                "data-tok",
-                "data-tid",
-                "data-en",
-                "data-dag-json",
-                "data-step-states",
-            ],
-        }
+        let cfg = console_lint_cfg([])
 
         let pages = [
             "/console/",
@@ -284,58 +294,58 @@ test "console html and datastar sse pass datastar.lint with zero errors" {
             let resp = http.call(.Get, path)
             assert resp.status == 200
             let fs = datastar.lint.lint_html(resp_body_str(resp), cfg)
-            datastar.lint.assert_no_errors(fs)?
+            datastar.lint.assert_clean(fs)?
         }
 
         let dash_html = resp_body_str(http.call(.Get, "/console/"))
 
         let ex_live = datastar.lint.lint_exchange(dash_html, resp_body_str(http.call(.Get, "/console/ds/live")), cfg)
-        datastar.lint.assert_no_errors(ex_live)?
+        datastar.lint.assert_clean(ex_live)?
 
         let ex_nav = datastar.lint.lint_exchange(
             dash_html,
             resp_body_str(http.call(.Get, "/console/workflows", "Datastar-Request: true\r\n", "")),
             cfg,
         )
-        datastar.lint.assert_no_errors(ex_nav)?
+        datastar.lint.assert_clean(ex_nav)?
 
         let ex_cron = datastar.lint.lint_exchange(
             dash_html,
             resp_body_str(http.call(.Post, "/console/ds/cron-preview", "Datastar-Request: true\r\n", "{\"trgCron\":\"*/5 * * * *\",\"trgTz\":\"UTC\"}")),
             cfg,
         )
-        datastar.lint.assert_no_errors(ex_cron)?
+        datastar.lint.assert_clean(ex_cron)?
 
         let ex_run = datastar.lint.lint_exchange(
             dash_html,
             resp_body_str(http.call(.Post, "/console/ds/run", "Datastar-Request: true\r\n", "{\"runWf\":\"apiwf\",\"runMode\":\"delay\",\"runDelay\":\"5s\",\"runInput\":\"{}\",\"runPriority\":0}")),
             cfg,
         )
-        datastar.lint.assert_no_errors(ex_run)?
+        datastar.lint.assert_clean(ex_run)?
 
-        let wf_cfg = datastar.lint.LintConfig {
-            allowed_data_attrs: [
-                "data-rid",
-                "data-sid",
-                "data-tok",
-                "data-tid",
-                "data-en",
-                "data-dag-json",
-                "data-step-states",
-            ],
-            allows: [
-                datastar.lint.LintAllow {
-                    code: "CLIENT_BOUND_SIGNAL_WRITTEN",
-                    reason: "auto-select newly registered workflow in Studio dropdowns",
-                },
-            ],
-        }
+        let wf_cfg = console_lint_cfg([
+            datastar.lint.LintAllow {
+                code: "CLIENT_BOUND_SIGNAL_WRITTEN",
+                target: "selectedWf",
+                reason: "auto-select newly registered workflow in DAG explorer",
+            },
+            datastar.lint.LintAllow {
+                code: "CLIENT_BOUND_SIGNAL_WRITTEN",
+                target: "runWf",
+                reason: "auto-select newly registered workflow in Run form",
+            },
+            datastar.lint.LintAllow {
+                code: "CLIENT_BOUND_SIGNAL_WRITTEN",
+                target: "trgWf",
+                reason: "auto-select newly registered workflow in Trigger form",
+            },
+        ])
         let ex_wf = datastar.lint.lint_exchange(
             dash_html,
             resp_body_str(http.call(.Post, "/console/ds/workflow", "Datastar-Request: true\r\n", "{\"wfJson\":\"{\\\"name\\\":\\\"lintwf\\\",\\\"steps\\\":[{\\\"id\\\":\\\"s1\\\",\\\"task\\\":\\\"t\\\"}]}\"}")),
             wf_cfg,
         )
-        datastar.lint.assert_no_errors(ex_wf)?
+        datastar.lint.assert_clean(ex_wf)?
     }
 }
 
