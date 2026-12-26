@@ -1,0 +1,12 @@
+namespace dagblood.text
+
+/// Append a UTF-8 scalar starting at `start` lossily and return the next byte index.
+pub fn push_utf8_sequence(mut out: std.text.Builder, bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let i = start + 1
+    while i < n && (bytes[i] & 0xc0u8) == 0x80u8 {
+        i += 1
+    }
+    out.push_utf8_lossy(bytes[start..i])
+    i
+}

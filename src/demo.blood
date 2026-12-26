@@ -54,7 +54,7 @@ pub fn run_demo() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails {
 
         // 3. Downstream run_terminal trigger
         let _ = dagblood.engine.register_workflow("{\"name\":\"audit-downstream\",\"steps\":[{\"id\":\"notify\",\"task\":\"notify.slack\"}]}", "demo", t0)?
-        let _ = dagblood.trigger.create_trigger(dagblood.trigger.CreateTriggerRequest {
+        let _ = dagblood.engine.create_trigger(dagblood.engine.CreateTriggerRequest {
             id: "on-ship",
             workflow_name: "audit-downstream",
             kind: "run_terminal",

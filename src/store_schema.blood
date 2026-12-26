@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS step_states (
     worker_group TEXT NOT NULL,
     worker_id TEXT NOT NULL,
     dispatch_nonce TEXT NOT NULL,
+    claim_epoch INTEGER NOT NULL DEFAULT 0,
     input_json TEXT NOT NULL,
     output_json TEXT NOT NULL,
     error_text TEXT NOT NULL,
@@ -96,6 +97,7 @@ CREATE TABLE IF NOT EXISTS task_queue (
     attempt INTEGER NOT NULL,
     iteration INTEGER NOT NULL,
     dispatch_nonce TEXT NOT NULL,
+    claim_epoch INTEGER NOT NULL DEFAULT 0,
     payload_json TEXT NOT NULL,
     status TEXT NOT NULL,
     claimed_by TEXT NOT NULL,
@@ -203,7 +205,8 @@ CREATE TABLE IF NOT EXISTS workers (
     tasks_json TEXT NOT NULL,
     last_heartbeat_ms INTEGER NOT NULL,
     active_tasks INTEGER NOT NULL,
-    status TEXT NOT NULL
+    status TEXT NOT NULL,
+    protocol_version TEXT NOT NULL DEFAULT 'v1'
 );
 
 CREATE TABLE IF NOT EXISTS leases (
@@ -285,4 +288,56 @@ CREATE TABLE IF NOT EXISTS sg_checkpoints (
 
 CREATE INDEX IF NOT EXISTS idx_sg_checkpoints_run_rev ON sg_checkpoints (run_id, revision);
 ")?
+    // Guarded upgrades for pre-existing databases (idempotent on fresh DBs too).
+    let _ = ensure_column("step_states", "claim_epoch", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_column("task_queue", "claim_epoch", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_column("workers", "protocol_version", "TEXT NOT NULL DEFAULT 'v1'")?
+    let _ = ensure_table("app_settings", "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+}
+
+/// Check whether a table exists through `sqlite_master`.
+pub fn table_exists(table: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let kind = "table"
+    let n = sql"SELECT count(*) FROM sqlite_master WHERE type = $kind AND name = $table".scalar<i64>()?
+    n > 0
+}
+
+@derive(sql.Row)
+priv struct PragmaColumnRow {
+    cid: i64,
+    name: str,
+    type: str,
+    notnull: i64,
+    dflt_value: Option<str>,
+    pk: i64,
+}
+
+/// Check whether a column exists through `PRAGMA table_info`.
+pub fn column_exists(table: str, column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = sql"PRAGMA table_info(${sql.unsafe_raw(table)})".query_as<PragmaColumnRow>()?
+    for row in rows {
+        if row.name == column {
+            return true
+        }
+    }
+    false
+}
+
+/// Create a table only when it is absent; returns true when DDL ran.
+pub fn ensure_table(table: str, create_sql: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if table_exists(table)? {
+        return false
+    }
+    let _ = sql.exec_script(create_sql)?
+    true
+}
+
+/// Add a column only when it is absent; unrelated SQL errors propagate.
+pub fn ensure_column(table: str, column: str, column_def: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if column_exists(table, column)? {
+        return false
+    }
+    let ddl = "ALTER TABLE ${table} ADD COLUMN ${column} ${column_def}"
+    let _ = sql.exec_script(ddl)?
+    true
 }

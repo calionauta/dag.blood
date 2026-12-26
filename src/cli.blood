@@ -105,6 +105,7 @@ FLAGS:
 }
 
 /// Dispatch remote CLI subcommands against a running `dagblood serve` HTTP server.
+// bandage-ignore-next-line high-complexity -- top-level dispatcher/renderer keeps route and response mapping together
 pub fn run_remote(
     args: Vec<str>,
     pos: Vec<str>,

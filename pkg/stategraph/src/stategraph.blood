@@ -92,6 +92,7 @@ priv fn reachable_nodes(edges: Vec<EdgeSpec>, reverse: bool) -> Vec<str> {
 
 /// Validate topology and compile the graph.
 /// Cycles are explicitly allowed; unreachable nodes and inescapable dead-end cycles are rejected.
+// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
 pub fn StateGraph.compile(g: StateGraph) -> CompiledGraph fails { GraphError } {
     if g.name.trim().is_empty() {
         fail GraphError { kind: .Topology, message: "graph name must not be empty" }

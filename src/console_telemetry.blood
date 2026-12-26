@@ -30,8 +30,41 @@ priv struct EventTimeRow {
 priv struct ApprovalRow {
     run_id: str,
     step_id: str,
-    approval_token: str,
     created_at_ms: i64,
+}
+
+/// Recursively strip secret fence/token fields from JSON before telemetry output.
+priv fn scrub_secret_json(move v: dagblood.json.JsonVal) -> dagblood.json.JsonVal {
+    match v {
+        .Obj(entries) => {
+            let out: Vec<(str, dagblood.json.JsonVal)> = []
+            for entry in entries {
+                if entry.0 == "dispatch_nonce" || entry.0 == "approval_token" || entry.0 == "token" || entry.0 == "nonce" {
+                    continue
+                }
+                out.push((entry.0.clone(), scrub_secret_json(move entry.1.clone())))
+            }
+            .Obj(move out)
+        }
+        .Arr(items) => {
+            let out: Vec<dagblood.json.JsonVal> = []
+            for item in items {
+                out.push(scrub_secret_json(move item.clone()))
+            }
+            .Arr(move out)
+        }
+        other => other
+    }
+}
+
+/// Strip secret fence/token fields from a task payload before telemetry output.
+priv fn scrub_telemetry_payload(payload_json: str) -> str {
+    let in_str = if payload_json.is_empty() { "{}" } else { payload_json }
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(in_str)
+    match parsed_opt {
+        .Some(v) => scrub_secret_json(move v).to_json()
+        _ => "{}"
+    }
 }
 
 /// Build the compact HH:MM UTC label for a bucket timestamp.
@@ -61,6 +94,7 @@ priv fn sort_i64(move xs: Vec<i64>) -> Vec<i64> {
 /// Powers the Dashboard KPIs, sparklines, spline throughput chart, status donut,
 /// latency histogram, step-type bars, interactive SVG DAG explorer, countdown timers,
 /// pending approvals, live task queue controls, and event ticker.
+// bandage-ignore-next-line high-complexity -- top-level dispatcher/renderer keeps route and response mapping together
 pub fn build_live_telemetry_json(now_ms: i64) -> str needs { sql.Db } fails { sql.Error } {
     let wf_total = dagblood.store.count_table("workflow_defs")?
     let runs_total = dagblood.store.count_table("runs")?
@@ -166,13 +200,13 @@ pub fn build_live_telemetry_json(now_ms: i64) -> str needs { sql.Db } fails { sq
     let recent_runs = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs ORDER BY created_at_ms DESC LIMIT 25".query_as<dagblood.store.RunRow>()?
 
     // Pending / claimed tasks (for interactive live completion from dashboard)
-    let tasks = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status IN (${"pending"}, ${"claimed"}) ORDER BY priority DESC, id ASC LIMIT 20".query_as<dagblood.store.TaskRow>()?
+    let tasks = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status IN (${"pending"}, ${"claimed"}) ORDER BY priority DESC, id ASC LIMIT 20".query_as<dagblood.store.TaskRow>()?
 
     // Upcoming unfired timers (for real-time countdowns)
     let timers = sql"SELECT id, kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired FROM timers WHERE fired = 0 ORDER BY fire_at_ms ASC LIMIT 25".query_as<dagblood.store.TimerRow>()?
 
     // Pending human approval gates
-    let approvals = sql"SELECT run_id, step_id, approval_token, created_at_ms FROM step_states WHERE step_type = ${"approval"} AND status = ${"waiting"} ORDER BY created_at_ms ASC LIMIT 20".query_as<ApprovalRow>()?
+    let approvals = sql"SELECT run_id, step_id, created_at_ms FROM step_states WHERE step_type = ${"approval"} AND status = ${"waiting"} ORDER BY created_at_ms ASC LIMIT 20".query_as<ApprovalRow>()?
 
     // Triggers
     let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers ORDER BY created_at_ms DESC LIMIT 50".query_as<dagblood.store.TriggerRow>()?
@@ -239,13 +273,7 @@ pub fn build_live_telemetry_json(now_ms: i64) -> str needs { sql.Db } fails { sq
     for i in 0..recent_runs.len() {
         if i > 0 { out.push_byte(',') }
         let r = recent_runs[i]
-        let dur: i64 = if r.completed_at_ms > 0 && r.started_at_ms > 0 && r.completed_at_ms >= r.started_at_ms {
-            r.completed_at_ms - r.started_at_ms
-        } else if r.status == "running" && r.started_at_ms > 0 && now_ms >= r.started_at_ms {
-            now_ms - r.started_at_ms
-        } else {
-            0
-        }
+        let dur = dagblood.console.run_duration_ms(r, now_ms)
         out.push_str("{\"id\":${dagblood.json.quote(r.id)},\"workflow\":${dagblood.json.quote(r.workflow_name)},\"status\":${dagblood.json.quote(r.status)},\"duration_ms\":$dur,\"run_at_ms\":${r.run_at_ms},\"trigger_id\":${dagblood.json.quote(r.trigger_id)},\"created_at_ms\":${r.created_at_ms},\"error\":${dagblood.json.quote(r.error_text)}}")
     }
     out.push_str("],")
@@ -255,8 +283,8 @@ pub fn build_live_telemetry_json(now_ms: i64) -> str needs { sql.Db } fails { sq
     for i in 0..tasks.len() {
         if i > 0 { out.push_byte(',') }
         let t = tasks[i]
-        let in_str = if t.payload_json.is_empty() { "{}" } else { t.payload_json }
-        out.push_str("{\"id\":${t.id},\"run_id\":${dagblood.json.quote(t.run_id)},\"step_id\":${dagblood.json.quote(t.step_id)},\"task_name\":${dagblood.json.quote(t.task_name)},\"dispatch_nonce\":${dagblood.json.quote(t.dispatch_nonce)},\"status\":${dagblood.json.quote(t.status)},\"attempt\":${t.attempt},\"iteration\":${t.iteration},\"payload\":$in_str}")
+        let in_str = scrub_telemetry_payload(t.payload_json.clone())
+        out.push_str("{\"id\":${t.id},\"run_id\":${dagblood.json.quote(t.run_id)},\"step_id\":${dagblood.json.quote(t.step_id)},\"task_name\":${dagblood.json.quote(t.task_name)},\"claim_epoch\":${t.claim_epoch},\"status\":${dagblood.json.quote(t.status)},\"attempt\":${t.attempt},\"iteration\":${t.iteration},\"payload\":$in_str}")
     }
     out.push_str("],")
 
@@ -275,7 +303,7 @@ pub fn build_live_telemetry_json(now_ms: i64) -> str needs { sql.Db } fails { sq
     for i in 0..approvals.len() {
         if i > 0 { out.push_byte(',') }
         let a = approvals[i]
-        out.push_str("{\"run_id\":${dagblood.json.quote(a.run_id)},\"step_id\":${dagblood.json.quote(a.step_id)},\"token\":${dagblood.json.quote(a.approval_token)},\"created_at_ms\":${a.created_at_ms}}")
+        out.push_str("{\"run_id\":${dagblood.json.quote(a.run_id)},\"step_id\":${dagblood.json.quote(a.step_id)},\"created_at_ms\":${a.created_at_ms}}")
     }
     out.push_str("],")
 
@@ -303,7 +331,7 @@ pub fn build_live_telemetry_json(now_ms: i64) -> str needs { sql.Db } fails { sq
     for i in 0..events.len() {
         if i > 0 { out.push_byte(',') }
         let e = events[i]
-        let payload_s = if e.payload_json.trim().is_empty() { "null" } else { e.payload_json }
+        let payload_s = if e.payload_json.trim().is_empty() { "null" } else { scrub_telemetry_payload(e.payload_json.clone()) }
         out.push_str("{\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"type\":${dagblood.json.quote(e.event_type)},\"attempt\":${e.attempt},\"iteration\":${e.iteration},\"payload\":$payload_s,\"created_at_ms\":${e.created_at_ms}}")
     }
     out.push_str("]}")

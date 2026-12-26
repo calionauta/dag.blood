@@ -1,0 +1,387 @@
+namespace dagblood.tests
+
+layer FenceLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn fence_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn fence_poll_task(poll_body: str) -> (i64, i64, str, str) {
+    let parsed = try { dagblood.json.parse(poll_body)? } catch { _ => .Null }
+    let task_val = parsed.get("task") ?? .Null
+    let qid = parsed.i64_or("queue_id", 0)
+    let nonce = task_val.str_or("dispatch_nonce", "")
+    let epoch = task_val.i64_or("claim_epoch", 0)
+    let tname = parsed.str_or("task_name", "")
+    (qid, epoch, nonce, tname)
+}
+
+test "fence_stale_worker_rejected_no_side_effects" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        sql.sqlite.Memory,
+        FenceLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+
+        let wf_json = "{\"name\":\"fencewf\",\"steps\":[{\"id\":\"s1\",\"task\":\"fence.echo\"}]}"
+        assert http.call(.Post, "/workflows", "", wf_json).status == 201
+        let r_start = http.call(.Post, "/runs", "", "{\"workflow\":\"fencewf\",\"input\":{\"v\":1}}")
+        assert r_start.status == 201
+        let run_id = dagblood.json.parse(fence_body_str(r_start))?.str_or("id", "")
+        assert !run_id.is_empty()
+
+        // First claim establishes epoch/nonce for w-old.
+        let poll1 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-old\",\"tasks\":[\"fence.echo\"],\"protocol_version\":\"v2\"}")
+        assert poll1.status == 200
+        let (qid, old_epoch, old_nonce, _t1) = fence_poll_task(fence_body_str(poll1))
+        assert qid > 0 && old_epoch > 0 && !old_nonce.is_empty()
+
+        // Expire lease and reclaim through engine_timers; pre-reclaim worker becomes stale.
+        let _ = sql"UPDATE task_queue SET lease_expires_ms = 1 WHERE id = $qid".exec()?
+        let reclaimed = dagblood.engine.tick_once(dagblood.store.now_ms() + 100)?
+        assert reclaimed >= 1
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/heartbeat", "", "{\"queue_id\":$qid,\"worker_id\":\"w-old\",\"claim_epoch\":$old_epoch,\"dispatch_nonce\":\"$old_nonce\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$old_epoch,\"dispatch_nonce\":\"$old_nonce\",\"output\":{\"stale\":true}}").status == 409
+
+        // Re-claim rotates epoch + nonce again.
+        let poll2 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-new\",\"tasks\":[\"fence.echo\"],\"protocol_version\":\"v2\"}")
+        assert poll2.status == 200
+        let (qid2, new_epoch, new_nonce, _t2) = fence_poll_task(fence_body_str(poll2))
+        assert qid2 == qid
+        assert new_epoch > old_epoch
+        assert new_nonce != old_nonce
+
+        let logs_base = dagblood.store.count_table("task_logs")?
+        let ev_base = dagblood.store.count_table("events")?
+        let st_base = sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"s1"}".scalar<str>()?
+        let st_out_base = sql"SELECT output_json FROM step_states WHERE run_id = $run_id AND step_id = ${"s1"}".scalar<str>()?
+        assert st_base == "running" && st_out_base == ""
+
+        // Stale fence on every resolve action and heartbeat/logs -> 409.
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$old_epoch,\"dispatch_nonce\":\"$old_nonce\",\"output\":{\"x\":1}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"fail\",\"claim_epoch\":$old_epoch,\"dispatch_nonce\":\"$old_nonce\",\"error\":\"stale\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"continue\",\"claim_epoch\":$old_epoch,\"dispatch_nonce\":\"$old_nonce\",\"output\":{}}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/heartbeat", "", "{\"queue_id\":$qid,\"worker_id\":\"w-old\",\"claim_epoch\":$old_epoch,\"dispatch_nonce\":\"$old_nonce\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/logs", "", "{\"line\":\"stale\",\"claim_epoch\":$old_epoch,\"dispatch_nonce\":\"$old_nonce\"}").status == 409
+
+        // Missing/empty/malformed epoch or nonce -> 409.
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$new_epoch}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"bad nonce!\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"dispatch_nonce\":\"$new_nonce\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":\"\",\"dispatch_nonce\":\"$new_nonce\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":\"abc\",\"dispatch_nonce\":\"$new_nonce\"}").status == 409
+        let stale_epoch = new_epoch - 1
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$stale_epoch,\"dispatch_nonce\":\"$new_nonce\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/heartbeat", "", "{\"queue_id\":$qid,\"worker_id\":\"w-other\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"$new_nonce\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/heartbeat", "", "{\"queue_id\":$qid,\"worker_id\":\"w-new\",\"dispatch_nonce\":\"$new_nonce\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/logs", "", "{\"line\":\"unfenced\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/logs", "", "{\"line\":\"bad\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"\"}").status == 409
+
+        // Zero side effects: no step change, no task_logs, no events.
+        assert dagblood.store.count_table("task_logs")? == logs_base
+        assert dagblood.store.count_table("events")? == ev_base
+        assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"s1"}".scalar<str>()? == st_base
+        assert sql"SELECT output_json FROM step_states WHERE run_id = $run_id AND step_id = ${"s1"}".scalar<str>()? == st_out_base
+
+        // Current claim fence succeeds for heartbeat, logs and complete.
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/heartbeat", "", "{\"queue_id\":$qid,\"worker_id\":\"w-new\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"$new_nonce\"}").status == 200
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/logs", "", "{\"line\":\"ok\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"$new_nonce\"}").status == 200
+        assert dagblood.store.count_table("task_logs")? == logs_base + 1
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"$new_nonce\",\"output\":{\"ok\":true}}").status == 200
+        assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"s1"}".scalar<str>()? == "completed"
+
+        // Completed/pruned claim rejects every further write with zero side effects.
+        let logs_done = dagblood.store.count_table("task_logs")?
+        let ev_done = dagblood.store.count_table("events")?
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/heartbeat", "", "{\"queue_id\":$qid,\"worker_id\":\"w-new\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"$new_nonce\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/logs", "", "{\"line\":\"late\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"$new_nonce\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$new_epoch,\"dispatch_nonce\":\"$new_nonce\"}").status == 409
+        assert dagblood.store.count_table("task_logs")? == logs_done
+        assert dagblood.store.count_table("events")? == ev_done
+
+        // Pruned claim row -> 409 without side effects.
+        let r_start2 = http.call(.Post, "/runs", "", "{\"workflow\":\"fencewf\",\"input\":{\"v\":2}}")
+        assert r_start2.status == 201
+        let run2 = dagblood.json.parse(fence_body_str(r_start2))?.str_or("id", "")
+        let poll3 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-prune\",\"tasks\":[\"fence.echo\"],\"protocol_version\":\"v2\"}")
+        assert poll3.status == 200
+        let (qid3, ep3, nonce3, _t3) = fence_poll_task(fence_body_str(poll3))
+        assert qid3 > 0 && ep3 > 0 && !nonce3.is_empty()
+        let _ = sql"DELETE FROM task_queue WHERE id = $qid3".exec()?
+        let logs_p = dagblood.store.count_table("task_logs")?
+        let ev_p = dagblood.store.count_table("events")?
+        assert http.call(.Post, "/v1/tasks/${run2}.s1/heartbeat", "", "{\"queue_id\":$qid3,\"worker_id\":\"w-prune\",\"claim_epoch\":$ep3,\"dispatch_nonce\":\"$nonce3\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run2}.s1/logs", "", "{\"line\":\"pruned\",\"claim_epoch\":$ep3,\"dispatch_nonce\":\"$nonce3\"}").status == 409
+        assert http.call(.Post, "/v1/tasks/${run2}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$ep3,\"dispatch_nonce\":\"$nonce3\"}").status == 409
+        assert dagblood.store.count_table("task_logs")? == logs_p
+        assert dagblood.store.count_table("events")? == ev_p
+        // Ordered extension point: T6 effects, T7 stream append, T9 workspace and T11 usage stale-write rows are appended here.
+    }
+}
+
+test "fence_v1_v2_compat_and_unknown_version" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        sql.sqlite.Memory,
+        FenceLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+
+        // Protocol version register: absent/empty = v1, v2 stored, unknown/malformed -> typed 400.
+        assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w-abs\",\"tasks\":[\"t\"]}").status == 200
+        assert sql"SELECT protocol_version FROM workers WHERE worker_id = ${"w-abs"}".scalar<str>()? == "v1"
+        assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w-empty\",\"protocol_version\":\"\"}").status == 200
+        assert sql"SELECT protocol_version FROM workers WHERE worker_id = ${"w-empty"}".scalar<str>()? == "v1"
+        assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w-v2-reg\",\"protocol_version\":\"v2\"}").status == 200
+        assert sql"SELECT protocol_version FROM workers WHERE worker_id = ${"w-v2-reg"}".scalar<str>()? == "v2"
+        let bad_reg = http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w-bad\",\"protocol_version\":\"v3\"}")
+        assert bad_reg.status == 400
+        assert fence_body_str(bad_reg).contains("bad_request")
+        assert fence_body_str(bad_reg).contains("protocol_version")
+        assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w-bad2\",\"protocol_version\":2}").status == 400
+        assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w-bad3\",\"protocol_version\":\"V2\"}").status == 400
+        assert http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-bad-poll\",\"protocol_version\":\"v9\"}").status == 400
+        assert http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-bad-poll\",\"protocol_version\":true}").status == 400
+
+        // v2-only endpoint guard rejects absent/v1 versions with typed 400.
+        let g_absent = dagblood.store.require_protocol_v2(dagblood.json.parse("{}")?)
+        assert g_absent is .Err(_)
+        match g_absent {
+            .Err(e) => {
+                assert e.status == 400
+                assert e.code == "bad_request"
+                assert e.message.contains("v2")
+            }
+            .Ok(_) => assert false
+        }
+        let g_v1 = dagblood.store.require_protocol_v2(dagblood.json.parse("{\"protocol_version\":\"v1\"}")?)
+        assert g_v1 is .Err(_)
+        assert dagblood.store.require_protocol_v2(dagblood.json.parse("{\"protocol_version\":\"v2\"}")?) is .Ok("v2")
+
+        // v1 worker completes poll/continue/heartbeat/logs/resolve when every write carries the fence.
+        let wf_json = "{\"name\":\"compatwf\",\"steps\":[{\"id\":\"s1\",\"task\":\"compat.echo\"},{\"id\":\"s2\",\"task\":\"compat.loop\",\"type\":\"agent_loop\",\"depends_on\":[\"s1\"],\"config\":{\"max_iterations\":2}}]}"
+        assert http.call(.Post, "/workflows", "", wf_json).status == 201
+        let r_start = http.call(.Post, "/runs", "", "{\"workflow\":\"compatwf\",\"input\":{\"v\":1}}")
+        assert r_start.status == 201
+        let run_id = dagblood.json.parse(fence_body_str(r_start))?.str_or("id", "")
+        let poll1 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-v1\",\"tasks\":[\"compat.echo\",\"compat.loop\"]}")
+        assert poll1.status == 200
+        let (qid1, ep1, nonce1, tname1) = fence_poll_task(fence_body_str(poll1))
+        assert tname1 == "compat.echo" && ep1 > 0 && !nonce1.is_empty()
+
+        let logs_before = dagblood.store.count_table("task_logs")?
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/logs", "", "{\"line\":\"unfenced v1\"}").status == 409
+        assert dagblood.store.count_table("task_logs")? == logs_before
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/heartbeat", "", "{\"queue_id\":$qid1,\"worker_id\":\"w-v1\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\"}").status == 200
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/logs", "", "{\"line\":\"v1 ok\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\"}").status == 200
+        assert dagblood.store.count_table("task_logs")? == logs_before + 1
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"output\":{\"done\":true}}").status == 200
+
+        // agent_loop continue via v1 fence then complete next iteration.
+        let poll2 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-v1\",\"tasks\":[\"compat.echo\",\"compat.loop\"]}")
+        assert poll2.status == 200
+        let (qid2, ep2, nonce2, tname2) = fence_poll_task(fence_body_str(poll2))
+        assert tname2 == "compat.loop" && ep2 > 0 && !nonce2.is_empty()
+        assert http.call(.Post, "/v1/tasks/${run_id}.s2/heartbeat", "", "{\"queue_id\":$qid2,\"worker_id\":\"w-v1\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\"}").status == 200
+        assert http.call(.Post, "/v1/tasks/${run_id}.s2/logs", "", "{\"line\":\"loop 1\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\"}").status == 200
+        assert http.call(.Post, "/v1/tasks/${run_id}.s2/resolve", "", "{\"action\":\"continue\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\",\"output\":{\"step\":1},\"state\":\"ckpt-1\",\"delay_ms\":0,\"wait_input\":false}").status == 200
+        let poll3 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-v1\",\"tasks\":[\"compat.echo\",\"compat.loop\"]}")
+        assert poll3.status == 200
+        let (_qid3, ep3, nonce3, tname3) = fence_poll_task(fence_body_str(poll3))
+        assert tname3 == "compat.loop" && ep3 > ep2 && !nonce3.is_empty()
+        assert http.call(.Post, "/v1/tasks/${run_id}.s2/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$ep3,\"dispatch_nonce\":\"$nonce3\",\"output\":{\"step\":2}}").status == 200
+
+        // v2 poll succeeds and is stored on workers; leave it claimed for console/telemetry checks.
+        let r_v2 = http.call(.Post, "/runs", "", "{\"workflow\":\"compatwf\",\"input\":{\"v\":2}}")
+        assert r_v2.status == 201
+        let run_v2 = dagblood.json.parse(fence_body_str(r_v2))?.str_or("id", "")
+        let poll_v2 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-v2\",\"tasks\":[\"compat.echo\",\"compat.loop\"],\"protocol_version\":\"v2\"}")
+        assert poll_v2.status == 200
+        let (_qid_v2, _ep_v2, v2_nonce, _tn_v2) = fence_poll_task(fence_body_str(poll_v2))
+        assert !v2_nonce.is_empty()
+        assert sql"SELECT protocol_version FROM workers WHERE worker_id = ${"w-v2"}".scalar<str>()? == "v2"
+
+        // Pending approval for telemetry scrub + operator control checks.
+        let appr_wf = "{\"name\":\"approvalwf\",\"steps\":[{\"id\":\"gate\",\"type\":\"approval\"}]}"
+        assert http.call(.Post, "/workflows", "", appr_wf).status == 201
+        let r_appr = http.call(.Post, "/runs", "", "{\"workflow\":\"approvalwf\",\"input\":{}}")
+        assert r_appr.status == 201
+        let appr_run = dagblood.json.parse(fence_body_str(r_appr))?.str_or("id", "")
+        let appr_tok = dagblood.store.approval_token_for_step(appr_run.clone(), "gate".clone())?
+        assert !appr_tok.is_empty()
+
+        // Console telemetry JSON and live SSE expose no dispatch_nonce or approval_token.
+        let live_r = http.call(.Get, "/console/api/live")
+        assert live_r.status == 200
+        let live_body = fence_body_str(live_r)
+        assert live_body.contains("\"pending_tasks\"")
+        assert live_body.contains("\"pending_approvals\"")
+        assert !live_body.contains("dispatch_nonce")
+        assert !live_body.contains("approval_token")
+        assert !live_body.contains(v2_nonce)
+        assert !live_body.contains(appr_tok)
+        let ds_live = http.call(.Get, "/console/ds/live")
+        assert ds_live.status == 200
+        let ds_body = fence_body_str(ds_live)
+        assert !ds_body.contains("dispatch_nonce")
+        assert !ds_body.contains("approval_token")
+        assert !ds_body.contains(v2_nonce)
+        assert !ds_body.contains(appr_tok)
+
+        // Authenticated operator approval control works without exposing the token.
+        let ds_approve = http.call(.Post, "/console/ds/approval", "Datastar-Request: true\r\n", "{\"run_id\":\"$appr_run\",\"step_id\":\"gate\",\"action\":\"approve\"}")
+        assert ds_approve.status == 200
+        assert sql"SELECT status FROM step_states WHERE run_id = $appr_run AND step_id = ${"gate"}".scalar<str>()? == "completed"
+
+        // Console workers shows protocol version + fence state, never nonce/token values.
+        let workers_r = http.call(.Get, "/console/workers")
+        assert workers_r.status == 200
+        let workers_body = fence_body_str(workers_r)
+        assert workers_body.contains("Protocol")
+        assert workers_body.contains("Fence")
+        assert workers_body.contains("v2")
+        assert workers_body.contains("epoch")
+        assert !workers_body.contains("dispatch_nonce")
+        assert !workers_body.contains(v2_nonce)
+        assert !workers_body.contains(appr_tok)
+    }
+}
+
+test "schema_migrate_existing_db_adds_columns_idempotently" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("fence-schema")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "old.db")?
+
+        // Old-schema DB without new columns or app_settings table, with existing rows.
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+            sql.exec_script("
+CREATE TABLE workers (
+    worker_id TEXT PRIMARY KEY,
+    groups_json TEXT NOT NULL,
+    tasks_json TEXT NOT NULL,
+    last_heartbeat_ms INTEGER NOT NULL,
+    active_tasks INTEGER NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE TABLE step_states (
+    run_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    dispatch_nonce TEXT NOT NULL,
+    status TEXT NOT NULL,
+    PRIMARY KEY (run_id, step_id)
+);
+CREATE TABLE task_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    dispatch_nonce TEXT NOT NULL,
+    status TEXT NOT NULL,
+    visible_at_ms INTEGER NOT NULL,
+    priority INTEGER NOT NULL
+);
+INSERT INTO workers (worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status) VALUES ('w-old', '[]', '[]', 123, 0, 'online');
+INSERT INTO step_states (run_id, step_id, dispatch_nonce, status) VALUES ('run-old', 's-old', 'nonce-old', 'running');
+INSERT INTO task_queue (id, run_id, step_id, dispatch_nonce, status, visible_at_ms, priority) VALUES (1, 'run-old', 's-old', 'nonce-old', 'pending', 0, 0);
+")?
+        }
+
+        // DB 0600 helper tightens existing DB file mode to 0600.
+        let p = std.path.OsPath.from_str(db_path.clone())
+        let fd = std.sys.Fs.open_mode_os(p, .ReadWrite, 0o644u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o644u32)?
+        assert (std.sys.Fs.stat(db_path.clone())?.mode & 0o777u16) == 0o644u16
+        dagblood.store.ensure_db_file_mode(db_path.clone())?
+        assert (std.sys.Fs.stat(db_path.clone())?.mode & 0o777u16) == 0o600u16
+
+        // Missing DB path is pre-created with mode 0600 before sqlite.Open.
+        let fresh_db = std.r#test.TempDir.join(dir, "fresh-mode.db")?
+        dagblood.store.ensure_db_file_mode(fresh_db.clone())?
+        assert std.sys.Fs.exists(fresh_db.clone())?
+        assert (std.sys.Fs.stat(fresh_db.clone())?.mode & 0o777u16) == 0o600u16
+
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+            dagblood.store.migrate()?
+            assert dagblood.store.column_exists("workers", "protocol_version")?
+            assert dagblood.store.column_exists("step_states", "claim_epoch")?
+            assert dagblood.store.column_exists("task_queue", "claim_epoch")?
+            assert dagblood.store.table_exists("app_settings")?
+            assert sql"SELECT protocol_version FROM workers WHERE worker_id = ${"w-old"}".scalar<str>()? == "v1"
+            assert sql"SELECT claim_epoch FROM step_states WHERE run_id = ${"run-old"} AND step_id = ${"s-old"}".scalar<i64>()? == 0
+            assert sql"SELECT claim_epoch FROM task_queue WHERE id = 1".scalar<i64>()? == 0
+            assert sql"SELECT dispatch_nonce FROM task_queue WHERE id = 1".scalar<str>()? == "nonce-old"
+
+            let workers_n = sql"SELECT count(*) FROM workers".scalar<i64>()?
+            let steps_n = sql"SELECT count(*) FROM step_states".scalar<i64>()?
+            let tasks_n = sql"SELECT count(*) FROM task_queue".scalar<i64>()?
+            let _app = sql"SELECT count(*) FROM app_settings".scalar<i64>()?
+
+            // Second migrate is a no-op.
+            dagblood.store.migrate()?
+            assert !dagblood.store.ensure_column("step_states", "claim_epoch", "INTEGER NOT NULL DEFAULT 0")?
+            assert sql"SELECT count(*) FROM workers".scalar<i64>()? == workers_n
+            assert sql"SELECT count(*) FROM step_states".scalar<i64>()? == steps_n
+            assert sql"SELECT count(*) FROM task_queue".scalar<i64>()? == tasks_n
+            assert sql"SELECT count(*) FROM app_settings".scalar<i64>()? == 0
+
+            // App settings get/put defaults work after guarded table creation.
+            assert dagblood.store.app_setting_get("env", "development")? == "development"
+            dagblood.store.app_setting_put("env", "staging")?
+            assert dagblood.store.app_setting_get("env", "development")? == "staging"
+
+            // Unrelated SQL errors propagate (not swallowed).
+            let failed = try {
+                let _ = dagblood.store.ensure_column("no_such_table", "x", "TEXT")?
+                false
+            } catch { _ => true }
+            assert failed
+        }
+
+        // Fresh DB migration remains correct.
+        provide { sql.sqlite.Memory } {
+            dagblood.store.migrate()?
+            assert dagblood.store.column_exists("workers", "protocol_version")?
+            assert dagblood.store.column_exists("step_states", "claim_epoch")?
+            assert dagblood.store.column_exists("task_queue", "claim_epoch")?
+            assert dagblood.store.table_exists("app_settings")?
+            dagblood.store.upsert_worker("w-fresh", "[]", "[]", 0, 1)?
+            assert sql"SELECT protocol_version FROM workers WHERE worker_id = ${"w-fresh"}".scalar<str>()? == "v1"
+        }
+    }
+}

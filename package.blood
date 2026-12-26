@@ -5,14 +5,11 @@ Package {
     deps: [
         Dep { name: "graph", source: .Blood }
         Dep { name: "metrics", source: .Blood }
-        Dep { name: "ratelimit", source: .Blood }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "datastar", source: .Git { url: "https://github.com/calionauta/datastar.blood.git", tag: "v0.2.0" } }
-        Dep { name: "stategraph", source: .Path { path: "pkg/stategraph" }, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [
         Grant { via: ["http", "tls"], caps: [.Fs] }

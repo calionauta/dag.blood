@@ -1,4 +1,4 @@
-namespace dagblood.trigger
+namespace dagblood.engine
 
 pub const MAX_TRIGGER_DEPTH: i64 = 10
 
@@ -29,51 +29,51 @@ pub fn create_trigger(
     req: CreateTriggerRequest,
     actor: str,
     now_ms: i64,
-) -> Result<dagblood.store.TriggerRow, dagblood.engine.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+) -> Result<dagblood.store.TriggerRow, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let wf = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs WHERE name = ${req.workflow_name}".query_opt<dagblood.store.WorkflowRow>()?
     if wf is .None {
-        return .Err(dagblood.engine.EngineError.not_found("workflow '${req.workflow_name}' not found"))
+        return .Err(dagblood.errors.EngineError.not_found("workflow '${req.workflow_name}' not found"))
     }
     let kind = req.kind.trim()
     if kind != "cron" && kind != "webhook" && kind != "subject" && kind != "http" && kind != "run_terminal" {
-        return .Err(dagblood.engine.EngineError.bad_request("unknown trigger kind '$kind'"))
+        return .Err(dagblood.errors.EngineError.bad_request("unknown trigger kind '$kind'"))
     }
     let cfg_val = try { dagblood.json.parse(req.config_json)? } catch {
-        dagblood.json.JsonError { message } => return .Err(dagblood.engine.EngineError.bad_request("invalid config_json: $message"))
+        dagblood.json.JsonError { message } => return .Err(dagblood.errors.EngineError.bad_request("invalid config_json: $message"))
     }
     // Kind-specific validation
     match kind {
         "cron" => {
             let expr = cfg_val.str_or("cron", cfg_val.str_or("expr", cfg_val.str_or("schedule", "")))
             if expr.is_empty() {
-                return .Err(dagblood.engine.EngineError.bad_request("cron trigger requires 'cron' expression"))
+                return .Err(dagblood.errors.EngineError.bad_request("cron trigger requires 'cron' expression"))
             }
             if dagblood.cron.validate_expr(expr) is .Err(e) {
-                return .Err(dagblood.engine.EngineError.bad_request(e))
+                return .Err(dagblood.errors.EngineError.bad_request(e))
             }
         }
         "webhook" => {
             let path = normalize_path(cfg_val.str_or("path", ""))
             if path.is_empty() {
-                return .Err(dagblood.engine.EngineError.bad_request("webhook trigger requires 'path'"))
+                return .Err(dagblood.errors.EngineError.bad_request("webhook trigger requires 'path'"))
             }
         }
         "subject" => {
             let subj = cfg_val.str_or("subject", cfg_val.str_or("filter", ""))
             if !dagblood.subject.is_valid_pattern(subj) {
-                return .Err(dagblood.engine.EngineError.bad_request("subject trigger has invalid pattern '$subj'"))
+                return .Err(dagblood.errors.EngineError.bad_request("subject trigger has invalid pattern '$subj'"))
             }
         }
         "http" => {
             let path = normalize_path(cfg_val.str_or("path", ""))
             if path.is_empty() {
-                return .Err(dagblood.engine.EngineError.bad_request("http trigger requires 'path'"))
+                return .Err(dagblood.errors.EngineError.bad_request("http trigger requires 'path'"))
             }
         }
         "run_terminal" => {
             let src = cfg_val.str_or("source_workflow", cfg_val.str_or("workflow", ""))
             if src.is_empty() {
-                return .Err(dagblood.engine.EngineError.bad_request("run_terminal trigger requires 'source_workflow'"))
+                return .Err(dagblood.errors.EngineError.bad_request("run_terminal trigger requires 'source_workflow'"))
             }
         }
         _ => ()
@@ -81,7 +81,7 @@ pub fn create_trigger(
 
     let next_fire = match compute_initial_next_fire(kind, req.config_json, now_ms) {
         .Ok(n) => n
-        .Err(e) => return .Err(dagblood.engine.EngineError.bad_request(e))
+        .Err(e) => return .Err(dagblood.errors.EngineError.bad_request(e))
     }
     let id = if req.id.trim().is_empty() { dagblood.store.gen_id("trg") } else { req.id.trim().clone() }
     let enabled_i: i64 = if req.enabled { 1 } else { 0 }
@@ -124,10 +124,10 @@ pub fn set_trigger_enabled(
     enabled: bool,
     actor: str,
     now_ms: i64,
-) -> Result<(), dagblood.engine.EngineError> needs { sql.Db } fails { sql.Error } {
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
     let row_opt = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE id = $id".query_opt<dagblood.store.TriggerRow>()?
     let .Some(row) = row_opt else {
-        return .Err(dagblood.engine.EngineError.not_found("trigger '$id' not found"))
+        return .Err(dagblood.errors.EngineError.not_found("trigger '$id' not found"))
     }
     let val: i64 = if enabled { 1 } else { 0 }
     let next_fire = if enabled && row.kind == "cron" {
@@ -148,10 +148,10 @@ pub fn delete_trigger(
     id: str,
     actor: str,
     now_ms: i64,
-) -> Result<(), dagblood.engine.EngineError> needs { sql.Db } fails { sql.Error } {
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
     let n = sql"DELETE FROM triggers WHERE id = $id".exec()?
     if n == 0 {
-        return .Err(dagblood.engine.EngineError.not_found("trigger '$id' not found"))
+        return .Err(dagblood.errors.EngineError.not_found("trigger '$id' not found"))
     }
     dagblood.store.record_audit(actor, "trigger.delete", "trigger", id, "{}", now_ms)?
     .Ok(())
@@ -173,10 +173,10 @@ pub fn fire_trigger_manual(
     payload_json: str,
     actor: str,
     now_ms: i64,
-) -> Result<dagblood.store.RunRow, dagblood.engine.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+) -> Result<dagblood.store.RunRow, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let row_opt = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE id = $id".query_opt<dagblood.store.TriggerRow>()?
     let .Some(row) = row_opt else {
-        return .Err(dagblood.engine.EngineError.not_found("trigger '$id' not found"))
+        return .Err(dagblood.errors.EngineError.not_found("trigger '$id' not found"))
     }
     let body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
     let res = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
@@ -212,7 +212,7 @@ pub fn fire_webhook(
     path: str,
     payload_json: str,
     now_ms: i64,
-) -> Result<Vec<str>, dagblood.engine.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+) -> Result<Vec<str>, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let target = normalize_path(path)
     let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"webhook"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
     let started: Vec<str> = []
@@ -243,9 +243,9 @@ pub fn publish_subject_event(
     subject: str,
     payload_json: str,
     now_ms: i64,
-) -> Result<Vec<str>, dagblood.engine.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+) -> Result<Vec<str>, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     if !dagblood.subject.is_valid_subject(subject) {
-        return .Err(dagblood.engine.EngineError.bad_request("invalid subject '$subject'"))
+        return .Err(dagblood.errors.EngineError.bad_request("invalid subject '$subject'"))
     }
     let body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
     let _ = sql"INSERT INTO subject_events (subject, payload_json, created_at_ms) VALUES ($subject, $body, $now_ms)".exec()?

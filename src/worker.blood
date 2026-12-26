@@ -2,14 +2,13 @@ namespace dagblood.worker
 
 /// Context delivered to a worker task handler (mirrors `worker.TaskContext` in dagnats).
 pub struct TaskContext {
-    pub task_queue_id: i64,
-    pub task_id: str,
     pub run_id: str,
     pub step_id: str,
     pub workflow_name: str,
     pub attempt: i64,
     pub iteration: i64,
     pub dispatch_nonce: str,
+    pub claim_epoch: i64,
     pub input_json: str,
     pub metadata_json: str,
     pub checkpoint_data: str,
@@ -59,14 +58,13 @@ pub fn task_context_from_row(row: dagblood.store.TaskRow) -> TaskContext {
     let agent_loop = parsed.bool_or("agent_loop", false)
     let state_max_bytes = parsed.i64_or("state_max_bytes", dagblood.dag.LOOP_STATE_MAX_BYTES_DEFAULT.to_i64()).to_u64()
     TaskContext {
-        task_queue_id: row.id,
-        task_id: "${row.run_id}.${row.step_id}",
         run_id: row.run_id.clone(),
         step_id: row.step_id.clone(),
         workflow_name,
         attempt: row.attempt,
         iteration: row.iteration,
         dispatch_nonce: row.dispatch_nonce.clone(),
+        claim_epoch: row.claim_epoch,
         input_json,
         metadata_json,
         checkpoint_data,
@@ -91,10 +89,10 @@ pub fn poll_once(
     let outcome = TaskHandler.handle(row.task_name, ctx)
     match outcome {
         .Complete { output_json } => {
-            let _ = dagblood.engine.complete_step(row.run_id, row.step_id, row.dispatch_nonce, output_json, now_ms)?
+            let _ = dagblood.engine.complete_step(row.run_id, row.step_id, row.dispatch_nonce, output_json, now_ms, row.claim_epoch)?
         }
         .Fail { error } => {
-            let _ = dagblood.engine.fail_step(row.run_id, row.step_id, row.dispatch_nonce, error, now_ms)?
+            let _ = dagblood.engine.fail_step(row.run_id, row.step_id, row.dispatch_nonce, error, now_ms, row.claim_epoch)?
         }
         .Continue { output_json, state, delay_ms, until_ms, wait_input } => {
             let _ = dagblood.engine.continue_agent_loop(
@@ -107,6 +105,7 @@ pub fn poll_once(
                 until_ms,
                 wait_input,
                 now_ms,
+                row.claim_epoch,
             )?
         }
     }

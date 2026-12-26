@@ -105,7 +105,7 @@ priv fn dlq_to_json(d: dagblood.store.DlqRow) -> str {
 /// Complete Blood `http.App` layer exposing REST API, `/v1/` worker bridge,
 /// `/hooks/`, `/api/` durable HTTP endpoints, `/events/`, `/metrics`, `/openapi.json`,
 /// `/docs`, and `/console/`.
-pub layer DagBloodApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, dagblood.console.RuntimeConfig } {
+pub layer DagBloodApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.HostLookup, http.Client, dagblood.console.RuntimeConfig } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", R_HEALTH)?
         b.add(.Get, "/health/cluster", R_HEALTH_CLUSTER)?
@@ -189,6 +189,14 @@ pub layer DagBloodApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, d
     }
 }
 
+priv fn split_run_step(dot: Option<u64>, p0: str, parsed: dagblood.json.JsonVal) -> (str, str) {
+    match dot {
+        .Some(idx) => (p0[0..idx].clone(), p0[idx + 1..p0.len()].clone())
+        .None => (parsed.str_or("run_id", ""), parsed.str_or("step_id", ""))
+    }
+}
+
+// bandage-ignore-next-line high-complexity -- top-level dispatcher/renderer keeps route and response mapping together
 priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, dagblood.console.RuntimeConfig } fails { sql.Error } {
     let now = dagblood.store.now_ms()
     let body = bytes_to_str(req.body_bytes())
@@ -338,7 +346,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         R_RUN_GET => {
             let opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $p0".query_opt<dagblood.store.RunRow>()?
             let .Some(r) = opt else { return json_resp(404, "{\"error\":\"not_found\"}") }
-            let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $p0 ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
+            let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $p0 ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
             let s_items: Vec<str> = []
             for s in steps { s_items.push(step_to_json(s)) }
             json_resp(200, "{\"run\":${run_to_json(r)},\"steps\":${dagblood.json.raw_array_json(s_items)}}")
@@ -400,7 +408,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         R_TRG_CREATE => {
             let parsed = try { dagblood.json.parse(body)? } catch { _ => return json_resp(400, "{\"error\":\"bad_json\"}") }
             let cfg_json = match parsed.get("config") { .Some(v) => v.to_json(), .None => body.clone() }
-            match dagblood.trigger.create_trigger(dagblood.trigger.CreateTriggerRequest {
+            match dagblood.engine.create_trigger(dagblood.engine.CreateTriggerRequest {
                 id: parsed.str_or("id", ""),
                 workflow_name: parsed.str_or("workflow_name", parsed.str_or("workflow", "")),
                 kind: parsed.str_or("kind", ""),
@@ -426,25 +434,25 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             }
         }
         R_TRG_DEL => {
-            match dagblood.trigger.delete_trigger(p0, "api", now)? {
+            match dagblood.engine.delete_trigger(p0, "api", now)? {
                 .Ok(()) => json_resp(200, "{\"deleted\":true}")
                 .Err(e) => json_resp(e.status, e.to_json())
             }
         }
         R_TRG_ENABLE => {
-            match dagblood.trigger.set_trigger_enabled(p0, true, "api", now)? {
+            match dagblood.engine.set_trigger_enabled(p0, true, "api", now)? {
                 .Ok(()) => json_resp(200, "{\"enabled\":true}")
                 .Err(e) => json_resp(e.status, e.to_json())
             }
         }
         R_TRG_DISABLE => {
-            match dagblood.trigger.set_trigger_enabled(p0, false, "api", now)? {
+            match dagblood.engine.set_trigger_enabled(p0, false, "api", now)? {
                 .Ok(()) => json_resp(200, "{\"enabled\":false}")
                 .Err(e) => json_resp(e.status, e.to_json())
             }
         }
         R_TRG_FIRE => {
-            match dagblood.trigger.fire_trigger_manual(p0, body, "api", now)? {
+            match dagblood.engine.fire_trigger_manual(p0, body, "api", now)? {
                 .Ok(r) => json_resp(201, run_to_json(r))
                 .Err(e) => json_resp(e.status, e.to_json())
             }
@@ -494,11 +502,11 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
 
         // Hooks, Subjects, Durable HTTP Endpoints
         R_HOOK => {
-            let _ = dagblood.trigger.fire_webhook(p0, body, now)?
+            let _ = dagblood.engine.fire_webhook(p0, body, now)?
             http.Response.text(200, "ok")
         }
         R_EVENT_PUB => {
-            match dagblood.trigger.publish_subject_event(p0, body, now)? {
+            match dagblood.engine.publish_subject_event(p0, body, now)? {
                 .Ok(ids) => json_resp(200, "{\"started\":${dagblood.json.str_array_json(ids)}}")
                 .Err(e) => json_resp(e.status, e.to_json())
             }
@@ -517,7 +525,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
                 .Trace => "TRACE"
                 _ => "GET"
             }
-            match dagblood.trigger.start_http_trigger(method_str, p0, query, body, idem, now)? {
+            match dagblood.engine.start_http_trigger(method_str, p0, query, body, idem, now)? {
                 .NotFound => json_resp(404, "{\"error\":\"not_found\",\"message\":\"no matching http trigger\"}")
                 .Cached(row) => http.Response.text(row.status_code.to_u16(), row.body_text).with_content_type(row.content_type)
                 .Started { run_id, timeout_ms } => {
@@ -525,7 +533,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
                     loop (cur: i64 = now) {
                         let resp_opt = sql"SELECT run_id, status_code, content_type, headers_json, body_text, created_at_ms FROM http_responses WHERE run_id = $run_id".query_opt<dagblood.store.HttpResponseRow>()?
                         if resp_opt is .Some(resp) {
-                            dagblood.trigger.store_http_idempotency(idem, resp, cur)?
+                            dagblood.engine.store_http_idempotency(idem, resp, cur)?
                             break http.Response.text(resp.status_code.to_u16(), resp.body_text).with_content_type(resp.content_type)
                         }
                         let _ = dagblood.engine.tick_once(cur)?
@@ -545,8 +553,12 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             let wid = parsed.str_or("worker_id", dagblood.store.gen_id("wrk"))
             let groups = match parsed.get("groups") { .Some(v) => v.to_json(), .None => "[]" }
             let tasks = match parsed.get("tasks") { .Some(v) => v.to_json(), .None => "[]" }
-            dagblood.store.upsert_worker(wid, groups, tasks, 0, now)?
-            json_resp(200, "{\"worker_id\":${dagblood.json.quote(wid)},\"status\":\"online\"}")
+            let pv = match dagblood.store.protocol_version_from_json(parsed) {
+                .Ok(v) => v
+                .Err(e) => return json_resp(e.status, e.to_json())
+            }
+            dagblood.store.upsert_worker(wid, groups, tasks, 0, now, pv.clone())?
+            json_resp(200, "{\"worker_id\":${dagblood.json.quote(wid)},\"status\":\"online\",\"protocol_version\":${dagblood.json.quote(pv)}}")
         }
         R_V1_POLL => {
             let parsed = try { dagblood.json.parse(body)? } catch { _ => return json_resp(400, "{\"error\":\"bad_json\"}") }
@@ -554,34 +566,42 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             let tasks = dagblood.json.parse_str_array(match parsed.get("tasks") { .Some(v) => v.to_json(), .None => "[]" })
             let groups = dagblood.json.parse_str_array(match parsed.get("groups") { .Some(v) => v.to_json(), .None => "[]" })
             let lease_ms = parsed.i64_or("lease_ms", 30_000)
-            dagblood.store.upsert_worker(wid, dagblood.json.str_array_json(groups), dagblood.json.str_array_json(tasks), 0, now)?
+            let pv = match dagblood.store.protocol_version_from_json(parsed) {
+                .Ok(v) => v
+                .Err(e) => return json_resp(e.status, e.to_json())
+            }
+            dagblood.store.upsert_worker(wid, dagblood.json.str_array_json(groups), dagblood.json.str_array_json(tasks), 0, now, pv.clone())?
             match dagblood.store.claim_next_task(wid, tasks, groups, lease_ms, now)? {
                 .None => http.Response.no_content()
-                .Some(row) => json_resp(200, "{\"queue_id\":${row.id},\"task\":${row.payload_json},\"task_name\":${dagblood.json.quote(row.task_name)}}")
+                .Some(row) => json_resp(200, "{\"queue_id\":${row.id},\"task\":${row.payload_json},\"task_name\":${dagblood.json.quote(row.task_name)},\"claim_epoch\":${row.claim_epoch},\"dispatch_nonce\":${dagblood.json.quote(row.dispatch_nonce)}}")
             }
         }
         R_V1_RESOLVE => {
             let parsed = try { dagblood.json.parse(body)? } catch { _ => return json_resp(400, "{\"error\":\"bad_json\"}") }
             let dot: Option<u64> = try p0.find(".")
-            let (run_id, step_id) = match dot {
-                .Some(idx) => (p0[0..idx].clone(), p0[idx + 1..p0.len()].clone())
-                .None => (parsed.str_or("run_id", ""), parsed.str_or("step_id", ""))
-            }
-            let nonce = parsed.str_or("dispatch_nonce", "")
+            let (run_id, step_id) = split_run_step(dot, p0, parsed)
             let action = parsed.str_or("action", "complete")
             let output_json = match parsed.get("output") { .Some(v) => v.to_json(), .None => "{}" }
+            let epoch = dagblood.store.fence_epoch_from_json(parsed)
+            let nonce = dagblood.store.fence_nonce_from_json(parsed)
+            let fence = match dagblood.store.verify_claim_fence(run_id.clone(), step_id.clone(), 0, .None, epoch, nonce)? {
+                .Ok(f) => f
+                .Err(e) => return json_resp(e.status, e.to_json())
+            }
+            let f_nonce = fence.dispatch_nonce.clone()
+            let f_epoch = fence.claim_epoch
             match action {
-                "complete" => match dagblood.engine.complete_step(run_id, step_id, nonce, output_json, now)? {
+                "complete" => match dagblood.engine.complete_step(run_id, step_id, f_nonce, output_json, now, f_epoch)? {
                     .Ok(()) => json_resp(200, "{\"ok\":true}")
                     .Err(e) => json_resp(e.status, e.to_json())
                 }
-                "fail" => match dagblood.engine.fail_step(run_id, step_id, nonce, parsed.str_or("error", "task failed"), now)? {
+                "fail" => match dagblood.engine.fail_step(run_id, step_id, f_nonce, parsed.str_or("error", "task failed"), now, f_epoch)? {
                     .Ok(()) => json_resp(200, "{\"ok\":true}")
                     .Err(e) => json_resp(e.status, e.to_json())
                 }
                 "continue" => {
                     let st_opt = parsed.get_str("state")
-                    match dagblood.engine.continue_agent_loop(run_id, step_id, nonce, output_json, st_opt, parsed.i64_or("delay_ms", 0), parsed.i64_or("until_ms", 0), parsed.bool_or("wait_input", false), now)? {
+                    match dagblood.engine.continue_agent_loop(run_id, step_id, f_nonce, output_json, st_opt, parsed.i64_or("delay_ms", 0), parsed.i64_or("until_ms", 0), parsed.bool_or("wait_input", false), now, f_epoch)? {
                         .Ok(()) => json_resp(200, "{\"ok\":true}")
                         .Err(e) => json_resp(e.status, e.to_json())
                     }
@@ -593,18 +613,29 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             let parsed = try { dagblood.json.parse(body)? } catch { _ => return json_resp(400, "{\"error\":\"bad_json\"}") }
             let qid = parsed.i64_or("queue_id", try { std.num.parse_i64(p0)? } catch { _ => 0 })
             let wid = parsed.str_or("worker_id", "")
-            let ok = dagblood.store.heartbeat_task(qid, wid, parsed.i64_or("lease_ms", 30_000), now)?
-            json_resp(if ok { 200 } else { 409 }, "{\"ok\":$ok}")
+            let epoch = dagblood.store.fence_epoch_from_json(parsed)
+            let nonce = dagblood.store.fence_nonce_from_json(parsed)
+            match dagblood.store.verify_claim_fence("", "", qid, .Some(wid.clone()), epoch, nonce)? {
+                .Err(e) => json_resp(e.status, e.to_json())
+                .Ok(_) => {
+                    let ok = dagblood.store.heartbeat_task(qid, wid, parsed.i64_or("lease_ms", 30_000), now)?
+                    json_resp(if ok { 200 } else { 409 }, "{\"ok\":$ok}")
+                }
+            }
         }
         R_V1_LOGS => {
             let parsed = try { dagblood.json.parse(body)? } catch { _ => return json_resp(400, "{\"error\":\"bad_json\"}") }
             let dot: Option<u64> = try p0.find(".")
-            let (run_id, step_id) = match dot {
-                .Some(idx) => (p0[0..idx].clone(), p0[idx + 1..p0.len()].clone())
-                .None => (parsed.str_or("run_id", ""), parsed.str_or("step_id", ""))
+            let (run_id, step_id) = split_run_step(dot, p0, parsed)
+            let epoch = dagblood.store.fence_epoch_from_json(parsed)
+            let nonce = dagblood.store.fence_nonce_from_json(parsed)
+            match dagblood.store.verify_claim_fence(run_id.clone(), step_id.clone(), 0, .None, epoch, nonce)? {
+                .Err(e) => json_resp(e.status, e.to_json())
+                .Ok(_) => {
+                    dagblood.store.append_task_log(run_id, step_id, parsed.i64_or("attempt", 1), parsed.str_or("stream", "stdout"), parsed.str_or("line", ""), now)?
+                    json_resp(200, "{\"ok\":true}")
+                }
             }
-            dagblood.store.append_task_log(run_id, step_id, parsed.i64_or("attempt", 1), parsed.str_or("stream", "stdout"), parsed.str_or("line", ""), now)?
-            json_resp(200, "{\"ok\":true}")
         }
         R_V1_TOKEN_LIST => {
             let rows = sql"SELECT token_hash, name, scopes_json, created_at_ms, revoked_at_ms FROM worker_tokens ORDER BY created_at_ms DESC".query_as<dagblood.store.WorkerTokenRow>()?

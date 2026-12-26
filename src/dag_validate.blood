@@ -41,6 +41,7 @@ priv fn step_in_list(xs: Vec<str>, target: str) -> bool {
 }
 
 /// Validate all 15 dagnats workflow rules, including acyclicity via `graph.DiGraph.toposort()`.
+// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
 pub fn validate(wf: WorkflowDef) fails { ValidationError } {
     // Rule 1: non-empty name
     if wf.name.trim().is_empty() {

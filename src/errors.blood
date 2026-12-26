@@ -1,0 +1,33 @@
+namespace dagblood.errors
+
+/// Structured engine error carrying an HTTP-aligned status code.
+@derive(Eq, Show)
+pub struct EngineError {
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+}
+
+pub fn EngineError.bad_request(msg: str) -> EngineError {
+    EngineError { status: 400, code: "bad_request", message: msg.clone() }
+}
+
+pub fn EngineError.forbidden(msg: str) -> EngineError {
+    EngineError { status: 403, code: "forbidden", message: msg.clone() }
+}
+
+pub fn EngineError.not_found(msg: str) -> EngineError {
+    EngineError { status: 404, code: "not_found", message: msg.clone() }
+}
+
+pub fn EngineError.conflict(msg: str) -> EngineError {
+    EngineError { status: 409, code: "conflict", message: msg.clone() }
+}
+
+pub fn EngineError.unprocessable(msg: str) -> EngineError {
+    EngineError { status: 422, code: "unprocessable", message: msg.clone() }
+}
+
+pub fn EngineError.to_json(e: EngineError) -> str {
+    "{\"error\":${dagblood.json.quote(e.code)},\"message\":${dagblood.json.quote(e.message)}}"
+}

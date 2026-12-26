@@ -2,11 +2,23 @@ namespace dagblood.engine
 
 /// Advance durable timers, reclaim expired task leases, fire due cron triggers,
 /// and prune expired leases/idempotency entries. Returns total actions processed.
+// bandage-ignore-next-line high-complexity -- state transition routine keeps transactional ordering together
 pub fn tick_once(now_ms: i64) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let actions: i64 = 0
 
-    // 1. Reclaim expired claimed task leases back to pending
-    let expired_tasks = sql"UPDATE task_queue SET status = ${"pending"}, claimed_by = ${""}, claimed_at_ms = 0, lease_expires_ms = 0 WHERE status = ${"claimed"} AND lease_expires_ms > 0 AND lease_expires_ms <= $now_ms".exec()?
+    // 1. Reclaim expired claimed task leases back to pending (rotate epoch+nonce so pre-reclaim workers are stale)
+    let expired_rows = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = ${"claimed"} AND lease_expires_ms > 0 AND lease_expires_ms <= $now_ms ORDER BY id ASC".query_as<dagblood.store.TaskRow>()?
+    let expired_tasks: i64 = 0
+    for t in expired_rows {
+        let next_epoch = t.claim_epoch + 1
+        let new_nonce = dagblood.store.rotate_dispatch_nonce(t.dispatch_nonce.clone(), next_epoch, t.id)
+        let new_payload = dagblood.store.update_task_payload_fence(t.payload_json.clone(), new_nonce.clone(), next_epoch)
+        let n = sql"UPDATE task_queue SET status = ${"pending"}, claimed_by = ${""}, claimed_at_ms = 0, lease_expires_ms = 0, claim_epoch = $next_epoch, dispatch_nonce = $new_nonce, payload_json = $new_payload WHERE id = ${t.id} AND status = ${"claimed"}".exec()?
+        if n > 0 {
+            let _ = sql"UPDATE step_states SET dispatch_nonce = $new_nonce, claim_epoch = $next_epoch WHERE run_id = ${t.run_id} AND step_id = ${t.step_id}".exec()?
+            expired_tasks += n
+        }
+    }
     actions += expired_tasks
 
     // 2. Fire due timers
@@ -36,7 +48,7 @@ pub fn tick_once(now_ms: i64) -> i64 needs { sql.Db, std.sys.Random } fails { sq
                 }
             }
             "retry" => {
-                let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = ${t.run_id} AND step_id = ${t.step_id}".query_opt<dagblood.store.StepStateRow>()?
+                let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = ${t.run_id} AND step_id = ${t.step_id}".query_opt<dagblood.store.StepStateRow>()?
                 let run_opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = ${t.run_id}".query_opt<dagblood.store.RunRow>()?
                 match (st_opt, run_opt) {
                     (.Some(st), .Some(run)) if st.status == "retrying" && !is_run_terminal(run.status) => {
@@ -50,14 +62,14 @@ pub fn tick_once(now_ms: i64) -> i64 needs { sql.Db, std.sys.Random } fails { sq
                 }
             }
             "loop_delay" => {
-                let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = ${t.run_id} AND step_id = ${t.step_id}".query_opt<dagblood.store.StepStateRow>()?
+                let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = ${t.run_id} AND step_id = ${t.step_id}".query_opt<dagblood.store.StepStateRow>()?
                 if st_opt is .Some(st) && st.status == "waiting" {
                     let _ = sql"UPDATE step_states SET waiting_for_input = 0 WHERE run_id = ${t.run_id} AND step_id = ${t.step_id}".exec()?
                     redispatch_agent_loop(t.run_id, t.step_id, now_ms)?
                 }
             }
             "step_timeout" | "wait_timeout" | "approval_timeout" => {
-                let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = ${t.run_id} AND step_id = ${t.step_id}".query_opt<dagblood.store.StepStateRow>()?
+                let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = ${t.run_id} AND step_id = ${t.step_id}".query_opt<dagblood.store.StepStateRow>()?
                 if st_opt is .Some(st) && (st.status == "running" || st.status == "waiting") && st.attempt == t.attempt {
                     let _ = fail_step(t.run_id, t.step_id, "", "step timed out (${t.kind})", now_ms)?
                 }
@@ -73,7 +85,7 @@ pub fn tick_once(now_ms: i64) -> i64 needs { sql.Db, std.sys.Random } fails { sq
     }
 
     // 3. Fire due cron triggers
-    actions += dagblood.trigger.tick_cron_triggers(now_ms)?
+    actions += dagblood.engine.tick_cron_triggers(now_ms)?
 
     // 4. Clean expired leases and HTTP idempotency entries
     let _ = sql"DELETE FROM leases WHERE expires_at_ms <= $now_ms".exec()?
@@ -86,13 +98,13 @@ pub fn replay_dlq_seq(
     seq: i64,
     actor: str,
     now_ms: i64,
-) -> Result<(), EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let row_opt = sql"SELECT seq, run_id, step_id, task_name, error_text, payload_json, discarded_at_ms, soft_discarded_at_ms, replayed_at_ms, created_at_ms FROM dlq WHERE seq = $seq".query_opt<dagblood.store.DlqRow>()?
     let .Some(entry) = row_opt else {
-        return .Err(EngineError.not_found("DLQ entry $seq not found"))
+        return .Err(dagblood.errors.EngineError.not_found("DLQ entry $seq not found"))
     }
     if entry.discarded_at_ms > 0 {
-        return .Err(EngineError.conflict("DLQ entry $seq was permanently discarded"))
+        return .Err(dagblood.errors.EngineError.conflict("DLQ entry $seq was permanently discarded"))
     }
     let _ = sql"UPDATE dlq SET replayed_at_ms = $now_ms, soft_discarded_at_ms = 0 WHERE seq = $seq".exec()?
     let _ = sql"UPDATE runs SET status = ${"running"}, error_text = ${""}, completed_at_ms = 0 WHERE id = ${entry.run_id}".exec()?
@@ -108,7 +120,7 @@ pub fn replay_dlq_run(
     run_id: str,
     actor: str,
     now_ms: i64,
-) -> Result<i64, EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+) -> Result<i64, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let entries = sql"SELECT seq, run_id, step_id, task_name, error_text, payload_json, discarded_at_ms, soft_discarded_at_ms, replayed_at_ms, created_at_ms FROM dlq WHERE run_id = $run_id AND discarded_at_ms = 0 AND replayed_at_ms = 0 ORDER BY seq ASC".query_as<dagblood.store.DlqRow>()?
     let count: i64 = 0
     for e in entries {
@@ -125,14 +137,14 @@ pub fn discard_dlq(
     hard: bool,
     actor: str,
     now_ms: i64,
-) -> Result<(), EngineError> needs { sql.Db } fails { sql.Error } {
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
     let n = if hard {
         sql"UPDATE dlq SET discarded_at_ms = $now_ms WHERE seq = $seq".exec()?
     } else {
         sql"UPDATE dlq SET soft_discarded_at_ms = $now_ms WHERE seq = $seq".exec()?
     }
     if n == 0 {
-        return .Err(EngineError.not_found("DLQ entry $seq not found"))
+        return .Err(dagblood.errors.EngineError.not_found("DLQ entry $seq not found"))
     }
     let act = if hard { "dlq.hard_discard" } else { "dlq.soft_discard" }
     dagblood.store.record_audit(actor, act, "dlq", "$seq", "{}", now_ms)?
@@ -144,10 +156,10 @@ pub fn undo_discard_dlq(
     seq: i64,
     actor: str,
     now_ms: i64,
-) -> Result<(), EngineError> needs { sql.Db } fails { sql.Error } {
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
     let n = sql"UPDATE dlq SET soft_discarded_at_ms = 0 WHERE seq = $seq AND discarded_at_ms = 0".exec()?
     if n == 0 {
-        return .Err(EngineError.not_found("DLQ entry $seq not found or already hard-discarded"))
+        return .Err(dagblood.errors.EngineError.not_found("DLQ entry $seq not found or already hard-discarded"))
     }
     dagblood.store.record_audit(actor, "dlq.undo_discard", "dlq", "$seq", "{}", now_ms)?
     .Ok(())

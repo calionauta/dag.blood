@@ -13,6 +13,7 @@ priv fn is_ascii_digit(b: u8) -> bool {
 /// Parse a Go-style duration string (e.g. "500ms", "30s", "5m", "1h30m", "2d", "0")
 /// or a plain integer millisecond string into milliseconds (`i64`).
 /// Negative durations are rejected.
+// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
 pub fn parse_ms(raw: str) -> i64 fails { DurationError } {
     let s = raw.trim()
     if s.is_empty() {

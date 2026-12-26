@@ -48,6 +48,7 @@ pub struct StepStateRow {
     pub worker_group: str,
     pub worker_id: str,
     pub dispatch_nonce: str,
+    pub claim_epoch: i64,
     pub input_json: str,
     pub output_json: str,
     pub error_text: str,
@@ -88,6 +89,7 @@ pub struct TaskRow {
     pub attempt: i64,
     pub iteration: i64,
     pub dispatch_nonce: str,
+    pub claim_epoch: i64,
     pub payload_json: str,
     pub status: str,
     pub claimed_by: str,
@@ -206,6 +208,17 @@ pub struct WorkerRow {
     pub last_heartbeat_ms: i64,
     pub active_tasks: i64,
     pub status: str,
+    pub protocol_version: str,
+}
+
+/// Resolved active claim fence for a worker write.
+pub struct ClaimFence {
+    pub task_id: i64,
+    pub run_id: str,
+    pub step_id: str,
+    pub claim_epoch: i64,
+    pub dispatch_nonce: str,
+    pub claimed_by: str,
 }
 
 @derive(sql.Row)
@@ -274,6 +287,224 @@ pub fn hash_token(raw_token: str) -> str {
     let raw = std.bytes.of_str(raw_token)
     let digest = std.hash.blake3(raw.view_of())
     dagblood.html.to_hex(digest)
+}
+
+/// Ensure the SQLite file exists with 0600 mode before open, and tighten existing DB files.
+pub fn ensure_db_file_mode(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || path == ":memory:" || path.starts_with("file:") {
+        return
+    }
+    let p = std.path.OsPath.from_str(path.clone())
+    let mode = 0o600u32
+    let fd = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.open_mode_os(p, .ReadWrite, mode)?
+    } else {
+        std.sys.Fs.open_mode_os(p, .ReadWriteCreate, mode)?
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+    let suffixes = ["-wal", "-shm", "-journal"]
+    for suffix in suffixes {
+        let side = "${path}${suffix}"
+        if std.sys.Fs.exists(side)? {
+            let sp = std.path.OsPath.from_str(side.clone())
+            let sfd = std.sys.Fs.open_mode_os(sp, .ReadWrite, mode)?
+            defer std.sys.Fs.close_quiet(move sfd)
+            std.sys.set_file_mode(sfd, mode)?
+        }
+    }
+}
+
+/// Read an app setting with a fallback default.
+pub fn app_setting_get(key: str, fallback: str) -> str needs { sql.Db } fails { sql.Error } {
+    let opt = sql"SELECT value FROM app_settings WHERE key = $key".scalar_opt<str>()?
+    match opt {
+        .Some(v) => v
+        .None => fallback
+    }
+}
+
+/// Upsert an app setting.
+pub fn app_setting_put(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO app_settings (key, value) VALUES ($key, $value)".exec()?
+}
+
+/// Parse and validate a worker protocol version (absent/empty = v1).
+pub fn protocol_version_from_json(parsed: dagblood.json.JsonVal) -> Result<str, dagblood.errors.EngineError> {
+    match parsed.get("protocol_version") {
+        .None => .Ok("v1")
+        .Some(.Str(s)) => {
+            if s.is_empty() {
+                .Ok("v1")
+            } else if s == "v1" || s == "v2" {
+                .Ok(s.clone())
+            } else {
+                .Err(dagblood.errors.EngineError.bad_request("unsupported protocol_version: ${s}"))
+            }
+        }
+        _ => .Err(dagblood.errors.EngineError.bad_request("protocol_version must be a string (v1 or v2)"))
+    }
+}
+
+/// Guard for v2-only worker endpoints: rejects absent/v1/unknown versions with typed 4xx.
+pub fn require_protocol_v2(parsed: dagblood.json.JsonVal) -> Result<str, dagblood.errors.EngineError> {
+    match protocol_version_from_json(parsed) {
+        .Err(e) => .Err(e)
+        .Ok(pv) => {
+            if pv == "v2" {
+                .Ok(pv)
+            } else {
+                .Err(dagblood.errors.EngineError.bad_request("protocol_version v2 is required for this endpoint"))
+            }
+        }
+    }
+}
+
+/// Extract a positive claim epoch from JSON (numeric or numeric string).
+pub fn fence_epoch_from_json(parsed: dagblood.json.JsonVal) -> Option<i64> {
+    match parsed.get("claim_epoch") {
+        .Some(.Int(n)) => if n > 0 { .Some(n) } else { .None }
+        .Some(.Str(s)) => {
+            if s.is_empty() || s.trim() != s {
+                return .None
+            }
+            let n_opt: Option<i64> = try std.num.parse_i64(s)
+            match n_opt {
+                .Some(n) if n > 0 => .Some(n)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Extract the worker-supplied dispatch nonce from JSON.
+pub fn fence_nonce_from_json(parsed: dagblood.json.JsonVal) -> str {
+    let primary = parsed.str_or("dispatch_nonce", "")
+    if !primary.is_empty() {
+        return primary
+    }
+    parsed.str_or("nonce", "")
+}
+
+/// Rotate the dispatch nonce deterministically from the previous secret and new epoch.
+pub fn rotate_dispatch_nonce(prev_nonce: str, new_epoch: i64, task_id: i64) -> str {
+    let raw = std.bytes.of_str("${prev_nonce}:${new_epoch}:${task_id}")
+    let digest = std.hash.blake3(raw.view_of())
+    dagblood.html.to_hex(digest)
+}
+
+/// Rewrite the task payload with the current fence fields while preserving other keys.
+pub fn update_task_payload_fence(payload_json: str, nonce: str, epoch: i64) -> str {
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(payload_json)
+    match parsed_opt {
+        .Some(.Obj(entries)) => {
+            let out: Vec<(str, dagblood.json.JsonVal)> = []
+            let saw_nonce = false
+            let saw_epoch = false
+            for entry in entries {
+                if entry.0 == "dispatch_nonce" {
+                    out.push(("dispatch_nonce", .Str(nonce.clone())))
+                    saw_nonce = true
+                } else if entry.0 == "claim_epoch" {
+                    out.push(("claim_epoch", .Int(epoch)))
+                    saw_epoch = true
+                } else {
+                    out.push((entry.0.clone(), entry.1.clone()))
+                }
+            }
+            if !saw_nonce { out.push(("dispatch_nonce", .Str(nonce.clone()))) }
+            if !saw_epoch { out.push(("claim_epoch", .Int(epoch))) }
+            dagblood.json.JsonVal.Obj(out).to_json()
+        }
+        _ => payload_json.clone()
+    }
+}
+
+/// ONE shared claim-fence check used by every worker write endpoint.
+/// `queue_id > 0` checks ownership (heartbeat); otherwise `run_id`+`step_id` resolve the active claim.
+/// Stale, missing, empty or malformed epoch/nonce are always a 409 conflict with zero side effects.
+pub fn verify_claim_fence(
+    run_id: str,
+    step_id: str,
+    queue_id: i64,
+    worker_id: Option<str>,
+    epoch: Option<i64>,
+    nonce: str,
+) -> Result<ClaimFence, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let .Some(ep) = epoch else {
+        return .Err(dagblood.errors.EngineError.conflict("missing or malformed claim_epoch"))
+    }
+    if ep <= 0 {
+        return .Err(dagblood.errors.EngineError.conflict("stale claim_epoch"))
+    }
+    if nonce.is_empty() || nonce.trim() != nonce {
+        return .Err(dagblood.errors.EngineError.conflict("missing or malformed dispatch_nonce"))
+    }
+    let task_opt: Option<TaskRow> = if queue_id > 0 {
+        sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE id = $queue_id".query_opt<TaskRow>()?
+    } else if !run_id.is_empty() && !step_id.is_empty() {
+        sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE run_id = $run_id AND step_id = $step_id AND status = ${"claimed"} ORDER BY id DESC LIMIT 1".query_opt<TaskRow>()?
+    } else {
+        .None
+    }
+    let .Some(task) = task_opt else {
+        return .Err(dagblood.errors.EngineError.conflict("no active claim for task"))
+    }
+    if task.status != "claimed" {
+        return .Err(dagblood.errors.EngineError.conflict("task claim is no longer active"))
+    }
+    match worker_id {
+        .Some(w) => {
+            if w.trim().is_empty() || task.claimed_by != w {
+                return .Err(dagblood.errors.EngineError.conflict("worker does not own this claim"))
+            }
+        }
+        .None => ()
+    }
+    if task.claim_epoch != ep || task.dispatch_nonce != nonce {
+        return .Err(dagblood.errors.EngineError.conflict("stale claim_epoch or dispatch_nonce"))
+    }
+    let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = ${task.run_id} AND step_id = ${task.step_id}".query_opt<StepStateRow>()?
+    let .Some(st) = st_opt else {
+        return .Err(dagblood.errors.EngineError.conflict("step state missing for claim"))
+    }
+    if st.claim_epoch != ep || st.dispatch_nonce != nonce {
+        return .Err(dagblood.errors.EngineError.conflict("stale step claim fence"))
+    }
+    if st.status != "running" {
+        return .Err(dagblood.errors.EngineError.conflict("step is not running"))
+    }
+    .Ok(ClaimFence {
+        task_id: task.id,
+        run_id: task.run_id.clone(),
+        step_id: task.step_id.clone(),
+        claim_epoch: task.claim_epoch,
+        dispatch_nonce: task.dispatch_nonce.clone(),
+        claimed_by: task.claimed_by.clone(),
+    })
+}
+
+/// Look up the current active claim fence for authenticated operator console actions.
+pub fn active_claim_fence(run_id: str, step_id: str) -> Option<ClaimFence> needs { sql.Db } fails { sql.Error } {
+    let task_opt = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE run_id = $run_id AND step_id = $step_id AND status IN (${"pending"}, ${"claimed"}) ORDER BY id DESC LIMIT 1".query_opt<TaskRow>()?
+    let .Some(task) = task_opt else {
+        return .None
+    }
+    .Some(ClaimFence {
+        task_id: task.id,
+        run_id: task.run_id.clone(),
+        step_id: task.step_id.clone(),
+        claim_epoch: task.claim_epoch,
+        dispatch_nonce: task.dispatch_nonce.clone(),
+        claimed_by: task.claimed_by.clone(),
+    })
+}
+
+/// Fetch the current single-use approval token server-side for authenticated operator actions.
+pub fn approval_token_for_step(run_id: str, step_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let opt = sql"SELECT approval_token FROM step_states WHERE run_id = $run_id AND step_id = $step_id".scalar_opt<str>()?
+    opt ?? ""
 }
 
 /// Append an immutable event to the event-sourced `events` log.
@@ -365,14 +596,15 @@ pub fn upsert_worker(
     tasks_json: str,
     active_tasks: i64,
     now_ms: i64,
+    protocol_version: str = "v1",
 ) needs { sql.Db } fails { sql.Error } {
-    let exists = sql"SELECT worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status FROM workers WHERE worker_id = $worker_id".query_opt<WorkerRow>()?
+    let exists = sql"SELECT worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status, protocol_version FROM workers WHERE worker_id = $worker_id".query_opt<WorkerRow>()?
     match exists {
         .None => {
-            let _ = sql"INSERT INTO workers (worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status) VALUES ($worker_id, $groups_json, $tasks_json, $now_ms, $active_tasks, ${"online"})".exec()?
+            let _ = sql"INSERT INTO workers (worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status, protocol_version) VALUES ($worker_id, $groups_json, $tasks_json, $now_ms, $active_tasks, ${"online"}, $protocol_version)".exec()?
         }
         .Some(_) => {
-            let _ = sql"UPDATE workers SET groups_json = $groups_json, tasks_json = $tasks_json, last_heartbeat_ms = $now_ms, active_tasks = $active_tasks, status = ${"online"} WHERE worker_id = $worker_id".exec()?
+            let _ = sql"UPDATE workers SET groups_json = $groups_json, tasks_json = $tasks_json, last_heartbeat_ms = $now_ms, active_tasks = $active_tasks, status = ${"online"}, protocol_version = $protocol_version WHERE worker_id = $worker_id".exec()?
         }
     }
 }
@@ -392,16 +624,20 @@ pub fn claim_next_task(
     lease_ms: i64,
     now_ms: i64,
 ) -> Option<TaskRow> needs { sql.Db } fails { sql.Error } {
-    let candidates = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = ${"pending"} AND visible_at_ms <= $now_ms ORDER BY priority DESC, id ASC LIMIT 64".query_as<TaskRow>()?
+    let candidates = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = ${"pending"} AND visible_at_ms <= $now_ms ORDER BY priority DESC, id ASC LIMIT 64".query_as<TaskRow>()?
     for row in candidates {
         let task_ok = task_names.is_empty() || list_contains(task_names, row.task_name)
         let group_ok = row.worker_group.is_empty() || list_contains(worker_groups, row.worker_group)
         let sticky_ok = row.sticky_worker_id.is_empty() || row.sticky_worker_id == worker_id
         if task_ok && group_ok && sticky_ok {
             let expires = now_ms + lease_ms
-            let updated = sql"UPDATE task_queue SET status = ${"claimed"}, claimed_by = $worker_id, claimed_at_ms = $now_ms, lease_expires_ms = $expires WHERE id = ${row.id} AND status = ${"pending"}".exec()?
+            let next_epoch = row.claim_epoch + 1
+            let new_nonce = rotate_dispatch_nonce(row.dispatch_nonce.clone(), next_epoch, row.id)
+            let new_payload = update_task_payload_fence(row.payload_json.clone(), new_nonce.clone(), next_epoch)
+            let updated = sql"UPDATE task_queue SET status = ${"claimed"}, claimed_by = $worker_id, claimed_at_ms = $now_ms, lease_expires_ms = $expires, claim_epoch = $next_epoch, dispatch_nonce = $new_nonce, payload_json = $new_payload WHERE id = ${row.id} AND status = ${"pending"}".exec()?
             if updated > 0 {
-                return sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE id = ${row.id}".query_opt<TaskRow>()?
+                let _ = sql"UPDATE step_states SET dispatch_nonce = $new_nonce, claim_epoch = $next_epoch WHERE run_id = ${row.run_id} AND step_id = ${row.step_id}".exec()?
+                return sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE id = ${row.id}".query_opt<TaskRow>()?
             }
         }
     }

@@ -44,6 +44,21 @@ pub fn resolve_tz_offset_secs(tz: str) -> Result<i64, str> {
     .Err("unsupported timezone '$s' (use UTC, common IANA names, or ±HH:MM)")
 }
 
+priv fn parse_cron(expr: str) -> Result<schedule.CronSchedule, str> {
+    let parsed = try { schedule.CronSchedule.parse(expr)? } catch {
+        err => return .Err("invalid cron expression '$expr': $err")
+    }
+    .Ok(move parsed)
+}
+
+priv fn cron_window(tz: str, after_ms: i64) -> Result<(i64, i64), str> {
+    let offset_secs = resolve_tz_offset_secs(tz)?
+    let after_ns = try { after_ms.checked_mul(1_000_000)? } catch {
+        _ => return .Err("timestamp overflow")
+    }
+    .Ok((offset_secs, after_ns))
+}
+
 /// Validate a 5-field cron expression using Blood's `pkg/schedule`.
 pub fn validate_expr(expr: str) -> Result<(), str> {
     let parsed = try { schedule.CronSchedule.parse(expr)? } catch {
@@ -55,16 +70,8 @@ pub fn validate_expr(expr: str) -> Result<(), str> {
 
 /// Compute the next fire time in Unix epoch milliseconds strictly after `after_ms`.
 pub fn next_fire_ms(expr: str, tz: str, after_ms: i64) -> Result<i64, str> {
-    let sched = try { schedule.CronSchedule.parse(expr)? } catch {
-        err => return .Err("invalid cron expression '$expr': $err")
-    }
-    let offset_secs = match resolve_tz_offset_secs(tz) {
-        .Ok(o) => o
-        .Err(e) => return .Err(e)
-    }
-    let after_ns = try { after_ms.checked_mul(1_000_000)? } catch {
-        _ => return .Err("timestamp overflow")
-    }
+    let sched = parse_cron(expr)?
+    let (offset_secs, after_ns) = cron_window(tz, after_ms)?
     match sched.next_after_at_offset(after_ns, offset_secs) {
         .Some(next_ns) => .Ok(next_ns / 1_000_000)
         .None => .Err("cron expression '$expr' has no upcoming fire time")
@@ -73,16 +80,8 @@ pub fn next_fire_ms(expr: str, tz: str, after_ms: i64) -> Result<i64, str> {
 
 /// Compute up to `count` upcoming fire timestamps (ms) for `trigger test`.
 pub fn preview_times(expr: str, tz: str, after_ms: i64, count: u64) -> Result<Vec<i64>, str> {
-    let sched = try { schedule.CronSchedule.parse(expr)? } catch {
-        err => return .Err("invalid cron expression '$expr': $err")
-    }
-    let offset_secs = match resolve_tz_offset_secs(tz) {
-        .Ok(o) => o
-        .Err(e) => return .Err(e)
-    }
-    let after_ns = try { after_ms.checked_mul(1_000_000)? } catch {
-        _ => return .Err("timestamp overflow")
-    }
+    let sched = parse_cron(expr)?
+    let (offset_secs, after_ns) = cron_window(tz, after_ms)?
     let capped = if count == 0 { 5u64 } else if count > 50 { 50u64 } else { count }
     let times_ns = sched.upcoming(after_ns, offset_secs, capped)
     let out: Vec<i64> = []

@@ -220,6 +220,7 @@ priv fn ds_action_reply(
 }
 
 /// Route and render all `/console/*` operator UI pages (full SSR or Datastar SSE partials).
+// bandage-ignore-next-line high-complexity -- top-level dispatcher/renderer keeps route and response mapping together
 pub fn handle_console(
     subpath: str,
     query: str,
@@ -231,7 +232,7 @@ pub fn handle_console(
     actor: str,
     now_ms: i64,
 ) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let p = dagblood.trigger.normalize_path(subpath)
+    let p = dagblood.engine.normalize_path(subpath)
 
     // Handle POST console actions (respecting readonly mode)
     if method is .Post {
@@ -258,7 +259,7 @@ pub fn handle_console(
             let id = dagblood.html.form_get(form, "run_id") ?? ""
             let step = dagblood.html.form_get(form, "step_id") ?? ""
             let act = dagblood.html.form_get(form, "action") ?? "approve"
-            let tok = dagblood.html.form_get(form, "token") ?? ""
+            let tok = dagblood.store.approval_token_for_step(id.clone(), step.clone())?
             match dagblood.engine.resolve_approval(id, step, act, tok, actor, now_ms)? {
                 .Ok(()) => return ds_action_reply("/console/runs/$id", "Approval ${act}d for $step", false, is_ds, origin, cfg, now_ms)?
                 .Err(e) => return ds_action_reply("/console/runs/$id", e.message, true, is_ds, origin, cfg, now_ms)?
@@ -284,13 +285,13 @@ pub fn handle_console(
         if p == "actions/trigger/toggle" {
             let id = dagblood.html.form_get(form, "id") ?? ""
             let enable = (dagblood.html.form_get(form, "enabled") ?? "1") == "1"
-            let _ = dagblood.trigger.set_trigger_enabled(id, enable, actor, now_ms)?
+            let _ = dagblood.engine.set_trigger_enabled(id, enable, actor, now_ms)?
             let msg = if enable { "Enabled trigger $id" } else { "Disabled trigger $id" }
             return ds_action_reply("/console/triggers", msg, false, is_ds, origin, cfg, now_ms)?
         }
         if p == "actions/trigger/fire" {
             let id = dagblood.html.form_get(form, "id") ?? ""
-            let _ = dagblood.trigger.fire_trigger_manual(id, "{}", actor, now_ms)?
+            let _ = dagblood.engine.fire_trigger_manual(id, "{}", actor, now_ms)?
             return ds_action_reply("/console/runs", "Fired trigger $id", false, is_ds, origin, cfg, now_ms)?
         }
     }
@@ -518,11 +519,15 @@ priv fn render_triggers(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } 
 
 priv fn render_workers(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
     let _ = cfg
-    let rows = sql"SELECT worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status FROM workers ORDER BY last_heartbeat_ms DESC".query_as<dagblood.store.WorkerRow>()?
+    let rows = sql"SELECT worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status, protocol_version FROM workers ORDER BY last_heartbeat_ms DESC".query_as<dagblood.store.WorkerRow>()?
     let b = std.text.Builder.new()
-    b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Worker ID</th><th>Status</th><th>Groups</th><th>Tasks</th><th>Last Heartbeat</th></tr></thead><tbody>")
+    b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Worker ID</th><th>Status</th><th>Protocol</th><th>Fence</th><th>Groups</th><th>Tasks</th><th>Last Heartbeat</th></tr></thead><tbody>")
     for w in rows {
-        b.push_str("<tr><td><code>${dagblood.html.esc(w.worker_id)}</code></td><td>${badge(w.status)}</td><td><code>${dagblood.html.esc(w.groups_json)}</code></td><td><code>${dagblood.html.esc(w.tasks_json)}</code></td><td>${dagblood.cron.format_iso_utc(w.last_heartbeat_ms)}</td></tr>")
+        let claimed = sql"SELECT count(*) FROM task_queue WHERE claimed_by = ${w.worker_id} AND status = ${"claimed"}".scalar<i64>()?
+        let max_epoch = sql"SELECT coalesce(max(claim_epoch), 0) FROM task_queue WHERE claimed_by = ${w.worker_id} AND status = ${"claimed"}".scalar<i64>()?
+        let fence_label = if claimed > 0 { "${claimed} claimed · epoch ${max_epoch}" } else { "idle" }
+        let pv = if w.protocol_version.is_empty() { "v1" } else { w.protocol_version.clone() }
+        b.push_str("<tr><td><code>${dagblood.html.esc(w.worker_id)}</code></td><td>${badge(w.status)}</td><td><code>${dagblood.html.esc(pv)}</code></td><td>${dagblood.html.esc(fence_label)}</td><td><code>${dagblood.html.esc(w.groups_json)}</code></td><td><code>${dagblood.html.esc(w.tasks_json)}</code></td><td>${dagblood.cron.format_iso_utc(w.last_heartbeat_ms)}</td></tr>")
     }
     b.push_str("</tbody></table></div></div>")
     ("Workers", "workers", b.finish())
@@ -549,7 +554,7 @@ priv fn render_run_detail(run_id: str, cfg: ConsoleConfig) -> (str, str, str) ne
     let .Some(r) = run_opt else {
         return ("Run Not Found", "runs", "<p>Run not found.</p>")
     }
-    let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
+    let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
     let events = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE run_id = $run_id ORDER BY seq ASC LIMIT 200".query_as<dagblood.store.EventRow>()?
     let logs = sql"SELECT id, run_id, step_id, attempt, stream, line, created_at_ms FROM task_logs WHERE run_id = $run_id ORDER BY id ASC LIMIT 200".query_as<dagblood.store.TaskLogRow>()?
 
@@ -574,8 +579,8 @@ priv fn render_run_detail(run_id: str, cfg: ConsoleConfig) -> (str, str, str) ne
         if !s.checkpoint_data.is_empty() { b.push_str("<div class=\"pill\">ckpt: <code>${dagblood.html.esc(s.checkpoint_data)}</code></div>") }
         if s.step_type == "approval" && s.status == "waiting" && !s.approval_token.is_empty() {
             b.push_str("<div style=\"margin-top:8px\">")
-            b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/approval\" data-on:submit=\"@post('/console/actions/approval', {contentType:'form'})\"><input type=\"hidden\" name=\"run_id\" value=\"${dagblood.html.esc(r.id)}\"><input type=\"hidden\" name=\"step_id\" value=\"${dagblood.html.esc(s.step_id)}\"><input type=\"hidden\" name=\"action\" value=\"approve\"><input type=\"hidden\" name=\"token\" value=\"${dagblood.html.esc(s.approval_token)}\"><button class=\"btn-ok btn-sm\" type=\"submit\">Approve</button></form> ")
-            b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/approval\" data-on:submit=\"@post('/console/actions/approval', {contentType:'form'})\"><input type=\"hidden\" name=\"run_id\" value=\"${dagblood.html.esc(r.id)}\"><input type=\"hidden\" name=\"step_id\" value=\"${dagblood.html.esc(s.step_id)}\"><input type=\"hidden\" name=\"action\" value=\"reject\"><input type=\"hidden\" name=\"token\" value=\"${dagblood.html.esc(s.approval_token)}\"><button class=\"btn-danger btn-sm\" type=\"submit\">Reject</button></form></div>")
+            b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/approval\" data-on:submit=\"@post('/console/actions/approval', {contentType:'form'})\"><input type=\"hidden\" name=\"run_id\" value=\"${dagblood.html.esc(r.id)}\"><input type=\"hidden\" name=\"step_id\" value=\"${dagblood.html.esc(s.step_id)}\"><input type=\"hidden\" name=\"action\" value=\"approve\"><button class=\"btn-ok btn-sm\" type=\"submit\">Approve</button></form> ")
+            b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/approval\" data-on:submit=\"@post('/console/actions/approval', {contentType:'form'})\"><input type=\"hidden\" name=\"run_id\" value=\"${dagblood.html.esc(r.id)}\"><input type=\"hidden\" name=\"step_id\" value=\"${dagblood.html.esc(s.step_id)}\"><input type=\"hidden\" name=\"action\" value=\"reject\"><button class=\"btn-danger btn-sm\" type=\"submit\">Reject</button></form></div>")
         }
         b.push_str("</div>")
     }

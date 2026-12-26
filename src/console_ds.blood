@@ -47,11 +47,10 @@ priv fn render_approvals_tbody_html() -> str needs { sql.Db } fails { sql.Error 
     for a in rows {
         let rid = dagblood.html.esc(a.run_id)
         let sid = dagblood.html.esc(a.step_id)
-        let tok = dagblood.html.esc(a.approval_token)
         let rshort = dagblood.html.esc(short_id(a.run_id, 14))
         b.push_str("<div class=\"timer-item\"><div class=\"timer-top\"><span><b>$sid</b> · <code title=\"$rid\">$rshort</code></span><span>")
-        b.push_str("<button type=\"button\" class=\"btn-ok btn-sm\" data-rid=\"$rid\" data-sid=\"$sid\" data-tok=\"$tok\" data-on:click=\"@post('/console/ds/approval', {payload:{run_id:evt.currentTarget.dataset.rid,step_id:evt.currentTarget.dataset.sid,token:evt.currentTarget.dataset.tok,action:'approve'}})\">Approve</button> ")
-        b.push_str("<button type=\"button\" class=\"btn-danger btn-sm\" data-rid=\"$rid\" data-sid=\"$sid\" data-tok=\"$tok\" data-on:click=\"@post('/console/ds/approval', {payload:{run_id:evt.currentTarget.dataset.rid,step_id:evt.currentTarget.dataset.sid,token:evt.currentTarget.dataset.tok,action:'reject'}})\">Reject</button>")
+        b.push_str("<button type=\"button\" class=\"btn-ok btn-sm\" data-rid=\"$rid\" data-sid=\"$sid\" data-on:click=\"@post('/console/ds/approval', {payload:{run_id:evt.currentTarget.dataset.rid,step_id:evt.currentTarget.dataset.sid,action:'approve'}})\">Approve</button> ")
+        b.push_str("<button type=\"button\" class=\"btn-danger btn-sm\" data-rid=\"$rid\" data-sid=\"$sid\" data-on:click=\"@post('/console/ds/approval', {payload:{run_id:evt.currentTarget.dataset.rid,step_id:evt.currentTarget.dataset.sid,action:'reject'}})\">Reject</button>")
         b.push_str("</span></div></div>")
     }
     b.push_str("</div>")
@@ -59,7 +58,7 @@ priv fn render_approvals_tbody_html() -> str needs { sql.Db } fails { sql.Error 
 }
 
 priv fn render_tasks_tbody_html() -> str needs { sql.Db } fails { sql.Error } {
-    let tasks = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status IN (${"pending"}, ${"claimed"}) ORDER BY priority DESC, id ASC LIMIT 20".query_as<dagblood.store.TaskRow>()?
+    let tasks = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status IN (${"pending"}, ${"claimed"}) ORDER BY priority DESC, id ASC LIMIT 20".query_as<dagblood.store.TaskRow>()?
     if tasks.is_empty() {
         return "<tbody id=\"tbl-tasks\"><tr><td colspan=\"5\" class=\"empty\">Task queue idle</td></tr></tbody>"
     }
@@ -68,15 +67,24 @@ priv fn render_tasks_tbody_html() -> str needs { sql.Db } fails { sql.Error } {
     for t in tasks {
         let rid = dagblood.html.esc(t.run_id)
         let sid = dagblood.html.esc(t.step_id)
-        let nonce = dagblood.html.esc(t.dispatch_nonce)
         let tname = dagblood.html.esc(t.task_name)
         b.push_str("<tr><td><code>$tname</code></td><td><code>$sid</code></td><td>${badge(t.status)}</td><td>${t.attempt}/${t.iteration}</td><td style=\"white-space:nowrap\">")
-        b.push_str("<button type=\"button\" class=\"btn-ok btn-sm\" data-rid=\"$rid\" data-sid=\"$sid\" data-nonce=\"$nonce\" data-on:click=\"@post('/console/ds/task-resolve', {payload:{run_id:evt.currentTarget.dataset.rid,step_id:evt.currentTarget.dataset.sid,nonce:evt.currentTarget.dataset.nonce,action:'complete',output:$$taskOutput}})\">Complete</button> ")
-        b.push_str("<button type=\"button\" class=\"btn-danger btn-sm\" data-rid=\"$rid\" data-sid=\"$sid\" data-nonce=\"$nonce\" data-on:click=\"@post('/console/ds/task-resolve', {payload:{run_id:evt.currentTarget.dataset.rid,step_id:evt.currentTarget.dataset.sid,nonce:evt.currentTarget.dataset.nonce,action:'fail'}})\">Fail</button>")
+        b.push_str("<button type=\"button\" class=\"btn-ok btn-sm\" data-rid=\"$rid\" data-sid=\"$sid\" data-on:click=\"@post('/console/ds/task-resolve', {payload:{run_id:evt.currentTarget.dataset.rid,step_id:evt.currentTarget.dataset.sid,action:'complete',output:$$taskOutput}})\">Complete</button> ")
+        b.push_str("<button type=\"button\" class=\"btn-danger btn-sm\" data-rid=\"$rid\" data-sid=\"$sid\" data-on:click=\"@post('/console/ds/task-resolve', {payload:{run_id:evt.currentTarget.dataset.rid,step_id:evt.currentTarget.dataset.sid,action:'fail'}})\">Fail</button>")
         b.push_str("</td></tr>")
     }
     b.push_str("</tbody>")
     b.finish()
+}
+
+pub fn run_duration_ms(r: dagblood.store.RunRow, now_ms: i64) -> i64 {
+    if r.completed_at_ms > 0 && r.started_at_ms > 0 && r.completed_at_ms >= r.started_at_ms {
+        r.completed_at_ms - r.started_at_ms
+    } else if r.status == "running" && r.started_at_ms > 0 && now_ms >= r.started_at_ms {
+        now_ms - r.started_at_ms
+    } else {
+        0
+    }
 }
 
 priv fn render_runs_tbody_html(now_ms: i64) -> str needs { sql.Db } fails { sql.Error } {
@@ -87,13 +95,7 @@ priv fn render_runs_tbody_html(now_ms: i64) -> str needs { sql.Db } fails { sql.
     let b = std.text.Builder.new()
     b.push_str("<tbody id=\"tbl-runs\">")
     for r in rows {
-        let dur: i64 = if r.completed_at_ms > 0 && r.started_at_ms > 0 && r.completed_at_ms >= r.started_at_ms {
-            r.completed_at_ms - r.started_at_ms
-        } else if r.status == "running" && r.started_at_ms > 0 && now_ms >= r.started_at_ms {
-            now_ms - r.started_at_ms
-        } else {
-            0
-        }
+        let dur = run_duration_ms(r, now_ms)
         let rid = dagblood.html.esc(r.id)
         let rshort = dagblood.html.esc(short_id(r.id, 10))
         let wf_full = dagblood.html.esc(r.workflow_name)
@@ -241,6 +243,7 @@ pub fn handle_ds_live(
 }
 
 /// Handle `POST /console/ds/*action` for all interactive Studio and row actions.
+// bandage-ignore-next-line high-complexity -- top-level dispatcher/renderer keeps route and response mapping together
 pub fn handle_ds_action(
     action: str,
     query: str,
@@ -351,7 +354,7 @@ pub fn handle_ds_action(
                 "run_terminal" => "{\"source_workflow\":${dagblood.json.quote(sig.str_or("trgSrcWf", ""))},\"status\":${dagblood.json.quote(sig.str_or("trgSrcSt", "completed"))}}"
                 _ => "{}"
             }
-            match dagblood.trigger.create_trigger(dagblood.trigger.CreateTriggerRequest {
+            match dagblood.engine.create_trigger(dagblood.engine.CreateTriggerRequest {
                 id: tid,
                 workflow_name: wf,
                 kind: kind,
@@ -374,7 +377,7 @@ pub fn handle_ds_action(
             toast_err = true
         } else if kind == "subject" {
             let subj = sig.str_or("evSubject", "")
-            match dagblood.trigger.publish_subject_event(subj, payload, now_ms)? {
+            match dagblood.engine.publish_subject_event(subj, payload, now_ms)? {
                 .Ok(started) => toast_msg = "Published $subj → ${started.len()} run(s)"
                 .Err(e) => {
                     toast_msg = e.message
@@ -383,7 +386,7 @@ pub fn handle_ds_action(
             }
         } else if kind == "webhook" {
             let path = sig.str_or("evHook", "")
-            match dagblood.trigger.fire_webhook(path, payload, now_ms)? {
+            match dagblood.engine.fire_webhook(path, payload, now_ms)? {
                 .Ok(started) => toast_msg = "Webhook /hooks/$path fired (${started.len()} run(s))"
                 .Err(e) => {
                     toast_msg = e.message
@@ -429,7 +432,7 @@ pub fn handle_ds_action(
         let rid = sig.str_or("run_id", "")
         let sid = sig.str_or("step_id", "")
         let act = sig.str_or("action", "approve")
-        let tok = sig.str_or("token", "")
+        let tok = dagblood.store.approval_token_for_step(rid.clone(), sid.clone())?
         match dagblood.engine.resolve_approval(rid, sid, act, tok, actor, now_ms)? {
             .Ok(()) => toast_msg = "Approval ${act}d for $sid"
             .Err(e) => {
@@ -440,35 +443,43 @@ pub fn handle_ds_action(
     } else if action == "task-resolve" {
         let rid = sig.str_or("run_id", "")
         let sid = sig.str_or("step_id", "")
-        let nonce = sig.str_or("nonce", "")
         let act = sig.str_or("action", "complete")
-        if act == "complete" {
-            let out_s = sig.str_or("output", "{\"ok\":true}")
-            let o_check: Option<dagblood.json.JsonVal> = try dagblood.json.parse(out_s)
-            if o_check is .None {
-                toast_msg = "Invalid task output JSON"
+        let fence_opt = dagblood.store.active_claim_fence(rid.clone(), sid.clone())?
+        match fence_opt {
+            .None => {
+                toast_msg = "No active task claim for $sid"
                 toast_err = true
-            } else {
-                match dagblood.engine.complete_step(rid, sid, nonce, out_s, now_ms)? {
-                    .Ok(()) => toast_msg = "Task $sid → complete"
-                    .Err(e) => {
-                        toast_msg = e.message
-                        toast_err = true
-                    }
-                }
             }
-        } else {
-            match dagblood.engine.fail_step(rid, sid, nonce, "failed from dashboard", now_ms)? {
-                .Ok(()) => toast_msg = "Task $sid → fail"
-                .Err(e) => {
-                    toast_msg = e.message
-                    toast_err = true
+            .Some(fence) => {
+                if act == "complete" {
+                    let out_s = sig.str_or("output", "{\"ok\":true}")
+                    let o_check: Option<dagblood.json.JsonVal> = try dagblood.json.parse(out_s)
+                    if o_check is .None {
+                        toast_msg = "Invalid task output JSON"
+                        toast_err = true
+                    } else {
+                        match dagblood.engine.complete_step(rid, sid, fence.dispatch_nonce.clone(), out_s, now_ms, fence.claim_epoch)? {
+                            .Ok(()) => toast_msg = "Task $sid → complete"
+                            .Err(e) => {
+                                toast_msg = e.message
+                                toast_err = true
+                            }
+                        }
+                    }
+                } else {
+                    match dagblood.engine.fail_step(rid, sid, fence.dispatch_nonce.clone(), "failed from dashboard", now_ms, fence.claim_epoch)? {
+                        .Ok(()) => toast_msg = "Task $sid → fail"
+                        .Err(e) => {
+                            toast_msg = e.message
+                            toast_err = true
+                        }
+                    }
                 }
             }
         }
     } else if action == "trigger-fire" {
         let tid = sig.str_or("id", "")
-        match dagblood.trigger.fire_trigger_manual(tid, "{}", actor, now_ms)? {
+        match dagblood.engine.fire_trigger_manual(tid, "{}", actor, now_ms)? {
             .Ok(r) => toast_msg = "Fired trigger $tid → ${r.id}"
             .Err(e) => {
                 toast_msg = e.message
@@ -478,7 +489,7 @@ pub fn handle_ds_action(
     } else if action == "trigger-toggle" {
         let tid = sig.str_or("id", "")
         let en = sig.bool_or("enabled", true)
-        match dagblood.trigger.set_trigger_enabled(tid, en, actor, now_ms)? {
+        match dagblood.engine.set_trigger_enabled(tid, en, actor, now_ms)? {
             .Ok(()) => toast_msg = if en { "Trigger $tid enabled" } else { "Trigger $tid paused" }
             .Err(e) => {
                 toast_msg = e.message

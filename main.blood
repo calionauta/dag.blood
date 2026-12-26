@@ -64,10 +64,21 @@ pub fn main() needs {
     }
 }
 
+/// Seed env-derived app settings defaults after migration.
+pub fn seed_app_settings() needs { sql.Db, std.sys.Env } fails { sql.Error } {
+    let env_default = std.sys.Env.var("DAGBLOOD_ENV") ?? "development"
+    if dagblood.store.app_setting_get("env", "")?.is_empty() {
+        dagblood.store.app_setting_put("env", env_default)?
+    }
+}
+
 priv fn run_serve(cfg: dagblood.console.ConsoleConfig) needs {
     std.sys.Stdio,
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
+    std.sys.Dns,
+    std.sys.TlsRoots,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
@@ -80,8 +91,11 @@ priv fn run_serve(cfg: dagblood.console.ConsoleConfig) needs {
         else { "disabled (non-loopback without auth returns 503)" }
 
     try {
-        provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions {}), dagblood.console.LiveConfig(cfg), dagblood.api.DagBloodApp } {
+        dagblood.store.ensure_db_file_mode(cfg.db_path.clone())?
+        provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions {}), dagblood.console.LiveConfig(cfg), std.sys.SystemFs, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), dagblood.api.DagBloodApp } {
             dagblood.store.migrate()?
+            seed_app_settings()?
+            let _ = dagblood.store.ensure_db_file_mode(cfg.db_path.clone())?
             let listener = http.listen_on(ip, port)?
             defer { std.sys.Net.close(move listener) ?? () }
             let signals = std.sys.Signals.open([.Int, .Term])?

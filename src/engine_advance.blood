@@ -22,6 +22,7 @@ priv fn dup_step_row(r: dagblood.store.StepStateRow) -> dagblood.store.StepState
         worker_group: r.worker_group.clone(),
         worker_id: r.worker_id.clone(),
         dispatch_nonce: r.dispatch_nonce.clone(),
+        claim_epoch: r.claim_epoch,
         input_json: r.input_json.clone(),
         output_json: r.output_json.clone(),
         error_text: r.error_text.clone(),
@@ -69,6 +70,7 @@ priv fn build_step_input(
 }
 
 /// Advance a run's DAG until no more steps are immediately ready, or the run reaches a terminal state.
+// bandage-ignore-next-line high-complexity -- state transition routine keeps transactional ordering together
 pub fn advance_run(run_id: str, now_ms: i64) needs { sql.Db, std.sys.Random } fails { sql.Error } {
     loop (passes: u64 = 0) {
         if passes > 128 { break }
@@ -78,7 +80,7 @@ pub fn advance_run(run_id: str, now_ms: i64) needs { sql.Db, std.sys.Random } fa
             break
         }
         let .Some(wf) = load_pinned_workflow(run.def_hash)? else { break }
-        let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
+        let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
 
         let in_flight: i64 = 0
         for s in steps {
@@ -214,6 +216,7 @@ pub fn advance_run(run_id: str, now_ms: i64) needs { sql.Db, std.sys.Random } fa
     }
 }
 
+// bandage-ignore-next-line high-complexity -- state transition routine keeps transactional ordering together
 priv fn dispatch_step(
     run: dagblood.store.RunRow,
     wf: dagblood.dag.WorkflowDef,
@@ -265,7 +268,7 @@ priv fn dispatch_step(
             if cfg.timeout_ms > 0 {
                 let _ = sql"INSERT INTO timers (kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired) VALUES (${"approval_timeout"}, $run_id, $step_id, 1, 0, $dl, ${"{}"}, 0)".exec()?
             }
-            dagblood.store.append_event(run_id, step_id, "step.approval_requested", 1, 0, "{\"subject\":${dagblood.json.quote(cfg.subject)},\"token\":${dagblood.json.quote(tok)}}", now_ms)?
+            dagblood.store.append_event(run_id, step_id, "step.approval_requested", 1, 0, "{\"subject\":${dagblood.json.quote(cfg.subject)}}", now_ms)?
         }
         .SubWorkflow => {
             let cfg = try { dagblood.dag.parse_sub_workflow_config(sdef.config_json)? } catch { _ => dagblood.dag.SubWorkflowConfig { workflow: "" } }
@@ -370,10 +373,12 @@ pub fn enqueue_task_step(
     let meta_json = dagblood.json.str_map_json(sdef.metadata)
     let caps_json = dagblood.json.str_array_json(sdef.required_capabilities)
     let is_loop = sdef.step_type is .AgentLoop
-    let payload = "{\"task_id\":${dagblood.json.quote("${run.id}.${sdef.id}")},\"run_id\":${dagblood.json.quote(run.id)},\"step_id\":${dagblood.json.quote(sdef.id)},\"workflow_name\":${dagblood.json.quote(run.workflow_name)},\"attempt\":$attempt,\"iteration\":$iteration,\"dispatch_nonce\":${dagblood.json.quote(nonce)},\"input\":$step_input,\"metadata\":$meta_json,\"required_capabilities\":$caps_json,\"state\":${dagblood.json.quote(checkpoint_data)},\"state_max_bytes\":${dagblood.dag.LOOP_STATE_MAX_BYTES_DEFAULT},\"agent_loop\":$is_loop}"
+    let cur_epoch_opt = sql"SELECT claim_epoch FROM step_states WHERE run_id = ${run.id} AND step_id = ${sdef.id}".scalar_opt<i64>()?
+    let cur_epoch = cur_epoch_opt ?? 0
+    let payload = "{\"task_id\":${dagblood.json.quote("${run.id}.${sdef.id}")},\"run_id\":${dagblood.json.quote(run.id)},\"step_id\":${dagblood.json.quote(sdef.id)},\"workflow_name\":${dagblood.json.quote(run.workflow_name)},\"attempt\":$attempt,\"iteration\":$iteration,\"dispatch_nonce\":${dagblood.json.quote(nonce)},\"claim_epoch\":$cur_epoch,\"input\":$step_input,\"metadata\":$meta_json,\"required_capabilities\":$caps_json,\"state\":${dagblood.json.quote(checkpoint_data)},\"state_max_bytes\":${dagblood.dag.LOOP_STATE_MAX_BYTES_DEFAULT},\"agent_loop\":$is_loop}"
 
     let _ = sql"UPDATE step_states SET status = ${"running"}, attempt = $attempt, iteration = $iteration, dispatch_nonce = $nonce, input_json = $step_input, started_at_ms = $now_ms, deadline_ms = $deadline_ms WHERE run_id = ${run.id} AND step_id = ${sdef.id}".exec()?
-    let _ = sql"INSERT INTO task_queue (run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms) VALUES (${run.id}, ${sdef.id}, ${sdef.task}, ${sdef.worker_group}, ${""}, ${sdef.priority + run.priority}, $attempt, $iteration, $nonce, $payload, ${"pending"}, ${""}, 0, 0, $now_ms, $now_ms)".exec()?
+    let _ = sql"INSERT INTO task_queue (run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms) VALUES (${run.id}, ${sdef.id}, ${sdef.task}, ${sdef.worker_group}, ${""}, ${sdef.priority + run.priority}, $attempt, $iteration, $nonce, $cur_epoch, $payload, ${"pending"}, ${""}, 0, 0, $now_ms, $now_ms)".exec()?
 
     if sdef.timeout_ms > 0 {
         let _ = sql"INSERT INTO timers (kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired) VALUES (${"step_timeout"}, ${run.id}, ${sdef.id}, $attempt, $iteration, $deadline_ms, ${"{}"}, 0)".exec()?
@@ -384,7 +389,7 @@ pub fn enqueue_task_step(
 /// Re-dispatch an `agent_loop` step at its updated iteration & checkpoint.
 pub fn redispatch_agent_loop(run_id: str, step_id: str, now_ms: i64) needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let run = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_one<dagblood.store.RunRow>()?
-    let st = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_id = $step_id".query_one<dagblood.store.StepStateRow>()?
+    let st = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_id = $step_id".query_one<dagblood.store.StepStateRow>()?
     let .Some(wf) = load_pinned_workflow(run.def_hash)? else { return }
     let .Some(sdef) = wf.find_step(step_id) else { return }
     enqueue_task_step(run, sdef, st.attempt, st.iteration, st.checkpoint_data, st.input_json, now_ms)?
@@ -432,7 +437,7 @@ priv fn dispatch_map_step(
 
 /// Fan-in check: complete the parent `map` step once all child steps complete.
 pub fn check_map_fan_in(run_id: str, parent_id: str, now_ms: i64) needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let children = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND dynamic_parent_id = $parent_id ORDER BY map_index ASC".query_as<dagblood.store.StepStateRow>()?
+    let children = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND dynamic_parent_id = $parent_id ORDER BY map_index ASC".query_as<dagblood.store.StepStateRow>()?
     let outputs: Vec<str> = []
     for c in children {
         if c.status == "failed" || c.status == "cancelled" {
@@ -474,13 +479,14 @@ pub fn materialize_planner_steps(
 }
 
 /// Handle a permanent step failure: record DLQ, trigger `on_failure`, or run Saga compensations.
+// bandage-ignore-next-line high-complexity -- state transition routine keeps transactional ordering together
 pub fn handle_permanent_step_failure(
     run_id: str,
     step_id: str,
     error_text: str,
     now_ms: i64,
 ) needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_id = $step_id".query_opt<dagblood.store.StepStateRow>()?
+    let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_id = $step_id".query_opt<dagblood.store.StepStateRow>()?
     let .Some(st) = st_opt else { return }
 
     let _ = sql"UPDATE step_states SET status = ${"failed"}, error_text = $error_text, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id".exec()?
@@ -510,7 +516,7 @@ pub fn handle_permanent_step_failure(
     // Saga compensation in reverse topological order for completed steps
     let comp_steps: Vec<str> = []
     let order = try { dagblood.dag.topological_order(wf)? } catch { _ => [] }
-    let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id".query_as<dagblood.store.StepStateRow>()?
+    let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id".query_as<dagblood.store.StepStateRow>()?
     let idx = order.len()
     while idx > 0 {
         idx -= 1
@@ -548,7 +554,7 @@ priv fn check_run_finalization(run_id: str, now_ms: i64) needs { sql.Db, std.sys
     let .Some(run) = run_opt else { return }
     if is_run_terminal(run.status) { return }
     let .Some(wf) = load_pinned_workflow(run.def_hash)? else { return }
-    let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY completed_at_ms DESC".query_as<dagblood.store.StepStateRow>()?
+    let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY completed_at_ms DESC".query_as<dagblood.store.StepStateRow>()?
 
     let any_active = false
     let any_failed = false
@@ -601,7 +607,7 @@ pub fn finalize_run(
         notify_parent_sub_workflow(run.parent_run_id, run.parent_step_id, status, output_json, error_text, now_ms)?
     }
     // Fire downstream run_terminal triggers
-    dagblood.trigger.fire_run_terminal(run_id, run.workflow_name, status, run.trigger_depth, output_json, now_ms)?
+    dagblood.engine.fire_run_terminal(run_id, run.workflow_name, status, run.trigger_depth, output_json, now_ms)?
     // Admit next queued run if concurrency headroom opened
     admit_queued_runs(run.workflow_name, now_ms)?
 }

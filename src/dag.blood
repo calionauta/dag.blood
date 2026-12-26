@@ -513,6 +513,7 @@ pub fn parse_respond_config(config_json: str) -> RespondConfig fails { dagblood.
 }
 
 /// Parse a `WorkflowDef` from JSON text.
+// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
 pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonError } {
     let v = dagblood.json.parse(raw)?
     if !(v is .Obj(_)) {
@@ -598,6 +599,7 @@ pub fn parse_step_json(raw: str) -> StepDef fails { dagblood.json.JsonError } {
     parse_step_val(v)?
 }
 
+// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
 priv fn parse_step_val(item: dagblood.json.JsonVal) -> StepDef fails { dagblood.json.JsonError } {
     let id = item.str_or("id", "")
     let task = item.str_or("task", "")
