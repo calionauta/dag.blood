@@ -1,0 +1,309 @@
+namespace dagblood.tests
+
+layer WsLoopbackCfg(dir: str): dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            data_dir: dir.clone(),
+            workspace_quota_bytes: 67_108_864,
+            artifact_wait_ms: 5_000,
+        }
+    }
+}
+
+priv fn ws_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn ws_poll_fence(body: str) -> (i64, i64, str, str) fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse(body)?
+    let task_val = v.get("task") ?? .Null
+    let qid = v.i64_or("queue_id", 0)
+    let ep = v.i64_or("claim_epoch", task_val.i64_or("claim_epoch", 0))
+    let nonce = v.str_or("dispatch_nonce", task_val.str_or("dispatch_nonce", ""))
+    let rid = task_val.str_or("run_id", "")
+    let sid = task_val.str_or("step_id", "")
+    (qid, ep, nonce, "${rid}.${sid}")
+}
+
+priv fn ws_lint_cfg() -> datastar.lint.LintConfig {
+    datastar.lint.LintConfig {
+        allowed_data_attrs: [
+            "data-rid",
+            "data-sid",
+            "data-tid",
+            "data-en",
+            "data-dag-json",
+            "data-step-states",
+            "data-stream-resume-seq",
+        ],
+    }
+}
+
+priv fn verify_ws_config_parsers() {
+    assert dagblood.workspace.parse_workspace_quota_bytes("") == .Ok(67_108_864)
+    assert dagblood.workspace.parse_workspace_quota_bytes("0") == .Ok(0)
+    assert dagblood.workspace.parse_workspace_quota_bytes("1024") == .Ok(1024)
+    assert dagblood.workspace.parse_workspace_quota_bytes("-1") is .Err(_)
+    assert dagblood.workspace.parse_workspace_quota_bytes("nope") is .Err(_)
+
+    assert dagblood.workspace.parse_artifact_wait_ms("") == .Ok(5_000)
+    assert dagblood.workspace.parse_artifact_wait_ms("0") == .Ok(0)
+    assert dagblood.workspace.parse_artifact_wait_ms("80") == .Ok(80)
+    assert dagblood.workspace.parse_artifact_wait_ms("-5") is .Err(_)
+    assert dagblood.workspace.parse_artifact_wait_ms("5ms") is .Err(_)
+}
+
+priv fn verify_ws_seed_validation_and_materialization(
+    data_dir: str,
+) -> str needs { sql.Db, http.App, std.sys.Fs, std.sys.Clock } fails { sql.Error, dagblood.json.JsonError } {
+    // Reject traversal, duplicate path, negative quota, and over-quota seeds fail-fast with zero persisted workflow.
+    let bad_wfs = [
+        "{\"name\":\"ws-bad-trav\",\"workspace\":{\"initial_files\":[{\"path\":\"../escape.txt\",\"content\":\"x\"}]},\"steps\":[{\"id\":\"s1\",\"task\":\"ws.work\"}]}",
+        "{\"name\":\"ws-bad-abs\",\"workspace\":{\"initial_files\":[{\"path\":\"/etc/passwd\",\"content\":\"x\"}]},\"steps\":[{\"id\":\"s1\",\"task\":\"ws.work\"}]}",
+        "{\"name\":\"ws-bad-dup\",\"workspace\":{\"initial_files\":[{\"path\":\"a.txt\",\"content\":\"1\"},{\"path\":\"./a.txt\",\"content\":\"2\"}]},\"steps\":[{\"id\":\"s1\",\"task\":\"ws.work\"}]}",
+        "{\"name\":\"ws-bad-negq\",\"workspace\":{\"quota_bytes\":-10},\"steps\":[{\"id\":\"s1\",\"task\":\"ws.work\"}]}",
+        "{\"name\":\"ws-bad-overq\",\"workspace\":{\"quota_bytes\":3,\"initial_files\":[{\"path\":\"big.txt\",\"content\":\"1234\"}]},\"steps\":[{\"id\":\"s1\",\"task\":\"ws.work\"}]}",
+    ]
+    let wf_base = dagblood.store.count_table("workflow_defs")?
+    for spec in bad_wfs {
+        let r = http.call(.Post, "/workflows", "", spec)
+        assert r.status == 422
+    }
+    assert dagblood.store.count_table("workflow_defs")? == wf_base
+
+    // Valid workflow with quota and initial seed files.
+    let ok_wf = "{\"name\":\"ws-ok\",\"workspace\":{\"quota_bytes\":64,\"initial_files\":[{\"path\":\"seeds/hello.txt\",\"content\":\"hello seed\"}]},\"steps\":[{\"id\":\"s1\",\"task\":\"ws.work\"}]}"
+    let r_wf = http.call(.Post, "/workflows", "", ok_wf)
+    assert r_wf.status == 201
+
+    // Negative per-run quota override rejected fail-fast (400).
+    let r_neg = http.call(.Post, "/runs", "", "{\"workflow\":\"ws-ok\",\"workspace_quota_bytes\":-1}")
+    assert r_neg.status == 400
+
+    // Per-run quota override smaller than seed fails with 413 and emits workspace.quota_rejected.
+    let rej_before = sql"SELECT count(*) FROM events WHERE event_type = ${"workspace.quota_rejected"}".scalar<i64>()?
+    let r_tiny = http.call(.Post, "/runs", "", "{\"workflow\":\"ws-ok\",\"workspace_quota_bytes\":4}")
+    assert r_tiny.status == 413
+    assert ws_body_str(r_tiny).contains("workspace_quota_exceeded")
+    assert sql"SELECT count(*) FROM events WHERE event_type = ${"workspace.quota_rejected"}".scalar<i64>()? == rej_before + 1
+
+    // Valid start materializes seed file onto <data_dir>/workspaces/<run_id>.
+    let r_run = http.call(.Post, "/runs", "", "{\"workflow\":\"ws-ok\",\"input\":{}}")
+    assert r_run.status == 201
+    let run_id = dagblood.json.parse(ws_body_str(r_run))?.str_or("id", "")
+    let seed_disk = "${data_dir}/workspaces/$run_id/seeds/hello.txt"
+    let exists = try { std.sys.Fs.exists(seed_disk)? } catch { _ => false }
+    assert exists
+    let r_dl = http.call(.Get, "/runs/$run_id/workspace/seeds/hello.txt")
+    assert r_dl.status == 200
+    assert ws_body_str(r_dl) == "hello seed"
+    run_id
+}
+
+priv fn verify_ws_path_and_symlink_escapes(
+    data_dir: str,
+    run_id: str,
+    task_id: str,
+    epoch: i64,
+    nonce: str,
+) needs { sql.Db, http.App, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    // Traversal string checks via direct API + HTTP routes (including encoded traversal).
+    let bad_paths = ["../escape", "/etc/passwd", "a/../../b", "sub\\evil.txt"]
+    for bp in bad_paths {
+        let r_dir = dagblood.workspace.read_workspace_file(data_dir, run_id, bp)?
+        assert r_dir is .Err(e) && e.status == 403 && e.code == "workspace_path_escape"
+        let w_dir = dagblood.workspace.write_workspace_file(data_dir, run_id, bp, std.bytes.of_str("nope").view_of().to_vec(), "s1")?
+        assert w_dir is .Err(e) && e.status == 403 && e.code == "workspace_path_escape"
+    }
+    let put_trav = http.call(.Put, "/v1/tasks/$task_id/workspace/a%2f..%2f..%2fb", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"content\":\"nope\"}")
+    assert put_trav.status == 403 || put_trav.status == 400 || put_trav.status == 404
+    let get_trav = http.call(.Get, "/runs/$run_id/workspace/a%2f..%2f..%2fb")
+    assert get_trav.status == 403 || get_trav.status == 400 || get_trav.status == 404
+
+    // Real OS symlink inside workspace pointing to an outside file must be denied (403 workspace_path_escape).
+    let outside_file = "${data_dir}/outside-secret.txt"
+    std.sys.Fs.write_atomic(outside_file, std.bytes.of_str("TOP_SECRET_OUTSIDE").view_of())?
+    let ws_root = "${data_dir}/workspaces/$run_id"
+    std.sys.Fs.make_dir_all(ws_root)?
+    let evil_link = "$ws_root/evil-link"
+    std.sys.Fs.symlink(outside_file, evil_link)?
+
+    let r_put_sym = http.call(.Put, "/v1/tasks/$task_id/workspace/evil-link", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"content\":\"pwn\"}")
+    assert r_put_sym.status == 403
+    assert ws_body_str(r_put_sym).contains("workspace_path_escape")
+
+    let r_get_sym_w = http.call(.Get, "/v1/tasks/$task_id/workspace/evil-link?protocol_version=v2&claim_epoch=$epoch&dispatch_nonce=$nonce")
+    assert r_get_sym_w.status == 403
+    assert ws_body_str(r_get_sym_w).contains("workspace_path_escape")
+
+    let r_get_sym_r = http.call(.Get, "/runs/$run_id/workspace/evil-link")
+    assert r_get_sym_r.status == 403
+    assert ws_body_str(r_get_sym_r).contains("workspace_path_escape")
+
+    let r_get_sym_a = http.call(.Get, "/runs/$run_id/artifacts/evil-link")
+    assert r_get_sym_a.status == 403
+    assert ws_body_str(r_get_sym_a).contains("workspace_path_escape")
+}
+
+priv fn verify_ws_writes_quota_and_recovery(
+    data_dir: str,
+    run_id: str,
+    task_id: str,
+    epoch: i64,
+    nonce: str,
+) needs { sql.Db, http.App, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, dagblood.json.JsonError } {
+    // v1 and absent protocol_version rejected 400 on worker workspace routes.
+    let r_v1_put = http.call(.Put, "/v1/tasks/$task_id/workspace/out.txt", "", "{\"protocol_version\":\"v1\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"content\":\"hi\"}")
+    assert r_v1_put.status == 400
+    let r_abs_put = http.call(.Put, "/v1/tasks/$task_id/workspace/out.txt", "", "{\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"content\":\"hi\"}")
+    assert r_abs_put.status == 400
+    let r_v1_get = http.call(.Get, "/v1/tasks/$task_id/workspace/seeds/hello.txt?protocol_version=v1&claim_epoch=$epoch&dispatch_nonce=$nonce")
+    assert r_v1_get.status == 400
+
+    // Valid fenced PUT (JSON body mode) and raw header mode.
+    let r_put1 = http.call(.Put, "/v1/tasks/$task_id/workspace/out/report.txt", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"content\":\"report-v1\"}")
+    assert r_put1.status == 200
+    let hdrs = "X-Dagblood-Protocol-Version: v2\r\nX-Dagblood-Claim-Epoch: $epoch\r\nX-Dagblood-Dispatch-Nonce: $nonce\r\n"
+    let r_put2 = http.call(.Put, "/v1/tasks/$task_id/workspace/out/raw.txt", hdrs, "raw-bytes")
+    assert r_put2.status == 200
+
+    // Worker fenced GET succeeds with headers and query params.
+    let r_wg = http.call(.Get, "/v1/tasks/$task_id/workspace/out/report.txt", hdrs)
+    assert r_wg.status == 200
+    assert ws_body_str(r_wg) == "report-v1"
+
+    // Quota enforcement (workflow quota=64; seed=10 + report=9 + raw=9 = 28 used; writing 40 bytes -> 68 > 64).
+    let rej_before = sql"SELECT count(*) FROM events WHERE event_type = ${"workspace.quota_rejected"}".scalar<i64>()?
+    let files_before = dagblood.store.count_table("workspace_files")?
+    let big = "0123456789012345678901234567890123456789"
+    let r_over = http.call(.Put, "/v1/tasks/$task_id/workspace/out/too-big.txt", hdrs, big)
+    assert r_over.status == 413
+    assert ws_body_str(r_over).contains("workspace_quota_exceeded")
+    assert sql"SELECT count(*) FROM events WHERE event_type = ${"workspace.quota_rejected"}".scalar<i64>()? == rej_before + 1
+    assert dagblood.store.count_table("workspace_files")? == files_before
+    let not_written = try { std.sys.Fs.exists("${data_dir}/workspaces/$run_id/out/too-big.txt")? } catch { _ => false }
+    assert !not_written
+
+    // Snapshot & crash recovery: wipe workspace directory, verify 404 before restore, restore byte-identical files.
+    let ws_root = "${data_dir}/workspaces/$run_id"
+    std.sys.Fs.remove_tree(ws_root)?
+    assert http.call(.Get, "/runs/$run_id/workspace/out/report.txt").status == 404
+    let restored = dagblood.workspace.restore_run_workspace(data_dir, run_id, 0, 1000)?
+    assert restored is .Ok(3)
+    let r_after = http.call(.Get, "/runs/$run_id/workspace/out/report.txt")
+    assert r_after.status == 200
+    assert ws_body_str(r_after) == "report-v1"
+    let r_raw_after = http.call(.Get, "/runs/$run_id/workspace/out/raw.txt")
+    assert r_raw_after.status == 200
+    assert ws_body_str(r_raw_after) == "raw-bytes"
+    let r_seed_after = http.call(.Get, "/runs/$run_id/workspace/seeds/hello.txt")
+    assert r_seed_after.status == 200
+    assert ws_body_str(r_seed_after) == "hello seed"
+}
+
+priv fn verify_ws_artifacts_and_console(
+    run_id: str,
+    task_id: str,
+    epoch: i64,
+    nonce: str,
+) needs { sql.Db, http.App, std.sys.Fs, std.sys.Clock } fails { sql.Error, dagblood.json.JsonError, datastar.DatastarError } {
+    // Unknown run returns 404.
+    assert http.call(.Get, "/runs/run-does-not-exist/workspace").status == 404
+
+    // REST list summary shows quota & files.
+    let r_list = http.call(.Get, "/runs/$run_id/workspace")
+    assert r_list.status == 200
+    let list_json = dagblood.json.parse(ws_body_str(r_list))?
+    assert list_json.i64_or("quota_bytes", 0) == 64
+    assert list_json.i64_or("file_count", 0) == 3
+    assert list_json.i64_or("used_bytes", 0) == 28
+
+    // Artifact wait while producing step s1 is still running -> 504 artifact_wait_timeout (zero partial bytes).
+    dagblood.store.app_setting_put("dagblood_artifact_wait_ms", "80")?
+    let r_timeout = http.call(.Get, "/runs/$run_id/artifacts/out/report.txt")
+    assert r_timeout.status == 504
+    assert ws_body_str(r_timeout).contains("artifact_wait_timeout")
+    assert !ws_body_str(r_timeout).contains("report-v1")
+
+    // Complete step s1 -> artifact download returns 200 committed bytes.
+    let r_res = http.call(.Post, "/v1/tasks/$task_id/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"output\":{\"done\":true}}")
+    assert r_res.status == 200
+    let r_art_ok = http.call(.Get, "/runs/$run_id/artifacts/out/report.txt")
+    assert r_art_ok.status == 200
+    assert ws_body_str(r_art_ok) == "report-v1"
+
+    // Console /console/runs/{id} displays Workspace / Artifacts section and passes datastar.lint.
+    let r_con = http.call(.Get, "/console/runs/$run_id")
+    assert r_con.status == 200
+    let html = ws_body_str(r_con)
+    assert html.contains("Workspace / Artifacts")
+    assert html.contains("out/report.txt")
+    assert html.contains("/runs/$run_id/workspace/out/report.txt")
+    assert html.contains("/runs/$run_id/artifacts/out/report.txt")
+    let fs = datastar.lint.lint_html(html, ws_lint_cfg())
+    datastar.lint.assert_no_errors(fs)?
+    for f in fs {
+        assert f.code != "UNKNOWN_ATTR"
+    }
+
+    // Failed producing step -> 409 artifact_producer_failed (zero partial bytes).
+    let r_fail_run = http.call(.Post, "/runs", "", "{\"workflow\":\"ws-ok\",\"input\":{}}")
+    assert r_fail_run.status == 201
+    let fail_run_id = dagblood.json.parse(ws_body_str(r_fail_run))?.str_or("id", "")
+    let p_fail = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-ws-fail\",\"tasks\":[\"ws.work\"],\"protocol_version\":\"v2\"}")
+    assert p_fail.status == 200
+    let (_qf, ep_f, nonce_f, tid_f) = ws_poll_fence(ws_body_str(p_fail))?
+    let r_wf_put = http.call(.Put, "/v1/tasks/$tid_f/workspace/out/bad.txt", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep_f,\"dispatch_nonce\":\"$nonce_f\",\"content\":\"never-serve\"}")
+    assert r_wf_put.status == 200
+    assert http.call(.Post, "/v1/tasks/$tid_f/resolve", "", "{\"action\":\"fail\",\"claim_epoch\":$ep_f,\"dispatch_nonce\":\"$nonce_f\",\"error\":\"boom\"}").status == 200
+    let r_art_fail = http.call(.Get, "/runs/$fail_run_id/artifacts/out/bad.txt")
+    assert r_art_fail.status == 409
+    assert ws_body_str(r_art_fail).contains("artifact_producer_failed")
+    assert !ws_body_str(r_art_fail).contains("never-serve")
+}
+
+test "workspace_escape_denied_quota_enforced_and_recovery_visible" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp_dir = "/tmp/dagblood-t9-ws-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        provide { sql.sqlite.Memory, WsLoopbackCfg(tmp_dir), dagblood.api.DagBloodApp } {
+            dagblood.store.migrate()?
+            dagblood.store.app_setting_put("dagblood_data_dir", tmp_dir)?
+            dagblood.store.app_setting_put("dagblood_workspace_quota_bytes", "67108864")?
+            dagblood.store.app_setting_put("dagblood_artifact_wait_ms", "5000")?
+
+            verify_ws_config_parsers()
+            let run_id = verify_ws_seed_validation_and_materialization(tmp_dir)?
+
+            let p = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-ws\",\"tasks\":[\"ws.work\"],\"protocol_version\":\"v2\"}")
+            assert p.status == 200
+            let (_q, epoch, nonce, task_id) = ws_poll_fence(ws_body_str(p))?
+            assert epoch > 0 && !nonce.is_empty()
+
+            verify_ws_path_and_symlink_escapes(tmp_dir, run_id, task_id, epoch, nonce)?
+            verify_ws_writes_quota_and_recovery(tmp_dir, run_id, task_id, epoch, nonce)?
+            verify_ws_artifacts_and_console(run_id, task_id, epoch, nonce)?
+        }
+    }
+}

@@ -1,0 +1,424 @@
+namespace dagblood.tests
+
+layer StorageLoopbackCfg(dir: str): dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            data_dir: dir.clone(),
+            retention_keep_events: 2,
+        }
+    }
+}
+
+layer StorageReadonlyCfg(dir: str): dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            readonly: true,
+            data_dir: dir.clone(),
+            retention_keep_events: 2,
+        }
+    }
+}
+
+layer StorageBasicCfg(dir: str): dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+            password: "secret",
+            data_dir: dir.clone(),
+            retention_keep_events: 500,
+        }
+    }
+}
+
+layer StorageDisabledCfg(dir: str): dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+            data_dir: dir.clone(),
+            retention_keep_events: 500,
+        }
+    }
+}
+
+priv fn storage_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn storage_hdr_str(r: http.Response, name: str) -> str {
+    match r.header(name) {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+}
+
+priv fn assert_bytes_eq(a: Vec<u8>, b: Vec<u8>) {
+    assert a.len() == b.len()
+    let i: u64 = 0
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1
+    }
+}
+
+priv fn assert_no_unknown_attr(fs: Vec<datastar.lint.Finding>) {
+    for f in fs {
+        assert f.code != "UNKNOWN_ATTR"
+    }
+}
+
+priv fn storage_lint_cfg() -> datastar.lint.LintConfig {
+    datastar.lint.LintConfig {
+        allowed_data_attrs: [
+            "data-rid",
+            "data-sid",
+            "data-tid",
+            "data-en",
+            "data-dag-json",
+            "data-step-states",
+            "data-stream-resume-seq",
+        ],
+    }
+}
+
+priv fn verify_config_parsers() {
+    assert dagblood.snapshots.default_data_dir("/var/lib/dagblood/dagblood.db") == "/var/lib/dagblood/dagblood-data"
+    assert dagblood.snapshots.default_data_dir("dagblood.db") == "./dagblood-data"
+    assert dagblood.snapshots.default_data_dir(":memory:") == "./dagblood-data"
+    assert dagblood.snapshots.default_data_dir("/dagblood.db") == "/dagblood-data"
+
+    assert dagblood.snapshots.parse_keep_events("") == .Ok(500)
+    assert dagblood.snapshots.parse_keep_events("0") == .Ok(0)
+    assert dagblood.snapshots.parse_keep_events("42") == .Ok(42)
+    assert dagblood.snapshots.parse_keep_events("-1") is .Err(_)
+    assert dagblood.snapshots.parse_keep_events("abc") is .Err(_)
+    assert dagblood.snapshots.parse_keep_events("12x") is .Err(_)
+}
+
+priv fn verify_multipart_roundtrip_and_restore(
+    tmp_dir: str,
+    run_id: str,
+    secret_val: str,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let raw_bin: Vec<u8> = [0u8, 255u8, 1u8, 127u8, 128u8, 10u8, 0u8, 42u8]
+    let dup_bin: Vec<u8> = [0u8, 255u8, 1u8, 127u8, 128u8, 10u8, 0u8, 42u8]
+    let meta_bin: Vec<u8> = [123u8, 34u8, 107u8, 34u8, 58u8, 49u8, 125u8]
+
+    let expected_raw_hash = dagblood.snapshots.blake3_hex(raw_bin.view_of())
+    let expected_meta_hash = dagblood.snapshots.blake3_hex(meta_bin.view_of())
+    assert expected_raw_hash.len() == 64
+    assert expected_raw_hash != expected_meta_hash
+
+    let parts: Vec<dagblood.snapshots.BlobPart> = [
+        dagblood.snapshots.BlobPart { name: "raw", content_type: "application/octet-stream", data: raw_bin.clone() },
+        dagblood.snapshots.BlobPart { name: "dup", content_type: "application/octet-stream", data: dup_bin },
+        dagblood.snapshots.BlobPart { name: "meta", content_type: "application/json", data: meta_bin.clone() },
+    ]
+    let state_json = "{\"checkpoint_cursor\":7,\"secret_echo\":\"$secret_val\"}"
+    let saved = match dagblood.snapshots.save_multipart_checkpoint(tmp_dir, run_id, "s1", "checkpoint", state_json, parts, 1000)? {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert saved.revision == 1
+    assert !saved.state_json.contains(secret_val)
+    assert saved.state_json.contains("[REDACTED]")
+
+    // BLAKE3 deduplication: raw and dup share one blob row and one file.
+    let (blob_cnt, total_bytes) = dagblood.snapshots.blob_storage_stats()?
+    assert blob_cnt == 2
+    assert total_bytes == (raw_bin.len() + meta_bin.len()).to_i64()
+
+    // Mode 0600 enforced on stored blob files.
+    let raw_file = "${tmp_dir}/blobs/${expected_raw_hash[0..2]}/${expected_raw_hash}"
+    let meta_file = "${tmp_dir}/blobs/${expected_meta_hash[0..2]}/${expected_meta_hash}"
+    assert (std.sys.Fs.stat(raw_file.clone())?.mode & 0o777u16) == 0o600u16
+    assert (std.sys.Fs.stat(meta_file)?.mode & 0o777u16) == 0o600u16
+
+    // Direct get_blob integrity check + corruption detection.
+    let got_raw = match dagblood.snapshots.get_blob(tmp_dir, expected_raw_hash)? {
+        .Ok(b) => b
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert_bytes_eq(got_raw, raw_bin.clone())
+
+    let corrupt: Vec<u8> = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8]
+    std.sys.Fs.write(raw_file.clone(), corrupt)?
+    let bad_res = dagblood.snapshots.get_blob(tmp_dir, expected_raw_hash)?
+    assert bad_res is .Err(_)
+    std.sys.Fs.write(raw_file.clone(), raw_bin.clone())?
+    let os_p = std.path.OsPath.from_str(raw_file)
+    let fd = std.sys.Fs.open_mode_os(os_p, .ReadWriteNoFollow, 0o600u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o600u32)?
+
+    // Overwrite step checkpoint, then restore from snapshot WITHOUT re-running init side effects.
+    dagblood.store.save_step_checkpoint(run_id, "s1", "{\"stale\":true}")?
+    let init_before = sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"run.started"}".scalar<i64>()?
+    let restored = match dagblood.snapshots.restore_run_from_snapshot(tmp_dir, run_id, 1, true, 1050)? {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert restored.snapshot.revision == 1
+    assert restored.parts.len() == 3
+    assert restored.step_states_restored == 1
+    // Parts are returned ordered by part_name ASC: dup, meta, raw.
+    assert restored.parts[0].name == "dup"
+    assert_bytes_eq(restored.parts[0].data.clone(), raw_bin.clone())
+    assert restored.parts[1].name == "meta"
+    assert_bytes_eq(restored.parts[1].data.clone(), meta_bin)
+    assert restored.parts[2].name == "raw"
+    assert_bytes_eq(restored.parts[2].data.clone(), raw_bin)
+
+    let ckpt_after = sql"SELECT checkpoint_data FROM step_states WHERE run_id = $run_id AND step_id = ${"s1"}".scalar<str>()?
+    assert ckpt_after.contains("checkpoint_cursor")
+    assert !ckpt_after.contains(secret_val)
+    let init_after = sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"run.started"}".scalar<i64>()?
+    assert init_after == init_before
+    let restored_ev = sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"snapshot.restored"}".scalar<i64>()?
+    assert restored_ev == 1
+}
+
+priv fn verify_api_and_auth_modes(
+    tmp_dir: str,
+    run_id: str,
+    secret_val: str,
+) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.HostLookup, http.Client } fails { sql.Error, http.RouteConflict } {
+    provide { StorageLoopbackCfg(tmp_dir), dagblood.api.DagBloodApp } {
+        let sn_miss = http.call(.Get, "/runs/nonexistent/snapshots")
+        assert sn_miss.status == 404
+
+        let sn_resp = http.call(.Get, "/runs/$run_id/snapshots")
+        assert sn_resp.status == 200
+        let sn_body = storage_body_str(sn_resp)
+        assert sn_body.contains("checkpoint_cursor")
+        assert sn_body.contains("raw")
+        assert sn_body.contains("meta")
+        assert !sn_body.contains(secret_val)
+
+        let blobs_resp = http.call(.Get, "/v1/storage/blobs")
+        assert blobs_resp.status == 200
+        let blobs_body = storage_body_str(blobs_resp)
+        let parsed = try { dagblood.json.parse(blobs_body)? } catch { _ => .Null }
+        assert parsed.i64_or("blob_count", -1) == 2
+        assert parsed.i64_or("retention_keep_events", -1) == 2
+        assert parsed.str_or("data_dir", "") == tmp_dir
+
+        let bad_prune = http.call(.Post, "/v1/storage/prune", "", "{\"keep_events\":-1}")
+        assert bad_prune.status == 400
+    }
+
+    provide { StorageDisabledCfg(tmp_dir), dagblood.api.DagBloodApp } {
+        assert http.call(.Post, "/v1/storage/prune", "", "{}").status == 503
+    }
+
+    provide { StorageBasicCfg(tmp_dir), dagblood.api.DagBloodApp } {
+        let unauth = http.call(.Post, "/v1/storage/prune", "", "{}")
+        assert unauth.status == 401
+        assert storage_hdr_str(unauth, "WWW-Authenticate").contains("Basic")
+        let authed = http.call(.Post, "/v1/storage/prune", "Authorization: Basic YWRtaW46c2VjcmV0\r\n", "{\"keep_events\":2}")
+        assert authed.status == 200
+    }
+
+    provide { StorageReadonlyCfg(tmp_dir), dagblood.api.DagBloodApp } {
+        assert http.call(.Post, "/v1/storage/prune", "", "{\"keep_events\":2}").status == 403
+        assert http.call(.Post, "/console/actions/storage/prune", "", "keep_events=2").status == 403
+        let ro_html = storage_body_str(http.call(.Get, "/console/storage"))
+        assert ro_html.contains("aria-label=\"Prune terminal runs\" disabled")
+        assert ro_html.contains("Read-only mode: manual retention pruning is disabled.")
+    }
+}
+
+priv fn verify_storage_console(
+    tmp_dir: str,
+    secret_val: str,
+    expected_pruned_total: i64,
+) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.HostLookup, http.Client } fails { sql.Error, http.RouteConflict, datastar.DatastarError } {
+    provide { StorageLoopbackCfg(tmp_dir), dagblood.api.DagBloodApp } {
+        let dash_html = storage_body_str(http.call(.Get, "/console/"))
+        let resp = http.call(.Get, "/console/storage")
+        assert resp.status == 200
+        let html = storage_body_str(resp)
+        assert html.contains("blobs")
+        assert html.contains("run_snapshots")
+        assert html.contains("snapshot_blob_refs")
+        assert html.contains("retention_pruned_events_total")
+        assert html.contains("$expected_pruned_total")
+        assert html.contains(dagblood.html.esc(tmp_dir))
+        assert html.contains("for=\"prune-keep-events\"")
+        assert html.contains("aria-label=\"Prune terminal runs\"")
+        assert html.contains("tbl-scroll")
+        assert html.contains("role=\"status\"")
+        assert !html.contains(secret_val)
+
+        let lint_cfg = storage_lint_cfg()
+        let fs_html = datastar.lint.lint_html(html, lint_cfg)
+        datastar.lint.assert_no_errors(fs_html)?
+        assert_no_unknown_attr(fs_html)
+
+        let ds_resp = http.call(.Post, "/console/actions/storage/prune", "Datastar-Request: true\r\n", "keep_events=2")
+        assert ds_resp.status == 200
+        let ds_body = storage_body_str(ds_resp)
+        let fs_ex = datastar.lint.lint_exchange(dash_html, ds_body, lint_cfg)
+        datastar.lint.assert_no_errors(fs_ex)?
+        assert_no_unknown_attr(fs_ex)
+    }
+}
+
+priv fn append_extra_events_and_logs(
+    run_id: str,
+    ev_n: i64,
+    log_n: i64,
+    base_ts: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let i: i64 = 0
+    while i < ev_n {
+        dagblood.store.append_event(run_id, "s1", "progress", 1, 0, "{\"i\":$i}", base_ts + i)?
+        i += 1
+    }
+    let j: i64 = 0
+    while j < log_n {
+        dagblood.store.append_task_log(run_id, "s1", 1, "stdout", "line $j", base_ts + j)?
+        j += 1
+    }
+}
+
+test "checkpoint_multipart_roundtrip_and_retention_compaction" {
+    verify_config_parsers()
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+    let tmp_dir = "/tmp/dagblood-t8-storage-${std.Uuid.v4()?.text()}"
+    std.sys.Fs.make_dir_all(tmp_dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+    let secret_val = "s3cr3t-t8-snapshot-value-xyz"
+    provide { sql.sqlite.Memory } {
+        dagblood.store.migrate()?
+        dagblood.store.app_setting_put("dagblood_data_dir", tmp_dir)?
+        dagblood.store.app_setting_put("dagblood_retention_keep_events", "2")?
+        dagblood.store.app_setting_put("retention_pruned_events_total", "0")?
+        let _ = dagblood.secrets.create_secret("t8/key", secret_val, "tester", 100)?
+
+        let wf = "{\"name\":\"t8wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"work\"}]}"
+        let _ = dagblood.engine.register_workflow(wf, "test", 100)?
+
+        // 1) Active run: start, run multipart checkpoint roundtrip + restore without re-init.
+        let r_active = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "t8wf", input_json: "{}" }, 200)? {
+            .Ok(r) => r
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        append_extra_events_and_logs(r_active.id, 4, 5, 210)?
+        verify_multipart_roundtrip_and_restore(tmp_dir, r_active.id, secret_val)?
+        let active_ev_before = sql"SELECT count(*) FROM events WHERE run_id = ${r_active.id}".scalar<i64>()?
+        let active_logs_before = sql"SELECT count(*) FROM task_logs WHERE run_id = ${r_active.id}".scalar<i64>()?
+        assert active_logs_before == 5
+
+        // 2) Terminal-commit hook test: run completes with >2 events & logs while keep_events=2.
+        let r_auto = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "t8wf", input_json: "{}" }, 300)? {
+            .Ok(r) => r
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        append_extra_events_and_logs(r_auto.id, 5, 5, 310)?
+        let auto_ev_before = sql"SELECT count(*) FROM events WHERE run_id = ${r_auto.id}".scalar<i64>()?
+        dagblood.engine.finalize_run(r_auto.id, "completed", "{\"ok\":true}", "", 390)?
+        assert sql"SELECT count(*) FROM events WHERE run_id = ${r_auto.id}".scalar<i64>()? == 2
+        assert sql"SELECT count(*) FROM task_logs WHERE run_id = ${r_auto.id}".scalar<i64>()? == 2
+        assert sql"SELECT count(*) FROM run_snapshots WHERE run_id = ${r_auto.id} AND kind = ${"terminal"}".scalar<i64>()? == 1
+        assert sql"SELECT retained_min_seq FROM runs WHERE id = ${r_auto.id}".scalar<i64>()? > 0
+        let total_after_auto = dagblood.snapshots.total_pruned_events()?
+        assert total_after_auto == auto_ev_before - 1
+
+        // GET /runs/{id}/stream?after_seq=0 returns 410 after pruning.
+        provide { StorageLoopbackCfg(tmp_dir), dagblood.api.DagBloodApp } {
+            let expired = http.call(.Get, "/runs/${r_auto.id}/stream?after_seq=0")
+            assert expired.status == 410
+            assert storage_body_str(expired).contains("stream_cursor_expired")
+        }
+
+        // Terminal snapshot is restorable without touching init effects.
+        let r_auto_term_rev = sql"SELECT revision FROM run_snapshots WHERE run_id = ${r_auto.id} AND kind = ${"terminal"}".scalar<i64>()?
+        let term_restored = match dagblood.snapshots.restore_run_from_snapshot(tmp_dir, r_auto.id, r_auto_term_rev, false, 400)? {
+            .Ok(r) => r
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert term_restored.step_states_restored == 1
+
+        // 3) Manual POST /v1/storage/prune against a second terminal run (seeded under high keep_events).
+        dagblood.store.app_setting_put("dagblood_retention_keep_events", "500")?
+        let r_manual = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "t8wf", input_json: "{}" }, 500)? {
+            .Ok(r) => r
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        append_extra_events_and_logs(r_manual.id, 6, 5, 510)?
+        let manual_ev_before = sql"SELECT count(*) FROM events WHERE run_id = ${r_manual.id}".scalar<i64>()?
+        let _ = dagblood.engine.cancel_run(r_manual.id, "manual test", "tester", 590)?
+        let manual_ev_at_cancel = sql"SELECT count(*) FROM events WHERE run_id = ${r_manual.id}".scalar<i64>()?
+        assert manual_ev_at_cancel == manual_ev_before + 1
+        dagblood.store.record_audit("op", "test.marker", "run", r_manual.id, "{}", 595)?
+        let audit_before = dagblood.store.count_table("audit_log")?
+        let steps_before = dagblood.store.count_table("step_states")?
+
+        dagblood.store.app_setting_put("dagblood_retention_keep_events", "2")?
+        let auto_ev_pre_prune = sql"SELECT count(*) FROM events WHERE run_id = ${r_auto.id}".scalar<i64>()?
+        let expected_total = total_after_auto + (auto_ev_pre_prune - 2) + (manual_ev_at_cancel - 2)
+        verify_api_and_auth_modes(tmp_dir, r_active.id, secret_val)?
+
+        // Second run's manual prune kept exactly 2 events & 2 logs; active run, audit_log, step_states untouched.
+        assert sql"SELECT count(*) FROM events WHERE run_id = ${r_manual.id}".scalar<i64>()? == 2
+        assert sql"SELECT count(*) FROM task_logs WHERE run_id = ${r_manual.id}".scalar<i64>()? == 2
+        assert sql"SELECT count(*) FROM run_snapshots WHERE run_id = ${r_manual.id} AND kind = ${"terminal"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE run_id = ${r_active.id}".scalar<i64>()? == active_ev_before
+        assert sql"SELECT count(*) FROM task_logs WHERE run_id = ${r_active.id}".scalar<i64>()? == active_logs_before
+        assert dagblood.store.count_table("audit_log")? >= audit_before + 1
+        assert sql"SELECT count(*) FROM audit_log WHERE action = ${"test.marker"}".scalar<i64>()? == 1
+        assert dagblood.store.count_table("step_states")? == steps_before
+        let persisted_total = sql"SELECT value FROM app_settings WHERE key = ${"retention_pruned_events_total"}".scalar<str>()?
+        assert persisted_total == "$expected_total"
+
+        // Verify /console/storage SSR + Datastar SSE + datastar.lint.
+        verify_storage_console(tmp_dir, secret_val, expected_total)?
+    }
+    }
+}

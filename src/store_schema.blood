@@ -206,7 +206,8 @@ CREATE TABLE IF NOT EXISTS workers (
     last_heartbeat_ms INTEGER NOT NULL,
     active_tasks INTEGER NOT NULL,
     status TEXT NOT NULL,
-    protocol_version TEXT NOT NULL DEFAULT 'v1'
+    protocol_version TEXT NOT NULL DEFAULT 'v1',
+    grants_json TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS leases (
@@ -292,7 +293,90 @@ CREATE INDEX IF NOT EXISTS idx_sg_checkpoints_run_rev ON sg_checkpoints (run_id,
     let _ = ensure_column("step_states", "claim_epoch", "INTEGER NOT NULL DEFAULT 0")?
     let _ = ensure_column("task_queue", "claim_epoch", "INTEGER NOT NULL DEFAULT 0")?
     let _ = ensure_column("workers", "protocol_version", "TEXT NOT NULL DEFAULT 'v1'")?
+    let _ = ensure_column("workers", "grants_json", "TEXT NOT NULL DEFAULT ''")?
     let _ = ensure_table("app_settings", "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    let _ = ensure_table(
+        "authority_cards",
+        "CREATE TABLE authority_cards (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL DEFAULT '', grant_expr TEXT NOT NULL, resource_type TEXT NOT NULL, owner TEXT NOT NULL, recipient TEXT NOT NULL, operation TEXT NOT NULL, target TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT 'system', created_at_ms INTEGER NOT NULL, revoked_at_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS idx_authority_cards_parent ON authority_cards (parent_id); CREATE INDEX IF NOT EXISTS idx_authority_cards_active ON authority_cards (revoked_at_ms, resource_type);",
+    )?
+    let _ = ensure_table(
+        "authority_revocations",
+        "CREATE TABLE authority_revocations (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id TEXT NOT NULL, root_card_id TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, revoked_at_ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_authority_revocations_card ON authority_revocations (card_id);",
+    )?
+    let _ = ensure_table(
+        "secrets",
+        "CREATE TABLE secrets (name TEXT PRIMARY KEY, latest_revision INTEGER NOT NULL DEFAULT 0, description TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT 'system', created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);",
+    )?
+    let _ = ensure_table(
+        "secret_revisions",
+        "CREATE TABLE secret_revisions (secret_name TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision >= 1), value TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT 'system', created_at_ms INTEGER NOT NULL, PRIMARY KEY (secret_name, revision)); CREATE INDEX IF NOT EXISTS idx_secret_revisions_name ON secret_revisions (secret_name, revision DESC);",
+    )?
+    let _ = ensure_table(
+        "tools",
+        "CREATE TABLE tools (name TEXT PRIMARY KEY, latest_version TEXT NOT NULL, latest_revision_hash TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT 'system', created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);",
+    )?
+    let _ = ensure_table(
+        "tools_revisions",
+        "CREATE TABLE tools_revisions (name TEXT NOT NULL, version TEXT NOT NULL, revision_hash TEXT NOT NULL, transport_kind TEXT NOT NULL, commands_json TEXT NOT NULL, positional_args_json TEXT NOT NULL, options_json TEXT NOT NULL, constraints_json TEXT NOT NULL, streams_json TEXT NOT NULL, result_schema_json TEXT NOT NULL, error_cases_json TEXT NOT NULL, middleware_json TEXT NOT NULL DEFAULT '[]', description TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT 'system', created_at_ms INTEGER NOT NULL, PRIMARY KEY (name, version)); CREATE INDEX IF NOT EXISTS idx_tools_revisions_hash ON tools_revisions (revision_hash);",
+    )?
+    let _ = ensure_table(
+        "policy_approvals",
+        "CREATE TABLE policy_approvals (id TEXT PRIMARY KEY, approval_token TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'pending', run_id TEXT NOT NULL DEFAULT '', step_id TEXT NOT NULL DEFAULT '', iteration INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0, stage TEXT NOT NULL DEFAULT '', middleware TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', resolved_by TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS idx_policy_approvals_status ON policy_approvals (status, created_at_ms DESC); CREATE INDEX IF NOT EXISTS idx_policy_approvals_replay ON policy_approvals (run_id, step_id, iteration, seq, stage, middleware);",
+    )?
+    let _ = ensure_table(
+        "policy_replay_decisions",
+        "CREATE TABLE policy_replay_decisions (run_id TEXT NOT NULL, step_id TEXT NOT NULL, iteration INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0, stage TEXT NOT NULL, middleware TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', approval_id TEXT NOT NULL DEFAULT '', detail_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, step_id, iteration, seq, stage, middleware));",
+    )?
+    let _ = ensure_table(
+        "usage_ledger",
+        "CREATE TABLE usage_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL DEFAULT '', workflow_name TEXT NOT NULL DEFAULT '', step_id TEXT NOT NULL DEFAULT '', iteration INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0.0, bytes INTEGER NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_usage_ledger_run ON usage_ledger (run_id, created_at_ms DESC);",
+    )?
+    let _ = ensure_table(
+        "step_effects",
+        "CREATE TABLE step_effects (run_id TEXT NOT NULL, step_id TEXT NOT NULL, iteration INTEGER NOT NULL, seq INTEGER NOT NULL, effect_key TEXT NOT NULL, surface TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT NOT NULL DEFAULT '{}', error_kind TEXT NOT NULL DEFAULT '', error_message TEXT NOT NULL DEFAULT '', retry_count INTEGER NOT NULL DEFAULT 0, claim_epoch INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, step_id, iteration, seq, effect_key)); CREATE INDEX IF NOT EXISTS idx_step_effects_lookup ON step_effects (run_id, step_id, iteration, effect_key);",
+    )?
+    let _ = ensure_column("runs", "retained_min_seq", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_column("runs", "parent_run_id", "TEXT NOT NULL DEFAULT ''")?
+    let _ = ensure_column("runs", "parent_seq", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_table(
+        "stream_idempotency",
+        "CREATE TABLE stream_idempotency (run_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, event_seq INTEGER NOT NULL, event_type TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, idempotency_key));",
+    )?
+    let _ = ensure_table(
+        "blobs",
+        "CREATE TABLE blobs (hash TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream', rel_path TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+    )?
+    let _ = ensure_table(
+        "run_snapshots",
+        "CREATE TABLE run_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, step_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'checkpoint', state_json TEXT NOT NULL, parts_json TEXT NOT NULL DEFAULT '[]', created_at_ms INTEGER NOT NULL, UNIQUE (run_id, revision)); CREATE INDEX IF NOT EXISTS idx_run_snapshots_run_rev ON run_snapshots (run_id, revision DESC);",
+    )?
+    let _ = ensure_table(
+        "snapshot_blob_refs",
+        "CREATE TABLE snapshot_blob_refs (snapshot_id INTEGER NOT NULL, part_name TEXT NOT NULL, blob_hash TEXT NOT NULL, PRIMARY KEY (snapshot_id, part_name)); CREATE INDEX IF NOT EXISTS idx_snapshot_blob_refs_hash ON snapshot_blob_refs (blob_hash);",
+    )?
+    let _ = ensure_column("runs", "workspace_quota_bytes", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_table(
+        "workspace_files",
+        "CREATE TABLE workspace_files (run_id TEXT NOT NULL, rel_path TEXT NOT NULL, size_bytes INTEGER NOT NULL, blob_hash TEXT NOT NULL DEFAULT '', producing_step_id TEXT NOT NULL DEFAULT '', committed INTEGER NOT NULL DEFAULT 1, seed_content TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, rel_path)); CREATE INDEX IF NOT EXISTS idx_workspace_files_run ON workspace_files (run_id, rel_path);",
+    )?
+    let _ = ensure_column("runs", "paused", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_column("runs", "paused_at_ms", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_column("runs", "quota_tokens", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_column("runs", "quota_cost", "REAL NOT NULL DEFAULT 0.0")?
+    let _ = ensure_column("runs", "quota_calls", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_column("runs", "quota_bytes", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = ensure_table(
+        "sg_runs",
+        "CREATE TABLE sg_runs (id TEXT PRIMARY KEY, graph_name TEXT NOT NULL, status TEXT NOT NULL, current_revision INTEGER NOT NULL, current_node TEXT NOT NULL, parent_run_id TEXT NOT NULL, parent_revision INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);",
+    )?
+    let _ = ensure_table(
+        "sg_checkpoints",
+        "CREATE TABLE sg_checkpoints (run_id TEXT NOT NULL, revision INTEGER NOT NULL, parent_run_id TEXT NOT NULL, parent_revision INTEGER NOT NULL, node_id TEXT NOT NULL, next_node_id TEXT NOT NULL, branch TEXT NOT NULL, status TEXT NOT NULL, step_key TEXT NOT NULL, state_json TEXT NOT NULL, pause_token TEXT NOT NULL, pause_reason TEXT NOT NULL, pause_prompt_json TEXT NOT NULL, resume_answer_json TEXT NOT NULL, error_text TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, revision)); CREATE INDEX IF NOT EXISTS idx_sg_checkpoints_run_rev ON sg_checkpoints (run_id, revision);",
+    )?
+    let _ = ensure_table(
+        "step_futures",
+        "CREATE TABLE step_futures (run_id TEXT NOT NULL, step_id TEXT NOT NULL, future_name TEXT NOT NULL, future_kind TEXT NOT NULL, wait_mode TEXT NOT NULL, child_run_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, step_id, future_name)); CREATE INDEX IF NOT EXISTS idx_step_futures_child ON step_futures (child_run_id);",
+    )?
 }
 
 /// Check whether a table exists through `sqlite_master`.

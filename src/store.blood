@@ -209,6 +209,7 @@ pub struct WorkerRow {
     pub active_tasks: i64,
     pub status: str,
     pub protocol_version: str,
+    pub grants_json: str,
 }
 
 /// Resolved active claim fence for a worker write.
@@ -254,6 +255,163 @@ pub struct SubjectEventRow {
     pub subject: str,
     pub payload_json: str,
     pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct AuthorityCardRow {
+    pub id: str,
+    pub parent_id: str,
+    pub grant_expr: str,
+    pub resource_type: str,
+    pub owner: str,
+    pub recipient: str,
+    pub operation: str,
+    pub target: str,
+    pub created_by: str,
+    pub created_at_ms: i64,
+    pub revoked_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct AuthorityRevocationRow {
+    pub id: i64,
+    pub card_id: str,
+    pub root_card_id: str,
+    pub actor: str,
+    pub reason: str,
+    pub revoked_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct SecretRow {
+    pub name: str,
+    pub latest_revision: i64,
+    pub description: str,
+    pub created_by: str,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct ToolRow {
+    pub name: str,
+    pub latest_version: str,
+    pub latest_revision_hash: str,
+    pub description: str,
+    pub created_by: str,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct ToolRevisionRow {
+    pub name: str,
+    pub version: str,
+    pub revision_hash: str,
+    pub transport_kind: str,
+    pub commands_json: str,
+    pub positional_args_json: str,
+    pub options_json: str,
+    pub constraints_json: str,
+    pub streams_json: str,
+    pub result_schema_json: str,
+    pub error_cases_json: str,
+    pub middleware_json: str,
+    pub description: str,
+    pub created_by: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct SecretRevisionRow {
+    pub secret_name: str,
+    pub revision: i64,
+    pub created_by: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct SecretValueOnly {
+    value: str,
+}
+
+@derive(sql.Row)
+pub struct PolicyApprovalRow {
+    pub id: str,
+    pub approval_token: str,
+    pub status: str,
+    pub run_id: str,
+    pub step_id: str,
+    pub iteration: i64,
+    pub seq: i64,
+    pub stage: str,
+    pub middleware: str,
+    pub reason: str,
+    pub resolved_by: str,
+    pub created_at_ms: i64,
+    pub resolved_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct PolicyReplayDecisionRow {
+    pub run_id: str,
+    pub step_id: str,
+    pub iteration: i64,
+    pub seq: i64,
+    pub stage: str,
+    pub middleware: str,
+    pub decision: str,
+    pub reason: str,
+    pub approval_id: str,
+    pub detail_json: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct UsageLedgerRow {
+    pub id: i64,
+    pub run_id: str,
+    pub workflow_name: str,
+    pub step_id: str,
+    pub iteration: i64,
+    pub tokens: i64,
+    pub cost: f64,
+    pub bytes: i64,
+    pub calls: i64,
+    pub source: str,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct StepEffectRow {
+    pub run_id: str,
+    pub step_id: str,
+    pub iteration: i64,
+    pub seq: i64,
+    pub effect_key: str,
+    pub surface: str,
+    pub status: str,
+    pub result_json: str,
+    pub error_kind: str,
+    pub error_message: str,
+    pub retry_count: i64,
+    pub claim_epoch: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+@derive(sql.Row)
+pub struct StepFutureRow {
+    pub run_id: str,
+    pub step_id: str,
+    pub future_name: str,
+    pub future_kind: str,
+    pub wait_mode: str,
+    pub child_run_id: str,
+    pub status: str,
+    pub payload_json: str,
+    pub created_at_ms: i64,
+    pub resolved_at_ms: i64,
 }
 
 /// Read the current wall-clock UTC time in Unix epoch milliseconds.
@@ -475,14 +633,18 @@ pub fn verify_claim_fence(
     if st.status != "running" {
         return .Err(dagblood.errors.EngineError.conflict("step is not running"))
     }
-    .Ok(ClaimFence {
+    .Ok(claim_fence_from_task(task))
+}
+
+priv fn claim_fence_from_task(task: TaskRow) -> ClaimFence {
+    ClaimFence {
         task_id: task.id,
         run_id: task.run_id.clone(),
         step_id: task.step_id.clone(),
         claim_epoch: task.claim_epoch,
         dispatch_nonce: task.dispatch_nonce.clone(),
         claimed_by: task.claimed_by.clone(),
-    })
+    }
 }
 
 /// Look up the current active claim fence for authenticated operator console actions.
@@ -491,14 +653,7 @@ pub fn active_claim_fence(run_id: str, step_id: str) -> Option<ClaimFence> needs
     let .Some(task) = task_opt else {
         return .None
     }
-    .Some(ClaimFence {
-        task_id: task.id,
-        run_id: task.run_id.clone(),
-        step_id: task.step_id.clone(),
-        claim_epoch: task.claim_epoch,
-        dispatch_nonce: task.dispatch_nonce.clone(),
-        claimed_by: task.claimed_by.clone(),
-    })
+    .Some(claim_fence_from_task(task))
 }
 
 /// Fetch the current single-use approval token server-side for authenticated operator actions.
@@ -507,7 +662,105 @@ pub fn approval_token_for_step(run_id: str, step_id: str) -> str needs { sql.Db 
     opt ?? ""
 }
 
-/// Append an immutable event to the event-sourced `events` log.
+priv fn replace_all_literal(haystack: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.clone()
+    }
+    let out = std.text.Builder.new()
+    let pos: u64 = 0
+    let total = haystack.len()
+    let nlen = needle.len()
+    let changed = false
+    while pos < total {
+        let rest = haystack[pos..total]
+        let found: Option<u64> = try rest.find(needle)
+        match found {
+            .Some(rel) => {
+                if rel > 0 {
+                    out.push_str(haystack[pos..pos + rel])
+                }
+                out.push_str(replacement)
+                pos = pos + rel + nlen
+                changed = true
+            }
+            .None => {
+                if !changed {
+                    return haystack.clone()
+                }
+                out.push_str(rest)
+                break
+            }
+        }
+    }
+    if !changed { haystack.clone() } else { out.finish() }
+}
+
+priv fn sort_desc_len(move xs: Vec<str>) -> Vec<str> {
+    let n = xs.len()
+    let i: u64 = 1
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0 && xs[j - 1].len() < key.len() {
+            xs[j] = xs[j - 1].clone()
+            j -= 1
+        }
+        xs[j] = key
+        i += 1
+    }
+    move xs
+}
+
+priv fn load_redaction_needles() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT DISTINCT value FROM secret_revisions WHERE value != ''".query_as<SecretValueOnly>()?
+    let needles: Vec<str> = []
+    for row in rows {
+        let raw = row.value.clone()
+        if !raw.is_empty() && !list_contains(needles, raw) {
+            needles.push(raw.clone())
+        }
+        let quoted = dagblood.json.quote(raw)
+        if quoted.len() >= 2 {
+            let inner = quoted[1..quoted.len() - 1].clone()
+            if !inner.is_empty() && !list_contains(needles, inner) {
+                needles.push(inner)
+            }
+        }
+        let escaped = dagblood.html.esc(raw)
+        if !escaped.is_empty() && !list_contains(needles, escaped) {
+            needles.push(escaped)
+        }
+    }
+    sort_desc_len(move needles)
+}
+
+/// Replace all stored secret plaintext values (raw, JSON-escaped, HTML-escaped) with `[REDACTED]`.
+pub fn redact_text(text: str) -> str needs { sql.Db } fails { sql.Error } {
+    if text.is_empty() {
+        return text.clone()
+    }
+    let needles = load_redaction_needles()?
+    if needles.is_empty() {
+        return text.clone()
+    }
+    let cur = text.clone()
+    for needle in needles {
+        cur = replace_all_literal(cur, needle, "[REDACTED]")
+    }
+    cur
+}
+
+/// Persist step `checkpoint_data` with all known secret values redacted.
+pub fn save_step_checkpoint(
+    run_id: str,
+    step_id: str,
+    checkpoint_data: str,
+) needs { sql.Db } fails { sql.Error } {
+    let safe_ckpt = redact_text(checkpoint_data)?
+    let _ = sql"UPDATE step_states SET checkpoint_data = $safe_ckpt WHERE run_id = $run_id AND step_id = $step_id".exec()?
+}
+
+/// Append an immutable event to the event-sourced `events` log (secret values redacted).
 pub fn append_event(
     run_id: str,
     step_id: str,
@@ -518,10 +771,11 @@ pub fn append_event(
     created_at_ms: i64,
     trace_parent: str = "",
 ) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO events (run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms) VALUES ($run_id, $step_id, $event_type, $attempt, $iteration, $payload_json, $trace_parent, $created_at_ms)".exec()?
+    let safe_payload = redact_text(payload_json)?
+    let _ = sql"INSERT INTO events (run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms) VALUES ($run_id, $step_id, $event_type, $attempt, $iteration, $safe_payload, $trace_parent, $created_at_ms)".exec()?
 }
 
-/// Append an operator or control-plane action to `audit_log`.
+/// Append an operator or control-plane action to `audit_log` (secret values redacted).
 pub fn record_audit(
     actor: str,
     action: str,
@@ -530,7 +784,8 @@ pub fn record_audit(
     details_json: str,
     created_at_ms: i64,
 ) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO audit_log (actor, action, target_type, target_id, details_json, created_at_ms) VALUES ($actor, $action, $target_type, $target_id, $details_json, $created_at_ms)".exec()?
+    let safe_details = redact_text(details_json)?
+    let _ = sql"INSERT INTO audit_log (actor, action, target_type, target_id, details_json, created_at_ms) VALUES ($actor, $action, $target_type, $target_id, $safe_details, $created_at_ms)".exec()?
 }
 
 /// Acquire or renew an exclusive coordination lease atomically.
@@ -597,16 +852,28 @@ pub fn upsert_worker(
     active_tasks: i64,
     now_ms: i64,
     protocol_version: str = "v1",
+    grants_json: Option<str> = .None,
 ) needs { sql.Db } fails { sql.Error } {
-    let exists = sql"SELECT worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status, protocol_version FROM workers WHERE worker_id = $worker_id".query_opt<WorkerRow>()?
+    let exists = sql"SELECT worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status, protocol_version, grants_json FROM workers WHERE worker_id = $worker_id".query_opt<WorkerRow>()?
     match exists {
         .None => {
-            let _ = sql"INSERT INTO workers (worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status, protocol_version) VALUES ($worker_id, $groups_json, $tasks_json, $now_ms, $active_tasks, ${"online"}, $protocol_version)".exec()?
+            let gj = grants_json ?? ""
+            let _ = sql"INSERT INTO workers (worker_id, groups_json, tasks_json, last_heartbeat_ms, active_tasks, status, protocol_version, grants_json) VALUES ($worker_id, $groups_json, $tasks_json, $now_ms, $active_tasks, ${"online"}, $protocol_version, $gj)".exec()?
         }
-        .Some(_) => {
-            let _ = sql"UPDATE workers SET groups_json = $groups_json, tasks_json = $tasks_json, last_heartbeat_ms = $now_ms, active_tasks = $active_tasks, status = ${"online"}, protocol_version = $protocol_version WHERE worker_id = $worker_id".exec()?
+        .Some(prev) => {
+            let gj = grants_json ?? prev.grants_json.clone()
+            let _ = sql"UPDATE workers SET groups_json = $groups_json, tasks_json = $tasks_json, last_heartbeat_ms = $now_ms, active_tasks = $active_tasks, status = ${"online"}, protocol_version = $protocol_version, grants_json = $gj WHERE worker_id = $worker_id".exec()?
         }
     }
+}
+
+/// Read declared worker grants JSON (`""` means absent / unrestricted for non-reveal card ops).
+pub fn worker_grants_json(worker_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    if worker_id.is_empty() {
+        return ""
+    }
+    let opt = sql"SELECT grants_json FROM workers WHERE worker_id = $worker_id".scalar_opt<str>()?
+    opt ?? ""
 }
 
 priv fn list_contains(xs: Vec<str>, target: str) -> bool {
@@ -656,7 +923,7 @@ pub fn heartbeat_task(
     n > 0
 }
 
-/// Append a log line for a task execution.
+/// Append a log line for a task execution (secret values redacted).
 pub fn append_task_log(
     run_id: str,
     step_id: str,
@@ -665,7 +932,8 @@ pub fn append_task_log(
     line: str,
     now_ms: i64,
 ) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO task_logs (run_id, step_id, attempt, stream, line, created_at_ms) VALUES ($run_id, $step_id, $attempt, $stream, $line, $now_ms)".exec()?
+    let safe_line = redact_text(line)?
+    let _ = sql"INSERT INTO task_logs (run_id, step_id, attempt, stream, line, created_at_ms) VALUES ($run_id, $step_id, $attempt, $stream, $safe_line, $now_ms)".exec()?
 }
 
 /// Read a table row count for diagnostics/storage console.
@@ -675,8 +943,33 @@ pub fn count_table(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
         | "task_queue" | "timers" | "signals" | "agent_inputs" | "triggers"
         | "trigger_history" | "http_responses" | "http_idempotency" | "dlq"
         | "task_logs" | "workers" | "leases" | "audit_log" | "worker_tokens"
-        | "subject_events" | "rate_limit_hits" => table
+        | "subject_events" | "rate_limit_hits" | "app_settings"
+        | "authority_cards" | "authority_revocations"
+        | "secrets" | "secret_revisions"
+        | "tools" | "tools_revisions"
+        | "policy_approvals" | "policy_replay_decisions" | "usage_ledger"
+        | "step_effects" | "stream_idempotency"
+        | "blobs" | "run_snapshots" | "snapshot_blob_refs"
+        | "workspace_files" | "sg_runs" | "sg_checkpoints" | "step_futures" => table
         _ => return 0
     }
     sql"SELECT count(*) FROM ${sql.unsafe_raw(safe)}".scalar<i64>()?
+}
+
+/// Check whether a run has persistent operator pause enabled (`runs.paused = 1`).
+pub fn is_run_paused(run_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if run_id.is_empty() {
+        return false
+    }
+    let opt = sql"SELECT paused FROM runs WHERE id = $run_id".scalar_opt<i64>()?
+    (opt ?? 0) != 0
+}
+
+/// Read the timestamp (Unix ms) when a run was paused (`0` if not paused).
+pub fn run_paused_at_ms(run_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if run_id.is_empty() {
+        return 0
+    }
+    let opt = sql"SELECT paused_at_ms FROM runs WHERE id = $run_id".scalar_opt<i64>()?
+    opt ?? 0
 }

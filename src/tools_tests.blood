@@ -1,0 +1,473 @@
+namespace dagblood.tests
+
+layer ToolsLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+layer ToolsReadOnlyCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            readonly: true,
+        }
+    }
+}
+
+layer ToolsNonLoopbackNoAuthCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn tools_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn client_body_str(b: http.ClientBody) -> str {
+    match b {
+        .Json { data } => data.clone()
+        .Text { data } => data.clone()
+        .Bytes { data } => {
+            let bld = std.text.Builder.new()
+            bld.push_utf8_lossy(data.view_of())
+            bld.finish()
+        }
+        .Empty => ""
+    }
+}
+
+@derive(sql.Row)
+priv struct ToolTextCol {
+    val: str,
+}
+
+priv fn assert_no_tool_canary_in_db(canary: str) needs { sql.Db } fails { sql.Error } {
+    let evs = sql"SELECT payload_json AS val FROM events".query_as<ToolTextCol>()?
+    for row in evs {
+        assert !row.val.contains(canary)
+    }
+    let logs = sql"SELECT line AS val FROM task_logs".query_as<ToolTextCol>()?
+    for row in logs {
+        assert !row.val.contains(canary)
+    }
+    let audits = sql"SELECT details_json AS val FROM audit_log".query_as<ToolTextCol>()?
+    for row in audits {
+        assert !row.val.contains(canary)
+    }
+    let queue_rows = sql"SELECT payload_json AS val FROM task_queue".query_as<ToolTextCol>()?
+    for row in queue_rows {
+        assert !row.val.contains(canary)
+    }
+}
+
+test "tools_pinned_version_isolation_and_unknown_fails_fast" {
+    let canary = "CANARY_TOOL_SECRET_9911"
+
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Stdio.Capture,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        ToolsLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+
+        // Stub outbound HTTP and MCP endpoints so version isolation, headers, and JSON-RPC bodies are verified strictly.
+        http.ClientStubCtrl.on_post("/v1/greet", 200, "{\"version\":\"v1\",\"msg\":\"hello-from-v1\",\"echo\":\"$canary\"}")
+        http.ClientStubCtrl.on_post("/v2/greet", 200, "{\"version\":\"v2\",\"msg\":\"hello-from-v2\"}")
+        http.ClientStubCtrl.on_post("/mcp", 200, "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"sum\":7}}")
+
+        // 1. Disallowed host shell transports must fail fast with 400 and persist zero rows.
+        let bad_transports = ["shell", "exec", "bash", "sh", "cmd", "powershell", "subprocess"]
+        for bt in bad_transports {
+            let r = http.call(.Post, "/v1/tools", "", "{\"name\":\"bad.tool\",\"version\":\"1.0.0\",\"transport_kind\":\"$bt\",\"commands\":{\"cmd\":\"echo hi\"}}")
+            assert r.status == 400
+        }
+        assert dagblood.store.count_table("tools")? == 0
+        assert dagblood.store.count_table("tools_revisions")? == 0
+
+        // 2. Register full metadata tool v1 (HTTP) and verify full metadata round-trip.
+        let v1_body = "{\"name\":\"greeter\",\"version\":\"1.0.0\",\"transport_kind\":\"http\",\"description\":\"Greeting tool v1\",\"commands\":{\"url\":\"http://mock.local/v1/greet\",\"method\":\"POST\",\"headers\":{\"Authorization\":\"Bearer secret://api/tok@1\",\"X-Tool-Ver\":\"1\"}},\"positional_args\":[{\"name\":\"name\",\"type\":\"string\"}],\"options\":{\"formal\":{\"type\":\"boolean\",\"default\":false}},\"constraints\":{\"timeout_ms\":5000,\"network\":[\"mock.local\"]},\"streams\":{\"stdout\":\"json\"},\"result_schema\":{\"type\":\"object\",\"required\":[\"msg\"]},\"error_cases\":[{\"code\":404,\"description\":\"not found\"}],\"middleware\":[{\"name\":\"redaction\"}]}"
+        let r_v1 = http.call(.Post, "/v1/tools", "", v1_body)
+        assert r_v1.status == 201
+        let v1_json = dagblood.json.parse(tools_body_str(r_v1))?
+        let v1_hash = v1_json.str_or("revision_hash", "")
+        assert !v1_hash.is_empty()
+
+        // Identical re-registration is idempotent (200).
+        let r_v1_same = http.call(.Post, "/v1/tools", "", v1_body)
+        assert r_v1_same.status == 200
+
+        // Conflicting re-registration of same (name, version) fails fast with 409 Conflict.
+        let v1_conflict = "{\"name\":\"greeter\",\"version\":\"1.0.0\",\"transport_kind\":\"http\",\"commands\":{\"url\":\"http://mock.local/v2/greet\",\"method\":\"POST\"}}"
+        let r_conflict = http.call(.Post, "/v1/tools", "", v1_conflict)
+        assert r_conflict.status == 409
+
+        // Register v2; v1 remains immutable.
+        let v2_body = "{\"name\":\"greeter\",\"version\":\"2.0.0\",\"transport_kind\":\"http\",\"description\":\"Greeting tool v2\",\"commands\":{\"url\":\"http://mock.local/v2/greet\",\"method\":\"POST\"}}"
+        let r_v2 = http.call(.Post, "/v1/tools", "", v2_body)
+        assert r_v2.status == 201
+
+        // GET /v1/tools, /v1/tools/{name}, /v1/tools/{name}/versions/{version}
+        let list_r = http.call(.Get, "/v1/tools")
+        assert list_r.status == 200
+        assert tools_body_str(list_r).contains("greeter")
+
+        let get_r = http.call(.Get, "/v1/tools/greeter")
+        assert get_r.status == 200
+        let get_body = tools_body_str(get_r)
+        assert get_body.contains("1.0.0")
+        assert get_body.contains("2.0.0")
+
+        let v1_get = http.call(.Get, "/v1/tools/greeter/versions/1.0.0")
+        assert v1_get.status == 200
+        let v1_get_body = tools_body_str(v1_get)
+        assert v1_get_body.contains(v1_hash)
+        assert v1_get_body.contains("positional_args")
+        assert v1_get_body.contains("options")
+        assert v1_get_body.contains("constraints")
+        assert v1_get_body.contains("streams")
+        assert v1_get_body.contains("result_schema")
+        assert v1_get_body.contains("error_cases")
+        assert v1_get_body.contains("middleware")
+        assert v1_get_body.contains("/v1/greet")
+
+        // 3. Secret setup + policy deny BEFORE secret reveal.
+        let sec_r = http.call(.Post, "/v1/secrets", "", "{\"name\":\"api/tok\",\"value\":\"$canary\",\"actor\":\"admin\"}")
+        assert sec_r.status == 201
+
+        // Issue a tool card for OTHER tool so invoking `greeter` is denied (403) strictly before secret reveal.
+        let deny_card = http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : other.tool\",\"actor\":\"admin\"}")
+        assert deny_card.status == 201
+
+        let denied_inv = http.call(.Post, "/v1/tools/greeter/invoke", "", "{\"version\":\"1.0.0\",\"args\":{\"name\":\"ada\"},\"actor\":\"bot\"}")
+        assert denied_inv.status == 403
+        assert !tools_body_str(denied_inv).contains(canary)
+        assert sql"SELECT count(*) FROM events WHERE event_type = ${"secret.revealed"}".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM events WHERE event_type = ${"policy.deny"}".scalar<i64>()? >= 1
+        assert http.ClientStubCtrl.request_count() == 0
+
+        // Grant tool:invoke on greeter AND secret:reveal on api/tok.
+        assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : greeter\",\"actor\":\"admin\"}").status == 201
+        assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"secret(*) @ * : reveal : api/tok\",\"actor\":\"admin\"}").status == 201
+
+        // 4. Pinned v1 workflow runs v1 even after v2 is registered.
+        let pinned_wf = "{\"name\":\"wf-greet-v1\",\"steps\":[{\"id\":\"say\",\"tool\":{\"name\":\"greeter\",\"version\":\"1.0.0\"}}]}"
+        assert http.call(.Post, "/workflows", "", pinned_wf).status == 201
+        let start_r = http.call(.Post, "/runs", "", "{\"workflow\":\"wf-greet-v1\",\"input\":{\"name\":\"ada\"}}")
+        assert start_r.status == 201
+        let run_j = dagblood.json.parse(tools_body_str(start_r))?
+        assert run_j.str_or("status", "") == "completed"
+        let run_id = run_j.str_or("id", "")
+
+        // Outbound request MUST have hit /v1/greet (never /v2/greet) with resolved secret header!
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].url == "http://mock.local/v1/greet"
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer $canary")
+
+        // Response and DB MUST redact the canary secret.
+        let run_get = tools_body_str(http.call(.Get, "/runs/$run_id"))
+        assert run_get.contains("hello-from-v1")
+        assert run_get.contains("[REDACTED]")
+        assert !run_get.contains(canary)
+        assert sql"SELECT count(*) FROM events WHERE event_type = ${"secret.revealed"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE event_type = ${"tool.invoked"}".scalar<i64>()? == 1
+        assert_no_tool_canary_in_db(canary)?
+
+        // 5. MCP JSON-RPC 2.0 transport via POST /v1/tools/{name}/invoke.
+        let mcp_reg = "{\"name\":\"calc\",\"version\":\"1.0.0\",\"transport_kind\":\"mcp\",\"commands\":{\"url\":\"http://mock.local/mcp\",\"tool_name\":\"add\"}}"
+        assert http.call(.Post, "/v1/tools", "", mcp_reg).status == 201
+        assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : calc\",\"actor\":\"admin\"}").status == 201
+        let mcp_inv = http.call(.Post, "/v1/tools/calc/invoke", "", "{\"version\":\"1.0.0\",\"args\":{\"a\":3,\"b\":4},\"actor\":\"bot\"}")
+        assert mcp_inv.status == 200
+        assert tools_body_str(mcp_inv).contains("\"sum\":7")
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 2
+        assert reqs2[1].url == "http://mock.local/mcp"
+        let mcp_sent = client_body_str(reqs2[1].body)
+        assert mcp_sent.contains("\"jsonrpc\":\"2.0\"")
+        assert mcp_sent.contains("\"method\":\"tools/call\"")
+        assert mcp_sent.contains("\"name\":\"add\"")
+
+        // 6. worker_group transport: returns immediate 202 receipt and isolates pinned v1 from v2 in workflows.
+        let wg_v1 = "{\"name\":\"fmt\",\"version\":\"1.0.0\",\"transport_kind\":\"worker_group\",\"commands\":{\"worker_group\":\"fmt-grp\",\"task_name\":\"fmt.v1\"}}"
+        let wg_v2 = "{\"name\":\"fmt\",\"version\":\"2.0.0\",\"transport_kind\":\"worker_group\",\"commands\":{\"worker_group\":\"fmt-grp\",\"task_name\":\"fmt.v2\"}}"
+        let rv_w1 = http.call(.Post, "/v1/tools", "", wg_v1)
+        assert rv_w1.status == 201
+        let wg_v1_hash = dagblood.json.parse(tools_body_str(rv_w1))?.str_or("revision_hash", "")
+        assert http.call(.Post, "/v1/tools", "", wg_v2).status == 201
+        assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : fmt\",\"actor\":\"admin\"}").status == 201
+
+        let wg_inv = http.call(.Post, "/v1/tools/fmt/invoke", "", "{\"version\":\"1.0.0\",\"args\":{\"x\":1},\"actor\":\"bot\"}")
+        assert wg_inv.status == 202
+        let wg_receipt = dagblood.json.parse(tools_body_str(wg_inv))?
+        assert wg_receipt.str_or("status", "") == "accepted"
+        assert wg_receipt.str_or("transport", "") == "worker_group"
+        assert wg_receipt.str_or("version", "") == "1.0.0"
+        assert wg_receipt.i64_or("queue_id", 0) > 0
+
+        let wg_wf = "{\"name\":\"wf-fmt-v1\",\"steps\":[{\"id\":\"s1\",\"tool\":{\"name\":\"fmt\",\"version\":\"1.0.0\"}}]}"
+        assert http.call(.Post, "/workflows", "", wg_wf).status == 201
+        let wg_run_r = http.call(.Post, "/runs", "", "{\"workflow\":\"wf-fmt-v1\",\"input\":{\"k\":\"v\"}}")
+        assert wg_run_r.status == 201
+        let wg_run_id = dagblood.json.parse(tools_body_str(wg_run_r))?.str_or("id", "")
+        let queued_payload = sql"SELECT payload_json FROM task_queue WHERE run_id = $wg_run_id".scalar<str>()?
+        assert queued_payload.contains("\"version\":\"1.0.0\"")
+        assert queued_payload.contains(wg_v1_hash)
+        assert !queued_payload.contains("\"version\":\"2.0.0\"")
+
+        // 7. Unknown tool / unknown version / malformed pin shape fail fast (zero persisted workflows).
+        let wf_before = dagblood.store.count_table("workflow_defs")?
+        let bad_pin_shape = "{\"name\":\"wf-bad-shape\",\"steps\":[{\"id\":\"s1\",\"tool\":{\"name\":\"../bad\",\"version\":\"1.0\"}}]}"
+        assert http.call(.Post, "/workflows", "", bad_pin_shape).status == 422
+        let bad_pin_empty = "{\"name\":\"wf-empty-ver\",\"steps\":[{\"id\":\"s1\",\"tool\":{\"name\":\"fmt\",\"version\":\"\"}}]}"
+        assert http.call(.Post, "/workflows", "", bad_pin_empty).status == 422
+        let bad_pin_type = "{\"name\":\"wf-bad-type\",\"steps\":[{\"id\":\"s1\",\"tool\":\"fmt@1.0.0\"}]}"
+        assert http.call(.Post, "/workflows", "", bad_pin_type).status == 400
+        let unknown_pin = "{\"name\":\"wf-unknown\",\"steps\":[{\"id\":\"s1\",\"tool\":{\"name\":\"no.such.tool\",\"version\":\"9.9.9\"}}]}"
+        assert http.call(.Post, "/workflows", "", unknown_pin).status == 422
+        assert dagblood.store.count_table("workflow_defs")? == wf_before
+
+        // Dispatch-time missing tool fails fast without enqueueing a task.
+        let eph = "{\"name\":\"ephemeral\",\"version\":\"1.0.0\",\"transport_kind\":\"worker_group\",\"commands\":{\"worker_group\":\"g\",\"task_name\":\"t\"}}"
+        assert http.call(.Post, "/v1/tools", "", eph).status == 201
+        let eph_wf = "{\"name\":\"wf-eph\",\"steps\":[{\"id\":\"s1\",\"tool\":{\"name\":\"ephemeral\",\"version\":\"1.0.0\"}}]}"
+        assert http.call(.Post, "/workflows", "", eph_wf).status == 201
+        let _ = sql"DELETE FROM tools_revisions WHERE name = ${"ephemeral"} AND version = ${"1.0.0"}".exec()?
+        let eph_run_r = http.call(.Post, "/runs", "", "{\"workflow\":\"wf-eph\"}")
+        assert eph_run_r.status == 201
+        let eph_run_j = dagblood.json.parse(tools_body_str(eph_run_r))?
+        let eph_run_id = eph_run_j.str_or("id", "")
+        assert eph_run_j.str_or("status", "") == "failed"
+        assert sql"SELECT count(*) FROM task_queue WHERE run_id = $eph_run_id".scalar<i64>()? == 0
+
+        // 8. Unpinned legacy task & worker_group steps continue to work identically.
+        let legacy_wf = "{\"name\":\"wf-legacy\",\"steps\":[{\"id\":\"leg\",\"task\":\"legacy.work\",\"worker_group\":\"legacy-grp\"}]}"
+        assert http.call(.Post, "/workflows", "", legacy_wf).status == 201
+        let leg_run = http.call(.Post, "/runs", "", "{\"workflow\":\"wf-legacy\",\"input\":{\"n\":1}}")
+        assert leg_run.status == 201
+        let leg_now = dagblood.store.now_ms()
+        let .Some(leg_task) = dagblood.store.claim_next_task("leg-w1", ["legacy.work"], ["legacy-grp"], 5_000, leg_now)? else {
+            assert false
+            return
+        }
+        assert dagblood.engine.complete_step(leg_task.run_id, leg_task.step_id, leg_task.dispatch_nonce, "{\"ok\":true}", leg_now + 10, leg_task.claim_epoch)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${leg_task.run_id}".scalar<str>()? == "completed"
+
+        // 9. CLI `tool invoke <name> --version=<v> <args_json>` smoke test (same invoke_tool pipeline).
+        let cli_args: Vec<str> = ["tool", "invoke", "greeter", "--version=1.0.0", "{\"name\":\"grace\"}"]
+        let cli_pos = dagblood.cli.positional_args(cli_args)
+        assert dagblood.cli.run_tool_invoke(cli_args, cli_pos, "", 20_000)? == 0
+        assert http.ClientStubCtrl.request_count() == 3
+
+        // 10. Console /console/tools markers, labels, accessibility, datastar.lint, and zero canary plaintext.
+        let tools_html = tools_body_str(http.call(.Get, "/console/tools"))
+        assert tools_html.contains("greeter")
+        assert tools_html.contains("1.0.0")
+        assert tools_html.contains("2.0.0")
+        assert tools_html.contains("wf-greet-v1")
+        assert tools_html.contains("for=\"tool-invoke-name\"")
+        assert tools_html.contains("for=\"tool-invoke-version\"")
+        assert tools_html.contains("for=\"tool-invoke-args\"")
+        assert tools_html.contains("for=\"tool-reg-name\"")
+        assert tools_html.contains("aria-label=\"Tool name to invoke\"")
+        assert tools_html.contains("focus-visible")
+        assert tools_html.contains("tbl-scroll")
+        assert tools_html.contains("data-nonce=")
+        assert !tools_html.contains(canary)
+
+        let lint_cfg = datastar.lint.LintConfig {
+            allowed_data_attrs: ["data-rid", "data-sid", "data-tid", "data-en", "data-dag-json", "data-step-states"],
+        }
+        datastar.lint.assert_no_errors(datastar.lint.lint_html(tools_html, lint_cfg))?
+
+        let dash_html = tools_body_str(http.call(.Get, "/console/"))
+        let ds_tools = http.call(.Get, "/console/tools", "Datastar-Request: true\r\n", "")
+        assert ds_tools.status == 200
+        let ds_body = tools_body_str(ds_tools)
+        assert !ds_body.contains("<!DOCTYPE html>")
+        assert ds_body.contains("greeter")
+        assert !ds_body.contains(canary)
+        datastar.lint.assert_no_errors(datastar.lint.lint_exchange(dash_html, ds_body, lint_cfg))?
+
+        // /console/storage includes tools and tools_revisions
+        let storage_html = tools_body_str(http.call(.Get, "/console/storage"))
+        assert storage_html.contains("tools_revisions")
+    }
+
+    // Readonly console disables tool forms and rejects POST with 403.
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        ToolsReadOnlyCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        let ro_html = tools_body_str(http.call(.Get, "/console/tools"))
+        assert ro_html.contains("Read-only mode")
+        assert ro_html.contains("disabled")
+        assert http.call(.Post, "/console/actions/tools/register", "", "name=x&version=1.0.0&transport_kind=worker_group&commands=%7B%7D").status == 403
+        assert http.call(.Post, "/console/actions/tools/invoke", "", "name=x&version=1.0.0&args=%7B%7D").status == 403
+    }
+
+    // Non-loopback without auth returns 503 for /console/tools.
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        ToolsNonLoopbackNoAuthCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        assert http.call(.Get, "/console/tools").status == 503
+    }
+}
+
+priv fn first_event_seq_after(min_seq: i64, ev_type: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let opt = sql"SELECT seq FROM events WHERE seq > $min_seq AND event_type = $ev_type ORDER BY seq ASC LIMIT 1".scalar_opt<i64>()?
+    opt ?? 0
+}
+
+priv fn assert_c8_stage_order(since_seq: i64, require_secret: bool, require_journal_row: bool) needs { sql.Db } fails { sql.Error } {
+    let s_allow = first_event_seq_after(since_seq, "policy.allow")?
+    let s_mw = first_event_seq_after(since_seq, "tool.stage.middleware")?
+    let s_sec = first_event_seq_after(since_seq, "tool.stage.secrets")?
+    let s_jrn = if require_journal_row {
+        first_event_seq_after(since_seq, "effect.recorded")?
+    } else {
+        first_event_seq_after(since_seq, "tool.stage.effect_journal")?
+    }
+    let s_met = first_event_seq_after(since_seq, "tool.stage.metering")?
+    let s_inv = first_event_seq_after(since_seq, "tool.invoked")?
+    assert s_allow > 0
+    assert s_mw > s_allow
+    assert s_sec > s_mw
+    if require_secret {
+        let s_rev = first_event_seq_after(since_seq, "secret.revealed")?
+        assert s_rev > s_mw
+        assert s_sec > s_rev
+    }
+    assert s_jrn > s_sec
+    assert s_met > s_jrn
+    assert s_inv > s_met
+}
+
+test "tool_invoke_single_pipeline_order_and_events" {
+    let canary = "CANARY_C8_PIPELINE_7731"
+
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Stdio.Capture,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        ToolsLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        http.ClientStubCtrl.on_post("/c8/echo", 200, "{\"ok\":true,\"echo\":\"$canary\"}")
+
+        let tool_def = "{\"name\":\"c8.echo\",\"version\":\"1.0.0\",\"transport_kind\":\"http\",\"commands\":{\"url\":\"http://mock.local/c8/echo\",\"method\":\"POST\",\"headers\":{\"Authorization\":\"Bearer secret://c8/tok@1\"}},\"middleware\":[{\"name\":\"redaction\"}]}"
+        assert http.call(.Post, "/v1/tools", "", tool_def).status == 201
+        assert http.call(.Post, "/v1/secrets", "", "{\"name\":\"c8/tok\",\"value\":\"$canary\",\"actor\":\"admin\"}").status == 201
+
+        // 0. Policy DENY short-circuits strictly before middleware, secret reveal, journal, metering, and transport.
+        assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : unrelated.tool\",\"actor\":\"admin\"}").status == 201
+        let seq_deny = sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
+        let r_deny = http.call(.Post, "/v1/tools/c8.echo/invoke", "", "{\"version\":\"1.0.0\",\"args\":{\"x\":1},\"actor\":\"bot\"}")
+        assert r_deny.status == 403
+        assert first_event_seq_after(seq_deny, "policy.deny")? > 0
+        assert first_event_seq_after(seq_deny, "tool.stage.middleware")? == 0
+        assert first_event_seq_after(seq_deny, "secret.revealed")? == 0
+        assert first_event_seq_after(seq_deny, "tool.stage.secrets")? == 0
+        assert first_event_seq_after(seq_deny, "tool.invoked")? == 0
+        assert http.ClientStubCtrl.request_count() == 0
+
+        // Grant tool:invoke and secret:reveal.
+        assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : c8.echo\",\"actor\":\"admin\"}").status == 201
+        assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"secret(*) @ * : reveal : c8/tok\",\"actor\":\"admin\"}").status == 201
+
+        // Path 1: Workflow pinned step execution (run-scoped effect journal recorded).
+        let wf = "{\"name\":\"wf-c8\",\"steps\":[{\"id\":\"call\",\"tool\":{\"name\":\"c8.echo\",\"version\":\"1.0.0\"}}]}"
+        assert http.call(.Post, "/workflows", "", wf).status == 201
+        let seq_p1 = sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
+        let r_p1 = http.call(.Post, "/runs", "", "{\"workflow\":\"wf-c8\",\"input\":{\"path\":\"workflow\"}}")
+        assert r_p1.status == 201
+        assert dagblood.json.parse(tools_body_str(r_p1))?.str_or("status", "") == "completed"
+        assert_c8_stage_order(seq_p1, true, true)?
+
+        // Path 2: Catalog dynamic invoke (POST /v1/catalog/invoke).
+        let seq_p2 = sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
+        let r_p2 = http.call(.Post, "/v1/catalog/invoke", "", "{\"kind\":\"tool\",\"name\":\"c8.echo\",\"version\":\"1.0.0\",\"args\":{\"path\":\"catalog\"},\"actor\":\"bot\"}")
+        assert r_p2.status == 200
+        assert !tools_body_str(r_p2).contains(canary)
+        assert_c8_stage_order(seq_p2, true, false)?
+
+        // Path 3: REST direct tool invoke (POST /v1/tools/{name}/invoke).
+        let seq_p3 = sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
+        let r_p3 = http.call(.Post, "/v1/tools/c8.echo/invoke", "", "{\"version\":\"1.0.0\",\"args\":{\"path\":\"rest\"},\"actor\":\"bot\"}")
+        assert r_p3.status == 200
+        assert !tools_body_str(r_p3).contains(canary)
+        assert_c8_stage_order(seq_p3, true, false)?
+
+        // Path 4: CLI `tool invoke <name> --version=<v> <args_json>`.
+        let seq_p4 = sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
+        let cli_args: Vec<str> = ["tool", "invoke", "c8.echo", "--version=1.0.0", "{\"path\":\"cli\"}"]
+        let cli_pos = dagblood.cli.positional_args(cli_args)
+        assert dagblood.cli.run_tool_invoke(cli_args, cli_pos, "", 50_000)? == 0
+        assert_c8_stage_order(seq_p4, true, false)?
+
+        // All 4 paths hit the host HTTP stub once each and never leaked canary plaintext.
+        assert http.ClientStubCtrl.request_count() == 4
+        assert sql"SELECT coalesce(sum(calls), 0) FROM usage_ledger WHERE source = ${"tool:c8.echo@1.0.0"}".scalar<i64>()? == 4
+        assert_no_tool_canary_in_db(canary)?
+    }
+}
+

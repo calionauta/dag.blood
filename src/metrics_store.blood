@@ -20,6 +20,20 @@ pub fn export_prometheus() -> str needs { sql.Db } fails { sql.Error } {
     let workers_online = sql"SELECT count(*) FROM workers".scalar<i64>()?
     let events_total = sql"SELECT count(*) FROM events".scalar<i64>()?
 
+    // Governance & runtime primitive metrics (all derived directly from SQLite state)
+    let policy_decisions = sql"SELECT count(*) FROM events WHERE event_type IN (${"policy.allow"}, ${"policy.deny"})".scalar<i64>()?
+    let tool_invocations = sql"SELECT count(*) FROM events WHERE event_type = ${"tool.invoked"}".scalar<i64>()?
+    let secret_reveals = sql"SELECT count(*) FROM events WHERE event_type = ${"secret.revealed"}".scalar<i64>()?
+    let effect_replays = sql"SELECT count(*) FROM events WHERE event_type = ${"effect.replayed"}".scalar<i64>()?
+    let stream_expired = sql"SELECT count(*) FROM events WHERE event_type = ${"stream.cursor_expired"}".scalar<i64>()?
+    let blobs_total = sql"SELECT count(*) FROM blobs".scalar<i64>()?
+    let retention_pruned = dagblood.snapshots.total_pruned_events()?
+    let workspace_quota_rej = sql"SELECT count(*) FROM events WHERE event_type = ${"workspace.quota_rejected"}".scalar<i64>()?
+    let governance_actions = sql"SELECT count(*) FROM audit_log WHERE action LIKE ${"governance.%"}".scalar<i64>()?
+    let usage_total = sql"SELECT COALESCE(SUM(calls), 0) FROM usage_ledger".scalar<i64>()?
+    let mcp_calls = sql"SELECT count(*) FROM events WHERE event_type = ${"mcp.call"}".scalar<i64>()?
+    let futures_total = sql"SELECT count(*) FROM step_futures".scalar<i64>()?
+
     set_gauge(reg, "dagblood_workflows_total", "Registered workflow definitions", wf_total)
     set_gauge(reg, "dagblood_runs_total", "Total workflow runs", runs_total)
     set_gauge(reg, "dagblood_runs_running", "Currently running workflow runs", runs_running)
@@ -34,6 +48,19 @@ pub fn export_prometheus() -> str needs { sql.Db } fails { sql.Error } {
     set_gauge(reg, "dagblood_workers_registered", "Registered workers", workers_online)
     set_gauge(reg, "dagblood_events_total", "Immutable event log entries", events_total)
 
+    set_counter(reg, "dagblood_policy_decisions_total", "Policy allow and deny decisions recorded in events", policy_decisions)
+    set_counter(reg, "dagblood_tool_invocations_total", "Tool invocations recorded in events", tool_invocations)
+    set_counter(reg, "dagblood_secret_reveals_total", "Authorized secret reveals recorded in events", secret_reveals)
+    set_counter(reg, "dagblood_effect_replays_total", "Durable effect journal replays recorded in events", effect_replays)
+    set_counter(reg, "dagblood_stream_expired_total", "Expired stream cursor rejections recorded in events", stream_expired)
+    set_gauge(reg, "dagblood_blobs_total", "Stored content-addressed BLAKE3 blobs", blobs_total)
+    set_counter(reg, "dagblood_retention_pruned_events_total", "Cumulative events pruned by terminal-run retention", retention_pruned)
+    set_counter(reg, "dagblood_workspace_quota_rejections_total", "Workspace quota rejections recorded in events", workspace_quota_rej)
+    set_counter(reg, "dagblood_governance_actions_total", "Human operator governance actions recorded in audit_log", governance_actions)
+    set_counter(reg, "dagblood_usage_total", "Cumulative metered calls summed from usage_ledger", usage_total)
+    set_counter(reg, "dagblood_mcp_calls_total", "MCP calls recorded in events", mcp_calls)
+    set_gauge(reg, "dagblood_futures_total", "Durable step_futures rows", futures_total)
+
     reg.export_prometheus()
 }
 
@@ -43,6 +70,19 @@ priv fn set_gauge(reg: metrics.Registry, name: str, help: str, val: i64) {
         .Some(g) => {
             g.set(val)
             g.close()
+        }
+        .None => ()
+    }
+}
+
+priv fn set_counter(reg: metrics.Registry, name: str, help: str, val: i64) {
+    let c_opt: Option<metrics.Counter> = try reg.counter(name, help)
+    match c_opt {
+        .Some(c) => {
+            if val > 0 {
+                c.add(val.to_u64())
+            }
+            c.close()
         }
         .None => ()
     }

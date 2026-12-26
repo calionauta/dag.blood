@@ -1,0 +1,324 @@
+namespace dagblood.tests
+
+layer FutLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn fut_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn fut_cleanup_db(path: str) needs { std.sys.Fs } {
+    let suffixes = ["", "-wal", "-shm", "-journal"]
+    for sfx in suffixes {
+        let p = "$path$sfx"
+        let _ = try std.sys.Fs.remove(p)
+    }
+}
+
+priv fn fut_lint_cfg() -> datastar.lint.LintConfig {
+    datastar.lint.LintConfig {
+        allowed_data_attrs: [
+            "data-rid",
+            "data-sid",
+            "data-tid",
+            "data-en",
+            "data-dag-json",
+            "data-step-states",
+            "data-stream-resume-seq",
+        ],
+    }
+}
+
+priv fn fut_count_events(run_id: str, step_id: str, ev_type: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if step_id.is_empty() {
+        sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = $ev_type".scalar<i64>()?
+    } else {
+        sql"SELECT count(*) FROM events WHERE run_id = $run_id AND step_id = $step_id AND event_type = $ev_type".scalar<i64>()?
+    }
+}
+
+priv fn fut_step_status(run_id: str, step_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = $step_id".scalar<str>()?
+}
+
+priv fn fut_step_output(run_id: str, step_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT output_json FROM step_states WHERE run_id = $run_id AND step_id = $step_id".scalar<str>()?
+}
+
+priv fn fut_run_status(run_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT status FROM runs WHERE id = $run_id".scalar<str>()?
+}
+
+priv fn fut_complete_first_task(run_id: str, output_json: str, now_ms: i64) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let st = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND status = ${"running"} LIMIT 1".query_one<dagblood.store.StepStateRow>()?
+    assert dagblood.engine.complete_step(run_id, st.step_id, st.dispatch_nonce, output_json, now_ms)? is .Ok(())
+}
+
+priv fn fut_test_config_and_validation() needs { sql.Db, std.sys.Clock, std.sys.Random, http.App } fails { sql.Error, dagblood.json.JsonError } {
+    // Valid config round-trips & defaults
+    let c_sig1 = dagblood.dag.parse_wait_for_event_config("{\"signal\":\"alpha\"}")?
+    assert c_sig1.signal == "alpha" && c_sig1.signals.is_empty() && c_sig1.effective_wait_mode() == "all"
+    assert dagblood.dag.parse_wait_for_event_config(c_sig1.to_json())?.signal == "alpha"
+
+    let c_wf1 = dagblood.dag.parse_sub_workflow_config("{\"workflow\":\"child_a\"}")?
+    assert c_wf1.workflow == "child_a" && c_wf1.workflows.is_empty() && c_wf1.effective_wait_mode() == "all"
+    assert dagblood.dag.parse_sub_workflow_config(c_wf1.to_json())?.workflow == "child_a"
+
+    let c_sigs_def = dagblood.dag.parse_wait_for_event_config("{\"signals\":[\"a\",\"b\"]}")?
+    assert c_sigs_def.signals.len() == 2 && c_sigs_def.effective_wait_mode() == "all"
+    let c_sigs_any = dagblood.dag.parse_wait_for_event_config("{\"signals\":[\"a\",\"b\"],\"wait_mode\":\"any\"}")?
+    assert c_sigs_any.effective_wait_mode() == "any"
+    assert dagblood.dag.parse_wait_for_event_config(c_sigs_any.to_json())?.wait_mode == "any"
+
+    let c_wfs_any = dagblood.dag.parse_sub_workflow_config("{\"workflows\":[\"c1\",\"c2\"],\"wait_mode\":\"any\"}")?
+    assert c_wfs_any.workflows.len() == 2 && c_wfs_any.effective_wait_mode() == "any"
+    assert dagblood.dag.parse_sub_workflow_config(c_wfs_any.to_json())?.workflows.len() == 2
+
+    // Fail-fast 422 validation (zero persisted workflow row)
+    let before = dagblood.store.count_table("workflow_defs")?
+    let bad_defs = [
+        "{\"name\":\"bad_sig_empty\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{}}]}",
+        "{\"name\":\"bad_sig_arr\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[]}}]}",
+        "{\"name\":\"bad_sig_blank\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"ok\",\"  \"]}}]}",
+        "{\"name\":\"bad_sig_dup\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"a\",\"a\"]}}]}",
+        "{\"name\":\"bad_sig_both\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signal\":\"a\",\"signals\":[\"b\"]}}]}",
+        "{\"name\":\"bad_sig_both_empty\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signal\":\"a\",\"signals\":[]}}]}",
+        "{\"name\":\"bad_sig_mode\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"a\"],\"wait_mode\":\"first\"}}]}",
+        "{\"name\":\"bad_wf_empty\",\"steps\":[{\"id\":\"s\",\"type\":\"sub_workflow\",\"config\":{}}]}",
+        "{\"name\":\"bad_wf_arr\",\"steps\":[{\"id\":\"s\",\"type\":\"sub_workflow\",\"config\":{\"workflows\":[]}}]}",
+        "{\"name\":\"bad_wf_blank\",\"steps\":[{\"id\":\"s\",\"type\":\"sub_workflow\",\"config\":{\"workflows\":[\"c1\",\"\"]}}]}",
+        "{\"name\":\"bad_wf_dup\",\"steps\":[{\"id\":\"s\",\"type\":\"sub_workflow\",\"config\":{\"workflows\":[\"c1\",\"c1\"]}}]}",
+        "{\"name\":\"bad_wf_both\",\"steps\":[{\"id\":\"s\",\"type\":\"sub_workflow\",\"config\":{\"workflow\":\"c1\",\"workflows\":[\"c2\"]}}]}",
+        "{\"name\":\"bad_wf_mode\",\"steps\":[{\"id\":\"s\",\"type\":\"sub_workflow\",\"config\":{\"workflows\":[\"c1\"],\"wait_mode\":\"ALL\"}}]}",
+    ]
+    for bd in bad_defs {
+        let resp = http.call(.Post, "/workflows", "", bd)
+        assert resp.status == 422
+    }
+    assert dagblood.store.count_table("workflow_defs")? == before
+}
+
+priv fn fut_test_wait_all_signals_and_subwf_restart(db_path: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, http.HostLookup } fails { sql.Error, dagblood.json.JsonError } {
+    let now: i64 = 1_700_000_000_000
+    let sig_run_id = ""
+    let sub_run_id = ""
+    let child_a_id = ""
+    let child_b_id = ""
+    let secret_canary = "FUT_CANARY_SECRET_77"
+
+    // Session 1: register workflows, start runs, resolve first future only.
+    provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}), FutLoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert dagblood.secrets.create_secret("fut_tok", secret_canary, "test", now, "canary")? is .Ok(_)
+
+        let sig_wf = "{\"name\":\"fut_sig_all\",\"steps\":[{\"id\":\"wait\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"sig_a\",\"sig_b\"]}}]}"
+        assert dagblood.engine.register_workflow(sig_wf, "test", now)? is .Ok(_)
+        let r_sig = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "fut_sig_all" }, now)? {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        sig_run_id = r_sig.id.clone()
+        assert fut_step_status(sig_run_id, "wait")? == "waiting"
+        assert dagblood.futures.list_for_run(sig_run_id)?.len() == 2
+
+        // First signal includes canary secret to verify payload redaction in step_futures + events.
+        assert dagblood.engine.send_signal(sig_run_id, "sig_a", "{\"a\":1,\"leak\":\"$secret_canary\"}", now + 10)? is .Ok(())
+        assert fut_step_status(sig_run_id, "wait")? == "waiting"
+        assert fut_count_events(sig_run_id, "wait", "future.resolved")? == 1
+        assert fut_count_events(sig_run_id, "wait", "step.completed")? == 0
+
+        // Register child workflows + wait_all sub_workflow parent.
+        let ch_a = "{\"name\":\"fut_ch_a\",\"steps\":[{\"id\":\"work\",\"task\":\"fut.work_a\"}]}"
+        let ch_b = "{\"name\":\"fut_ch_b\",\"steps\":[{\"id\":\"work\",\"task\":\"fut.work_b\"}]}"
+        let par_wf = "{\"name\":\"fut_sub_all\",\"steps\":[{\"id\":\"fan\",\"type\":\"sub_workflow\",\"config\":{\"workflows\":[\"fut_ch_a\",\"fut_ch_b\"],\"wait_mode\":\"all\"}}]}"
+        assert dagblood.engine.register_workflow(ch_a, "test", now)? is .Ok(_)
+        assert dagblood.engine.register_workflow(ch_b, "test", now)? is .Ok(_)
+        assert dagblood.engine.register_workflow(par_wf, "test", now)? is .Ok(_)
+        let r_sub = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "fut_sub_all" }, now)? {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        sub_run_id = r_sub.id.clone()
+        let frows = dagblood.futures.list_for_step(sub_run_id, "fan")?
+        assert frows.len() == 2
+        child_a_id = frows[0].child_run_id.clone()
+        child_b_id = frows[1].child_run_id.clone()
+        assert !child_a_id.is_empty() && !child_b_id.is_empty()
+
+        // Complete only child_a before simulated restart.
+        fut_complete_first_task(child_a_id, "{\"from\":\"a\"}", now + 20)?
+        assert fut_step_status(sub_run_id, "fan")? == "waiting"
+        assert fut_count_events(sub_run_id, "fan", "future.resolved")? == 1
+    }
+
+    // Session 2 (fresh SQLite connection simulating process restart): deliver late arrivals!
+    provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}), FutLoopbackCfg, dagblood.api.DagBloodApp } {
+        assert dagblood.engine.send_signal(sig_run_id, "sig_b", "{\"b\":2}", now + 50)? is .Ok(())
+        assert fut_step_status(sig_run_id, "wait")? == "completed"
+        assert fut_run_status(sig_run_id)? == "completed"
+        let sig_out = fut_step_output(sig_run_id, "wait")?
+        assert sig_out.contains("\"sig_a\"") && sig_out.contains("\"sig_b\"")
+        assert sig_out.contains("[REDACTED]") && !sig_out.contains(secret_canary)
+        assert fut_count_events(sig_run_id, "wait", "step.completed")? == 1
+
+        // REST GET /runs/{id}/futures redacts canary secret.
+        let r_fut = http.call(.Get, "/runs/$sig_run_id/futures")
+        assert r_fut.status == 200
+        let fut_json = fut_body_str(r_fut)
+        assert fut_json.contains("sig_a") && fut_json.contains("sig_b")
+        assert fut_json.contains("resolved") && !fut_json.contains(secret_canary)
+
+        // Complete late child_b after restart.
+        fut_complete_first_task(child_b_id, "{\"from\":\"b\"}", now + 60)?
+        assert fut_step_status(sub_run_id, "fan")? == "completed"
+        assert fut_run_status(sub_run_id)? == "completed"
+        let sub_out = fut_step_output(sub_run_id, "fan")?
+        assert sub_out.contains("\"fut_ch_a\"") && sub_out.contains("\"fut_ch_b\"")
+        assert fut_count_events(sub_run_id, "fan", "future.resolved")? == 2
+        assert fut_count_events(sub_run_id, "fan", "step.completed")? == 1
+    }
+}
+
+priv fn fut_test_wait_any_timeout_cancel_and_console() needs { sql.Db, std.sys.Clock, std.sys.Random, http.App } fails { sql.Error, dagblood.json.JsonError, datastar.DatastarError } {
+    let now: i64 = 1_700_000_010_000
+
+    // 1. wait_any signals: resolves exactly once, second signal does NOT re-complete step.
+    let sig_any_wf = "{\"name\":\"fut_sig_any\",\"steps\":[{\"id\":\"race\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"s1\",\"s2\"],\"wait_mode\":\"any\"}},{\"id\":\"after\",\"task\":\"fut.after\",\"depends_on\":[\"race\"]}]}"
+    assert dagblood.engine.register_workflow(sig_any_wf, "test", now)? is .Ok(_)
+    let r_sig_any = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "fut_sig_any" }, now)? {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert dagblood.engine.send_signal(r_sig_any.id, "s1", "{\"win\":1}", now + 5)? is .Ok(())
+    assert fut_step_status(r_sig_any.id, "race")? == "completed"
+    let any_out = fut_step_output(r_sig_any.id, "race")?
+    assert any_out.contains("\"wait_mode\":\"any\"") && any_out.contains("\"winner\":\"s1\"")
+    assert fut_count_events(r_sig_any.id, "race", "step.completed")? == 1
+    assert fut_run_status(r_sig_any.id)? == "running"
+    // Second signal resolves its own row and emits future.resolved, does NOT re-complete race step.
+    assert dagblood.engine.send_signal(r_sig_any.id, "s2", "{\"win\":2}", now + 8)? is .Ok(())
+    let rows_any = dagblood.futures.list_for_step(r_sig_any.id, "race")?
+    assert rows_any[0].status == "resolved" && rows_any[1].status == "resolved"
+    assert fut_count_events(r_sig_any.id, "race", "future.resolved")? == 2
+    assert fut_count_events(r_sig_any.id, "race", "step.completed")? == 1
+    assert fut_step_output(r_sig_any.id, "race")?.contains("\"winner\":\"s1\"")
+
+    // 2. wait_any child sub-workflows: winner completes parent once; sibling NOT cancelled and finishes cleanly!
+    let wf_c1 = "{\"name\":\"fut_race_1\",\"steps\":[{\"id\":\"w\",\"task\":\"fut.r1\"}]}"
+    let wf_c2 = "{\"name\":\"fut_race_2\",\"steps\":[{\"id\":\"w\",\"task\":\"fut.r2\"}]}"
+    let par_any = "{\"name\":\"fut_sub_any\",\"steps\":[{\"id\":\"race\",\"type\":\"sub_workflow\",\"config\":{\"workflows\":[\"fut_race_1\",\"fut_race_2\"],\"wait_mode\":\"any\"}}]}"
+    assert dagblood.engine.register_workflow(wf_c1, "test", now)? is .Ok(_)
+    assert dagblood.engine.register_workflow(wf_c2, "test", now)? is .Ok(_)
+    assert dagblood.engine.register_workflow(par_any, "test", now)? is .Ok(_)
+    let r_sub_any = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "fut_sub_any" }, now)? {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    let race_rows = dagblood.futures.list_for_step(r_sub_any.id, "race")?
+    let c1_id = race_rows[0].child_run_id.clone()
+    let c2_id = race_rows[1].child_run_id.clone()
+    fut_complete_first_task(c1_id, "{\"winner\":true}", now + 10)?
+    assert fut_step_status(r_sub_any.id, "race")? == "completed"
+    assert fut_run_status(r_sub_any.id)? == "completed"
+    assert fut_step_output(r_sub_any.id, "race")?.contains("\"winner\":\"fut_race_1\"")
+    // Sibling child MUST remain running (wait_any cancels nothing!).
+    assert fut_run_status(c2_id)? == "running"
+    assert dagblood.futures.list_for_step(r_sub_any.id, "race")?[1].status == "pending"
+    // Finish sibling child independently -> no duplicate step.completed on parent.
+    fut_complete_first_task(c2_id, "{\"late\":true}", now + 20)?
+    assert fut_run_status(c2_id)? == "completed"
+    assert dagblood.futures.list_for_step(r_sub_any.id, "race")?[1].status == "resolved"
+    assert fut_count_events(r_sub_any.id, "race", "step.completed")? == 1
+
+    // 3. Timeout via existing timers -> timed_out + future.timed_out
+    let to_wf = "{\"name\":\"fut_timeout_wf\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"x\",\"y\"],\"timeout\":\"50ms\"}}]}"
+    assert dagblood.engine.register_workflow(to_wf, "test", now)? is .Ok(_)
+    let r_to = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "fut_timeout_wf" }, now)? {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    let _ = dagblood.engine.tick_once(now + 200)?
+    let to_rows = dagblood.futures.list_for_step(r_to.id, "w")?
+    assert to_rows[0].status == "timed_out" && to_rows[1].status == "timed_out"
+    assert fut_count_events(r_to.id, "w", "future.timed_out")? == 2
+    assert fut_step_status(r_to.id, "w")? == "failed"
+
+    // 4. Cancellation -> cancelled + future.cancelled
+    let can_wf = "{\"name\":\"fut_cancel_wf\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"p\",\"q\"]}}]}"
+    assert dagblood.engine.register_workflow(can_wf, "test", now)? is .Ok(_)
+    let r_can = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "fut_cancel_wf" }, now)? {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert dagblood.engine.cancel_run(r_can.id, "op cancel", "test", now + 30)? is .Ok(())
+    let can_rows = dagblood.futures.list_for_step(r_can.id, "w")?
+    assert can_rows[0].status == "cancelled" && can_rows[1].status == "cancelled"
+    assert fut_count_events(r_can.id, "w", "future.cancelled")? == 2
+
+    // 5. REST 404 + Console /console/runs/{id} Futures section + storage table count + datastar.lint
+    assert http.call(.Get, "/runs/nonexistent-run/futures").status == 404
+    let r_api_sub = http.call(.Get, "/runs/${r_sub_any.id}/futures")
+    assert r_api_sub.status == 200
+    assert fut_body_str(r_api_sub).contains(c1_id) && fut_body_str(r_api_sub).contains(c2_id)
+
+    let r_con = http.call(.Get, "/console/runs/${r_sub_any.id}")
+    assert r_con.status == 200
+    let html = fut_body_str(r_con)
+    assert html.contains("<h2>Futures</h2>")
+    assert html.contains("fut_race_1") && html.contains("fut_race_2")
+    assert html.contains("/console/runs/$c1_id") && html.contains("/console/runs/$c2_id")
+    assert html.contains("tbl-scroll")
+    assert html.contains("nonce=")
+    let fs_ssr = datastar.lint.lint_html(html, fut_lint_cfg())
+    datastar.lint.assert_no_errors(fs_ssr)?
+    for f in fs_ssr { assert f.code != "UNKNOWN_ATTR" }
+
+    let r_dash = http.call(.Get, "/console/")
+    let r_ds = http.call(.Get, "/console/runs/${r_sub_any.id}", "Datastar-Request: true")
+    assert r_ds.status == 200
+    let fs_ex = datastar.lint.lint_exchange(fut_body_str(r_dash), fut_body_str(r_ds), fut_lint_cfg())
+    datastar.lint.assert_no_errors(fs_ex)?
+
+    let r_st = http.call(.Get, "/console/storage")
+    assert r_st.status == 200
+    assert fut_body_str(r_st).contains("step_futures")
+}
+
+test "durable_futures_wait_all_late_and_wait_any_once" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp_db = "/tmp/dagblood-t13-futures-${std.Uuid.v4()?.text()}.db"
+        defer fut_cleanup_db(tmp_db)
+
+        fut_test_wait_all_signals_and_subwf_restart(tmp_db)?
+
+        provide { sql.sqlite.Memory, FutLoopbackCfg, dagblood.api.DagBloodApp } {
+            dagblood.store.migrate()?
+            fut_test_config_and_validation()?
+            fut_test_wait_any_timeout_cancel_and_console()?
+        }
+    }
+}

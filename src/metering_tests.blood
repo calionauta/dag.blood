@@ -1,0 +1,293 @@
+namespace dagblood.tests
+
+layer MeteringLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+layer MeteringNonLoopbackNoAuthCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn mt_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn mt_poll_fence(worker_id: str, tasks_json: str) -> (str, str, i64, i64, str) needs { http.App } fails { dagblood.json.JsonError } {
+    let r = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"$worker_id\",\"tasks\":$tasks_json,\"protocol_version\":\"v2\"}")
+    assert r.status == 200
+    let j = dagblood.json.parse(mt_body_str(r))?
+    let t = j.get("task") ?? .Null
+    let run_id = t.str_or("run_id", "")
+    let step_id = t.str_or("step_id", "")
+    let qid = j.i64_or("queue_id", 0)
+    let ep = t.i64_or("claim_epoch", 0)
+    let nonce = t.str_or("dispatch_nonce", "")
+    (run_id, step_id, qid, ep, nonce)
+}
+
+priv fn mt_assert_datastar_clean(html: str) {
+    let lint_cfg = datastar.lint.LintConfig {
+        allowed_data_attrs: ["data-rid", "data-sid", "data-tid", "data-en", "data-dag-json", "data-step-states"],
+    }
+    try { datastar.lint.assert_no_errors(datastar.lint.lint_html(html, lint_cfg))? } catch { _ => assert false }
+}
+
+priv fn mt_test_validation_and_effective_quotas() needs { http.App, sql.Db } fails { sql.Error, dagblood.json.JsonError } {
+    let wf_base = dagblood.store.count_table("workflow_defs")?
+    // Negative quotas rejected fail-fast with 422 and zero persisted row.
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"bad-tok\",\"quotas\":{\"tokens\":-1},\"steps\":[{\"id\":\"s1\",\"task\":\"mt.t\"}]}").status == 422
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"bad-cost\",\"quotas\":{\"cost\":-0.5},\"steps\":[{\"id\":\"s1\",\"task\":\"mt.t\"}]}").status == 422
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"bad-calls\",\"quotas\":{\"calls\":-2},\"steps\":[{\"id\":\"s1\",\"task\":\"mt.t\"}]}").status == 422
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"bad-bytes\",\"quotas\":{\"bytes\":-10},\"steps\":[{\"id\":\"s1\",\"task\":\"mt.t\"}]}").status == 422
+    // budget_warn_at > budget_force_at rejected fail-fast with 422.
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"bad-budget\",\"steps\":[{\"id\":\"s1\",\"type\":\"agent_loop\",\"task\":\"mt.l\",\"config\":{\"max_iterations\":3,\"budget_warn_at\":200,\"budget_force_at\":100}}]}").status == 422
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"neg-budget\",\"steps\":[{\"id\":\"s1\",\"type\":\"agent_loop\",\"task\":\"mt.l\",\"config\":{\"max_iterations\":3,\"budget_warn_at\":-1}}]}").status == 422
+    assert dagblood.store.count_table("workflow_defs")? == wf_base
+
+    // Register workflow with quotas (0 = unlimited).
+    let wf_q = "{\"name\":\"qwf\",\"quotas\":{\"tokens\":100,\"cost\":1.5,\"calls\":5,\"bytes\":0},\"steps\":[{\"id\":\"s1\",\"task\":\"mt.q\"}]}"
+    assert http.call(.Post, "/workflows", "", wf_q).status == 201
+
+    // Run-start negative quota override -> 400.
+    assert http.call(.Post, "/runs", "", "{\"workflow\":\"qwf\",\"quotas\":{\"tokens\":-5}}").status == 400
+    assert http.call(.Post, "/runs", "", "{\"workflow\":\"qwf\",\"quotas\":{\"cost\":-1.0}}").status == 400
+
+    // Run tighter than workflow -> effective = run (tokens=40, calls=2); workflow tighter than run -> effective = workflow (cost=1.5).
+    let r1 = http.call(.Post, "/runs", "", "{\"workflow\":\"qwf\",\"quotas\":{\"tokens\":40,\"cost\":9.9,\"calls\":2,\"bytes\":512}}")
+    assert r1.status == 201
+    let run1 = dagblood.json.parse(mt_body_str(r1))?.str_or("id", "")
+    let q1 = dagblood.metering.run_effective_quotas(run1)?
+    assert q1.tokens == 40
+    assert q1.cost == 1.5
+    assert q1.calls == 2
+    assert q1.bytes == 512
+
+    // Workflow tighter than run -> effective = workflow (tokens=100, calls=5), run adds bytes=200.
+    let r2 = http.call(.Post, "/runs", "", "{\"workflow\":\"qwf\",\"quotas\":{\"tokens\":500,\"cost\":0.0,\"calls\":20,\"bytes\":200}}")
+    assert r2.status == 201
+    let run2 = dagblood.json.parse(mt_body_str(r2))?.str_or("id", "")
+    let q2 = dagblood.metering.run_effective_quotas(run2)?
+    assert q2.tokens == 100
+    assert q2.cost == 1.5
+    assert q2.calls == 5
+    assert q2.bytes == 200
+}
+
+priv fn mt_test_warn_once_force_stop_and_fence() needs { http.App, sql.Db, std.sys.Clock } fails { sql.Error, dagblood.json.JsonError } {
+    let wf = "{\"name\":\"budgetwf\",\"steps\":[{\"id\":\"loop\",\"type\":\"agent_loop\",\"task\":\"mt.loop\",\"config\":{\"max_iterations\":4,\"budget_warn_at\":100,\"budget_force_at\":200}},{\"id\":\"after\",\"task\":\"mt.after\",\"depends_on\":[\"loop\"]}]}"
+    assert http.call(.Post, "/workflows", "", wf).status == 201
+    let rs = http.call(.Post, "/runs", "", "{\"workflow\":\"budgetwf\",\"input\":{}}")
+    assert rs.status == 201
+    let run_id = dagblood.json.parse(mt_body_str(rs))?.str_or("id", "")
+
+    let (r_got, s_got, _qid, ep1, nonce1) = mt_poll_fence("w-b", "[\"mt.loop\"]")?
+    assert r_got == run_id && s_got == "loop"
+
+    // v1/absent protocol rejected with 400.
+    let ledger_base = dagblood.store.count_table("usage_ledger")?
+    let ev_base = dagblood.store.count_table("events")?
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"tokens\":50}").status == 400
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"protocol_version\":\"v1\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"tokens\":50}").status == 400
+    // Stale/missing/malformed fence rejected with 409 and zero side effects.
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"wrong\",\"tokens\":50}").status == 409
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"protocol_version\":\"v2\",\"tokens\":50}").status == 409
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":\"bad\",\"dispatch_nonce\":\"$nonce1\",\"tokens\":50}").status == 409
+    // Negative usage fields rejected with 400.
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"tokens\":-10}").status == 400
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"cost\":-0.1}").status == 400
+    assert dagblood.store.count_table("usage_ledger")? == ledger_base
+    assert dagblood.store.count_table("events")? == ev_base
+
+    // First report crosses budget_warn_at (120 >= 100) -> emits budget.warn ONCE.
+    let u1 = http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"tokens\":120,\"cost\":0.12,\"bytes\":64,\"calls\":1}")
+    assert u1.status == 200
+    let j1 = dagblood.json.parse(mt_body_str(u1))?
+    assert j1.bool_or("warned", false)
+    assert j1.bool_or("warn_emitted", false)
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND step_id = ${"loop"} AND event_type = ${"budget.warn"}".scalar<i64>()? == 1
+
+    // Advance agent_loop to iteration 1, report again staying >= warn_at and < force_at (120+30=150).
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/resolve", "", "{\"action\":\"continue\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"output\":{\"i\":0}}").status == 200
+    let (r2, s2, _qid2, ep2, nonce2) = mt_poll_fence("w-b", "[\"mt.loop\"]")?
+    assert r2 == run_id && s2 == "loop"
+    let u2 = http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\",\"tokens\":30,\"cost\":0.03,\"bytes\":32,\"calls\":1}")
+    assert u2.status == 200
+    let j2 = dagblood.json.parse(mt_body_str(u2))?
+    assert j2.bool_or("warned", false)
+    assert !j2.bool_or("warn_emitted", false)
+    // Duplicate budget.warn MUST NOT be emitted.
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND step_id = ${"loop"} AND event_type = ${"budget.warn"}".scalar<i64>()? == 1
+
+    // Third report hits budget_force_at (150+60=210 >= 200) -> 429 budget_force_stopped, run & step failed, downstream blocked.
+    let u3 = http.call(.Post, "/v1/tasks/${run_id}.loop/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\",\"tokens\":60,\"cost\":0.06,\"bytes\":48,\"calls\":1}")
+    assert u3.status == 429
+    let j3 = dagblood.json.parse(mt_body_str(u3))?
+    assert j3.str_or("error", "") == "budget_force_stopped"
+    assert sql"SELECT status FROM runs WHERE id = $run_id".scalar<str>()? == "failed"
+    assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"loop"}".scalar<str>()? == "failed"
+    assert sql"SELECT count(*) FROM task_queue WHERE run_id = $run_id AND status IN (${"pending"}, ${"claimed"})".scalar<i64>()? == 0
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"budget.force_stop"}".scalar<i64>()? == 1
+    // Further dispatch refuses cleanly.
+    let after_check = dagblood.metering.check_dispatch_allowed(run_id, "after", 0, dagblood.store.now_ms())?
+    assert after_check is .Err(e) && e.status == 429
+}
+
+priv fn mt_test_attribution_tool_model_and_quota_enforce() needs { http.App, sql.Db, std.sys.Random, http.Client } fails { sql.Error, dagblood.json.JsonError } {
+    // Register a workflow with tight call quota (calls=2) and an agent_loop step.
+    let wf = "{\"name\":\"attrwf\",\"quotas\":{\"calls\":2},\"steps\":[{\"id\":\"work\",\"type\":\"agent_loop\",\"task\":\"mt.work\",\"config\":{\"max_iterations\":3}}]}"
+    assert http.call(.Post, "/workflows", "", wf).status == 201
+    let rs = http.call(.Post, "/runs", "", "{\"workflow\":\"attrwf\",\"input\":{}}")
+    assert rs.status == 201
+    let run_id = dagblood.json.parse(mt_body_str(rs))?.str_or("id", "")
+
+    let (_rg, _sg, _q, ep1, nonce1) = mt_poll_fence("w-attr", "[\"mt.work\"]")?
+
+    // Register host HTTP tool and invoke once (records calls=1 in shared usage_ledger).
+    let tool_reg = dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+        name: "mt-fetch",
+        version: "1.0.0",
+        transport_kind: "http",
+        commands_json: "{\"url\":\"http://mock.local/mt/ping\",\"method\":\"POST\"}",
+        actor: "test",
+    }, 1000)?
+    assert tool_reg is .Ok(_)
+    let _card = dagblood.authority.create_card("tool:invoke:mt-fetch", "", "test", 1000)?
+    let t_res = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+        name: "mt-fetch",
+        version: "1.0.0",
+        args_json: "{}",
+        actor: "worker:mt",
+        workflow_name: "attrwf",
+        run_id: run_id.clone(),
+        step_id: "work",
+        iteration: 0,
+    }, 1001)?
+    assert t_res is .Ok(_)
+
+    // Record host model effect (records calls=1 in shared usage_ledger, source=effect:model -> total calls=2 == quota).
+    let m_res = http.call(.Post, "/v1/tasks/${run_id}.work/effects/model", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"result\":{\"text\":\"ok\"}}")
+    assert m_res.status == 201
+
+    // Next tool call exceeds quota_calls=2 -> denied BEFORE outbound HTTP call with 429 quota_exceeded!
+    let t_over = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+        name: "mt-fetch",
+        version: "1.0.0",
+        args_json: "{}",
+        actor: "worker:mt",
+        workflow_name: "attrwf",
+        run_id: run_id.clone(),
+        step_id: "work",
+        iteration: 0,
+    }, 1002)?
+    assert t_over is .Err(e) && e.status == 429 && e.code == "quota_exceeded"
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"quota.exceeded"}".scalar<i64>()? >= 1
+    assert sql"SELECT count(*) FROM usage_ledger WHERE run_id = $run_id AND source = ${"tool:mt-fetch@1.0.0"}".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM usage_ledger WHERE run_id = $run_id AND source = ${"effect:model"}".scalar<i64>()? == 1
+
+    // Verify GET /usage global + filtered attribution payloads.
+    let g_all = http.call(.Get, "/usage")
+    assert g_all.status == 200
+    let j_all = dagblood.json.parse(mt_body_str(g_all))?
+    let t_all = j_all.get("totals") ?? .Null
+    assert t_all.i64_or("tokens", 0) == 210
+    assert t_all.i64_or("calls", 0) == 5
+    // fuel = iterations (1 on budgetwf.loop) + calls (5) = 6
+    assert t_all.i64_or("fuel", 0) == t_all.i64_or("calls", 0) + t_all.i64_or("iterations", 0)
+    assert t_all.i64_or("iterations", 0) == 1
+    assert t_all.i64_or("fuel", 0) == 6
+
+    let g_wf = http.call(.Get, "/usage?workflow=attrwf")
+    assert g_wf.status == 200
+    let j_wf = dagblood.json.parse(mt_body_str(g_wf))?
+    assert (j_wf.get("totals") ?? .Null).i64_or("calls", 0) == 2
+    assert (j_wf.get("totals") ?? .Null).i64_or("tokens", 0) == 0
+
+    let g_run = http.call(.Get, "/usage?run_id=$run_id")
+    assert g_run.status == 200
+    let j_run = dagblood.json.parse(mt_body_str(g_run))?
+    let .Some(.Arr(by_run)) = j_run.get("by_run") else { assert false }
+    assert by_run.len() == 1
+    assert (by_run[0].get("quotas") ?? .Null).i64_or("calls", 0) == 2
+    let .Some(.Arr(by_step)) = j_run.get("by_step") else { assert false }
+    assert by_step.len() == 1
+    let .Some(.Arr(by_iter)) = j_run.get("by_iteration") else { assert false }
+    assert by_iter.len() == 1
+
+    // Verify /console/usage HTML markers, counters, budget warnings, CSP nonce, and datastar.lint clean.
+    let c_resp = http.call(.Get, "/console/usage")
+    assert c_resp.status == 200
+    let html = mt_body_str(c_resp)
+    assert html.contains("Usage")
+    assert html.contains("By Workflow")
+    assert html.contains("By Run")
+    assert html.contains("By Step &amp; Iteration")
+    assert html.contains("Recent Budget Warnings")
+    assert html.contains("budget.warn")
+    assert html.contains("budget.force_stop")
+    assert html.contains("quota.exceeded")
+    assert html.contains("attrwf")
+    assert html.contains("budgetwf")
+    assert html.contains("iterations + calls (not CPU)")
+    assert html.contains("nonce=")
+    mt_assert_datastar_clean(html)
+}
+
+test "metering_and_budget_table" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        MeteringLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        http.ClientStubCtrl.on_post("/mt/ping", 200, "{\"ok\":true}")
+        dagblood.store.migrate()?
+        mt_test_validation_and_effective_quotas()?
+        mt_test_warn_once_force_stop_and_fence()?
+        mt_test_attribution_tool_model_and_quota_enforce()?
+    }
+
+    // Non-loopback no-auth mode denies /console/usage with 503.
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        MeteringNonLoopbackNoAuthCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        assert http.call(.Get, "/console/usage").status == 503
+    }
+}

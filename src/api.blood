@@ -27,6 +27,18 @@ priv const R_RUN_CANCEL: u32 = 28
 priv const R_RUN_SIGNAL: u32 = 29
 priv const R_RUN_INPUT: u32 = 30
 priv const R_RUN_APPROVAL: u32 = 31
+priv const R_RUN_EFFECTS: u32 = 32
+priv const R_RUN_STREAM: u32 = 33
+priv const R_RUN_STREAM_APPEND: u32 = 34
+priv const R_RUN_SNAPSHOTS: u32 = 35
+priv const R_RUN_WS_LIST: u32 = 36
+priv const R_RUN_WS_FILE: u32 = 37
+priv const R_RUN_ARTIFACT: u32 = 38
+priv const R_RUN_MIGRATE: u32 = 115
+priv const R_RUN_PAUSE: u32 = 116
+priv const R_RUN_RESUME: u32 = 117
+priv const R_RUN_REVERT: u32 = 118
+priv const R_RUN_SIMULATE_CRASH: u32 = 119
 
 priv const R_TRG_LIST: u32 = 40
 priv const R_TRG_CREATE: u32 = 41
@@ -60,6 +72,37 @@ priv const R_V1_TOKEN_CREATE: u32 = 76
 priv const R_V1_TOKEN_DEL: u32 = 77
 priv const R_V1_CP_WF: u32 = 78
 priv const R_V1_CP_RUN: u32 = 79
+priv const R_V1_AUTH_CARDS_LIST: u32 = 80
+priv const R_V1_AUTH_CARDS_CREATE: u32 = 81
+priv const R_V1_AUTH_CARD_REVOKE: u32 = 82
+priv const R_V1_AUTH_DECISIONS: u32 = 83
+priv const R_V1_SECRETS_LIST: u32 = 84
+priv const R_V1_SECRETS_CREATE: u32 = 85
+priv const R_V1_SECRET_GET: u32 = 86
+priv const R_V1_SECRET_POST: u32 = 87
+priv const R_V1_SECRET_GET_ENC: u32 = 88
+priv const R_V1_SECRET_REV_ENC: u32 = 89
+priv const R_V1_SECRET_REVEAL_ENC: u32 = 100
+priv const R_V1_TOOLS_LIST: u32 = 101
+priv const R_V1_TOOLS_CREATE: u32 = 102
+priv const R_V1_TOOL_GET: u32 = 103
+priv const R_V1_TOOL_VERSION_GET: u32 = 104
+priv const R_V1_TOOL_INVOKE: u32 = 105
+priv const R_V1_POLICIES_GET: u32 = 106
+priv const R_V1_POLICIES_DECISIONS: u32 = 107
+priv const R_V1_POLICY_APPROVAL_RESOLVE: u32 = 108
+priv const R_V1_EFFECTS: u32 = 109
+priv const R_V1_STREAM_APPEND: u32 = 110
+priv const R_V1_STORAGE_BLOBS: u32 = 111
+priv const R_V1_STORAGE_PRUNE: u32 = 112
+priv const R_V1_WS_PUT: u32 = 113
+priv const R_V1_WS_GET: u32 = 114
+priv const R_USAGE: u32 = 120
+priv const R_V1_USAGE: u32 = 121
+priv const R_V1_CATALOG: u32 = 122
+priv const R_V1_CATALOG_INVOKE: u32 = 123
+priv const R_MCP: u32 = 124
+priv const R_RUN_FUTURES: u32 = 125
 
 priv const R_CONSOLE_ROOT: u32 = 90
 priv const R_CONSOLE_SLASH: u32 = 91
@@ -102,90 +145,205 @@ priv fn dlq_to_json(d: dagblood.store.DlqRow) -> str {
     "{\"seq\":${d.seq},\"run_id\":${dagblood.json.quote(d.run_id)},\"step_id\":${dagblood.json.quote(d.step_id)},\"task_name\":${dagblood.json.quote(d.task_name)},\"error\":${dagblood.json.quote(d.error_text)},\"discarded\":${d.discarded_at_ms > 0},\"soft_discarded\":${d.soft_discarded_at_ms > 0},\"replayed\":${d.replayed_at_ms > 0},\"created_at_ms\":${d.created_at_ms}}"
 }
 
+priv fn authority_card_to_json(c: dagblood.store.AuthorityCardRow) -> str {
+    "{\"id\":${dagblood.json.quote(c.id)},\"parent_id\":${dagblood.json.quote(c.parent_id)},\"grant\":${dagblood.json.quote(c.grant_expr)},\"resource_type\":${dagblood.json.quote(c.resource_type)},\"owner\":${dagblood.json.quote(c.owner)},\"recipient\":${dagblood.json.quote(c.recipient)},\"operation\":${dagblood.json.quote(c.operation)},\"target\":${dagblood.json.quote(c.target)},\"created_by\":${dagblood.json.quote(c.created_by)},\"created_at_ms\":${c.created_at_ms},\"revoked\":${c.revoked_at_ms > 0},\"revoked_at_ms\":${c.revoked_at_ms}}"
+}
+
+priv fn authority_decision_to_json(e: dagblood.store.EventRow) -> str {
+    let dec = if e.event_type == "policy.allow" { "allow" } else { "deny" }
+    let payload = if e.payload_json.is_empty() { "null" } else { e.payload_json }
+    "{\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"event_type\":${dagblood.json.quote(e.event_type)},\"decision\":${dagblood.json.quote(dec)},\"payload\":$payload,\"created_at_ms\":${e.created_at_ms}}"
+}
+
+priv fn secret_meta_to_json(m: dagblood.secrets.SecretMeta) -> str {
+    "{\"name\":${dagblood.json.quote(m.name)},\"latest_revision\":${m.latest_revision},\"handle\":${dagblood.json.quote(m.handle)},\"description\":${dagblood.json.quote(m.description)},\"created_by\":${dagblood.json.quote(m.created_by)},\"created_at_ms\":${m.created_at_ms},\"updated_at_ms\":${m.updated_at_ms}}"
+}
+
+priv fn secret_rev_to_json(r: dagblood.secrets.SecretRevisionMeta) -> str {
+    "{\"name\":${dagblood.json.quote(r.secret_name)},\"revision\":${r.revision},\"handle\":${dagblood.json.quote(r.handle)},\"created_by\":${dagblood.json.quote(r.created_by)},\"created_at_ms\":${r.created_at_ms}}"
+}
+
+priv fn is_secret_reveal_path(raw_path: str) -> bool {
+    let p = dagblood.engine.normalize_path(raw_path)
+    p.ends_with("/reveal")
+}
+
+priv fn is_unredacted_static_route(route_id: u32) -> bool {
+    route_id == R_HEALTH
+        || route_id == R_READY
+        || route_id == R_HEALTH_CLUSTER
+        || route_id == R_OPENAPI
+        || route_id == R_DOCS
+        || route_id == R_CONSOLE_CSS
+        || route_id == R_CONSOLE_JS
+        || route_id == R_CONSOLE_DATASTAR_JS
+}
+
+priv fn redact_http_response(move resp: http.Response) -> http.Response needs { sql.Db } {
+    match resp.body {
+        .Text(s) => {
+            let safe = try { dagblood.store.redact_text(s)? } catch {
+                _ => return json_resp(500, "{\"error\":\"redaction_error\",\"message\":\"failed to redact response\"}")
+            }
+            http.Response { status: resp.status, content_type: resp.content_type, headers: resp.headers, body: .Text(move safe) }
+        }
+        other => http.Response { status: resp.status, content_type: resp.content_type, headers: resp.headers, body: other }
+    }
+}
+
 /// Complete Blood `http.App` layer exposing REST API, `/v1/` worker bridge,
 /// `/hooks/`, `/api/` durable HTTP endpoints, `/events/`, `/metrics`, `/openapi.json`,
 /// `/docs`, and `/console/`.
+priv fn register_core_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/health", R_HEALTH)?
+    b.add(.Get, "/health/cluster", R_HEALTH_CLUSTER)?
+    b.add(.Get, "/health/telemetry", R_HEALTH_TELEMETRY)?
+    b.add(.Get, "/ready", R_READY)?
+    b.add(.Get, "/metrics", R_METRICS)?
+    b.add(.Get, "/usage", R_USAGE)?
+    b.add(.Get, "/openapi.json", R_OPENAPI)?
+    b.add(.Get, "/docs", R_DOCS)?
+    b.add(.Get, "/events/stream", R_EVENTS_STREAM)?
+
+    b.add(.Get, "/workflows", R_WF_LIST)?
+    b.add(.Post, "/workflows", R_WF_CREATE)?
+    b.add(.Get, "/workflows/{name}", R_WF_GET)?
+    b.add(.Delete, "/workflows/{name}", R_WF_DEL)?
+}
+
+priv fn register_run_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/runs", R_RUN_LIST)?
+    b.add(.Post, "/runs", R_RUN_CREATE)?
+    b.add(.Post, "/runs/bulk", R_RUN_BULK)?
+    b.add(.Post, "/runs/cancel", R_RUN_BULK_CANCEL)?
+    b.add(.Post, "/runs/retry", R_RUN_BULK_RETRY)?
+    b.add(.Get, "/runs/{id}", R_RUN_GET)?
+    b.add(.Get, "/runs/{id}/events", R_RUN_EVENTS)?
+    b.add(.Get, "/runs/{id}/logs", R_RUN_LOGS)?
+    b.add(.Get, "/runs/{id}/effects", R_RUN_EFFECTS)?
+    b.add(.Get, "/runs/{id}/futures", R_RUN_FUTURES)?
+    b.add(.Get, "/runs/{id}/stream", R_RUN_STREAM)?
+    b.add(.Post, "/runs/{id}/stream/append", R_RUN_STREAM_APPEND)?
+    b.add(.Get, "/runs/{id}/snapshots", R_RUN_SNAPSHOTS)?
+    b.add(.Get, "/runs/{id}/workspace", R_RUN_WS_LIST)?
+    b.add(.Get, "/runs/{id}/workspace/*path", R_RUN_WS_FILE)?
+    b.add(.Get, "/runs/{id}/artifacts/*path", R_RUN_ARTIFACT)?
+    b.add(.Post, "/runs/{id}/cancel", R_RUN_CANCEL)?
+    b.add(.Post, "/runs/{id}/migrate", R_RUN_MIGRATE)?
+    b.add(.Post, "/runs/{id}/pause", R_RUN_PAUSE)?
+    b.add(.Post, "/runs/{id}/resume", R_RUN_RESUME)?
+    b.add(.Post, "/runs/{id}/revert", R_RUN_REVERT)?
+    b.add(.Post, "/runs/{id}/simulate-crash", R_RUN_SIMULATE_CRASH)?
+    b.add(.Post, "/runs/{id}/signal/{name}", R_RUN_SIGNAL)?
+    b.add(.Post, "/runs/{id}/input/{step}", R_RUN_INPUT)?
+    b.add(.Post, "/runs/{id}/approval/{step}", R_RUN_APPROVAL)?
+}
+
+priv fn register_ops_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/triggers", R_TRG_LIST)?
+    b.add(.Post, "/triggers", R_TRG_CREATE)?
+    b.add(.Post, "/triggers/test", R_TRG_TEST)?
+    b.add(.Delete, "/triggers/{id}", R_TRG_DEL)?
+    b.add(.Post, "/triggers/{id}/enable", R_TRG_ENABLE)?
+    b.add(.Post, "/triggers/{id}/disable", R_TRG_DISABLE)?
+    b.add(.Post, "/triggers/{id}/fire", R_TRG_FIRE)?
+
+    b.add(.Get, "/dlq", R_DLQ_LIST)?
+    b.add(.Post, "/dlq/replay", R_DLQ_REPLAY_RUN)?
+    b.add(.Post, "/dlq/{seq}/replay", R_DLQ_REPLAY_SEQ)?
+    b.add(.Post, "/dlq/{seq}/discard", R_DLQ_DISCARD)?
+    b.add(.Post, "/dlq/{seq}/undo-discard", R_DLQ_UNDO)?
+
+    b.add(.Post, "/hooks/*path", R_HOOK)?
+    b.add(.Get, "/api/*path", R_API_GET)?
+    b.add(.Post, "/api/*path", R_API_POST)?
+    b.add(.Put, "/api/*path", R_API_PUT)?
+    b.add(.Delete, "/api/*path", R_API_DELETE)?
+    b.add(.Patch, "/api/*path", R_API_PATCH)?
+    b.add(.Post, "/events/*subject", R_EVENT_PUB)?
+}
+
+priv fn register_v1_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/v1/workers/register", R_V1_WORKER_REG)?
+    b.add(.Post, "/v1/tasks/poll", R_V1_POLL)?
+    b.add(.Post, "/v1/tasks/{id}/resolve", R_V1_RESOLVE)?
+    b.add(.Post, "/v1/tasks/{id}/heartbeat", R_V1_HEARTBEAT)?
+    b.add(.Post, "/v1/tasks/{id}/logs", R_V1_LOGS)?
+    b.add(.Post, "/v1/tasks/{id}/effects/{effect_key}", R_V1_EFFECTS)?
+    b.add(.Post, "/v1/tasks/{id}/usage", R_V1_USAGE)?
+    b.add(.Post, "/v1/tasks/{id}/stream/append", R_V1_STREAM_APPEND)?
+    b.add(.Put, "/v1/tasks/{id}/workspace/*path", R_V1_WS_PUT)?
+    b.add(.Get, "/v1/tasks/{id}/workspace/*path", R_V1_WS_GET)?
+    b.add(.Get, "/v1/storage/blobs", R_V1_STORAGE_BLOBS)?
+    b.add(.Post, "/v1/storage/prune", R_V1_STORAGE_PRUNE)?
+    b.add(.Get, "/v1/tokens", R_V1_TOKEN_LIST)?
+    b.add(.Post, "/v1/tokens", R_V1_TOKEN_CREATE)?
+    b.add(.Delete, "/v1/tokens/{hash}", R_V1_TOKEN_DEL)?
+    b.add(.Post, "/v1/controlplane/workflows", R_V1_CP_WF)?
+    b.add(.Post, "/v1/controlplane/runs", R_V1_CP_RUN)?
+    b.add(.Get, "/v1/authority/cards", R_V1_AUTH_CARDS_LIST)?
+    b.add(.Post, "/v1/authority/cards", R_V1_AUTH_CARDS_CREATE)?
+    b.add(.Post, "/v1/authority/cards/{id}/revoke", R_V1_AUTH_CARD_REVOKE)?
+    b.add(.Get, "/v1/authority/decisions", R_V1_AUTH_DECISIONS)?
+}
+
+priv fn register_v1_ext_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/v1/secrets", R_V1_SECRETS_LIST)?
+    b.add(.Post, "/v1/secrets", R_V1_SECRETS_CREATE)?
+    b.add(.Get, "/v1/secrets/{name}", R_V1_SECRET_GET_ENC, http.RoutePolicy { encoding: .Encoded })?
+    b.add(.Post, "/v1/secrets/{name}/revisions", R_V1_SECRET_REV_ENC, http.RoutePolicy { encoding: .Encoded })?
+    b.add(.Post, "/v1/secrets/{name}/reveal", R_V1_SECRET_REVEAL_ENC, http.RoutePolicy { encoding: .Encoded })?
+    b.add(.Get, "/v1/secrets/*path", R_V1_SECRET_GET)?
+    b.add(.Post, "/v1/secrets/*path", R_V1_SECRET_POST)?
+    b.add(.Get, "/v1/tools", R_V1_TOOLS_LIST)?
+    b.add(.Post, "/v1/tools", R_V1_TOOLS_CREATE)?
+    b.add(.Get, "/v1/tools/{name}", R_V1_TOOL_GET, http.RoutePolicy { encoding: .Encoded })?
+    b.add(.Get, "/v1/tools/{name}/versions/{version}", R_V1_TOOL_VERSION_GET, http.RoutePolicy { encoding: .Encoded })?
+    b.add(.Post, "/v1/tools/{name}/invoke", R_V1_TOOL_INVOKE, http.RoutePolicy { encoding: .Encoded })?
+    b.add(.Get, "/v1/policies", R_V1_POLICIES_GET)?
+    b.add(.Get, "/v1/policies/decisions", R_V1_POLICIES_DECISIONS)?
+    b.add(.Post, "/v1/policies/approvals/{id}/resolve", R_V1_POLICY_APPROVAL_RESOLVE)?
+    b.add(.Get, "/v1/catalog", R_V1_CATALOG)?
+    b.add(.Post, "/v1/catalog/invoke", R_V1_CATALOG_INVOKE)?
+    b.add(.Post, "/mcp", R_MCP)?
+}
+
+priv fn register_console_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/console", R_CONSOLE_ROOT)?
+    b.add(.Get, "/console/", R_CONSOLE_SLASH)?
+    b.add(.Get, "/console/api/live", R_CONSOLE_API_LIVE)?
+    b.add(.Get, "/console/assets/console.css", R_CONSOLE_CSS)?
+    b.add(.Get, "/console/assets/console.js", R_CONSOLE_JS)?
+    b.add(.Get, "/console/assets/datastar.js", R_CONSOLE_DATASTAR_JS)?
+    b.add(.Get, "/console/ds/live", R_CONSOLE_DS_LIVE)?
+    b.add(.Post, "/console/ds/*action", R_CONSOLE_DS_ACTION)?
+    b.add(.Get, "/console/*path", R_CONSOLE_SUB_GET)?
+    b.add(.Post, "/console/*path", R_CONSOLE_SUB_POST)?
+}
+
 pub layer DagBloodApp: http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.HostLookup, http.Client, dagblood.console.RuntimeConfig } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/health", R_HEALTH)?
-        b.add(.Get, "/health/cluster", R_HEALTH_CLUSTER)?
-        b.add(.Get, "/health/telemetry", R_HEALTH_TELEMETRY)?
-        b.add(.Get, "/ready", R_READY)?
-        b.add(.Get, "/metrics", R_METRICS)?
-        b.add(.Get, "/openapi.json", R_OPENAPI)?
-        b.add(.Get, "/docs", R_DOCS)?
-        b.add(.Get, "/events/stream", R_EVENTS_STREAM)?
-
-        b.add(.Get, "/workflows", R_WF_LIST)?
-        b.add(.Post, "/workflows", R_WF_CREATE)?
-        b.add(.Get, "/workflows/{name}", R_WF_GET)?
-        b.add(.Delete, "/workflows/{name}", R_WF_DEL)?
-
-        b.add(.Get, "/runs", R_RUN_LIST)?
-        b.add(.Post, "/runs", R_RUN_CREATE)?
-        b.add(.Post, "/runs/bulk", R_RUN_BULK)?
-        b.add(.Post, "/runs/cancel", R_RUN_BULK_CANCEL)?
-        b.add(.Post, "/runs/retry", R_RUN_BULK_RETRY)?
-        b.add(.Get, "/runs/{id}", R_RUN_GET)?
-        b.add(.Get, "/runs/{id}/events", R_RUN_EVENTS)?
-        b.add(.Get, "/runs/{id}/logs", R_RUN_LOGS)?
-        b.add(.Post, "/runs/{id}/cancel", R_RUN_CANCEL)?
-        b.add(.Post, "/runs/{id}/signal/{name}", R_RUN_SIGNAL)?
-        b.add(.Post, "/runs/{id}/input/{step}", R_RUN_INPUT)?
-        b.add(.Post, "/runs/{id}/approval/{step}", R_RUN_APPROVAL)?
-
-        b.add(.Get, "/triggers", R_TRG_LIST)?
-        b.add(.Post, "/triggers", R_TRG_CREATE)?
-        b.add(.Post, "/triggers/test", R_TRG_TEST)?
-        b.add(.Delete, "/triggers/{id}", R_TRG_DEL)?
-        b.add(.Post, "/triggers/{id}/enable", R_TRG_ENABLE)?
-        b.add(.Post, "/triggers/{id}/disable", R_TRG_DISABLE)?
-        b.add(.Post, "/triggers/{id}/fire", R_TRG_FIRE)?
-
-        b.add(.Get, "/dlq", R_DLQ_LIST)?
-        b.add(.Post, "/dlq/replay", R_DLQ_REPLAY_RUN)?
-        b.add(.Post, "/dlq/{seq}/replay", R_DLQ_REPLAY_SEQ)?
-        b.add(.Post, "/dlq/{seq}/discard", R_DLQ_DISCARD)?
-        b.add(.Post, "/dlq/{seq}/undo-discard", R_DLQ_UNDO)?
-
-        b.add(.Post, "/hooks/*path", R_HOOK)?
-        b.add(.Get, "/api/*path", R_API_GET)?
-        b.add(.Post, "/api/*path", R_API_POST)?
-        b.add(.Put, "/api/*path", R_API_PUT)?
-        b.add(.Delete, "/api/*path", R_API_DELETE)?
-        b.add(.Patch, "/api/*path", R_API_PATCH)?
-        b.add(.Post, "/events/*subject", R_EVENT_PUB)?
-
-        b.add(.Post, "/v1/workers/register", R_V1_WORKER_REG)?
-        b.add(.Post, "/v1/tasks/poll", R_V1_POLL)?
-        b.add(.Post, "/v1/tasks/{id}/resolve", R_V1_RESOLVE)?
-        b.add(.Post, "/v1/tasks/{id}/heartbeat", R_V1_HEARTBEAT)?
-        b.add(.Post, "/v1/tasks/{id}/logs", R_V1_LOGS)?
-        b.add(.Get, "/v1/tokens", R_V1_TOKEN_LIST)?
-        b.add(.Post, "/v1/tokens", R_V1_TOKEN_CREATE)?
-        b.add(.Delete, "/v1/tokens/{hash}", R_V1_TOKEN_DEL)?
-        b.add(.Post, "/v1/controlplane/workflows", R_V1_CP_WF)?
-        b.add(.Post, "/v1/controlplane/runs", R_V1_CP_RUN)?
-
-        b.add(.Get, "/console", R_CONSOLE_ROOT)?
-        b.add(.Get, "/console/", R_CONSOLE_SLASH)?
-        b.add(.Get, "/console/api/live", R_CONSOLE_API_LIVE)?
-        b.add(.Get, "/console/assets/console.css", R_CONSOLE_CSS)?
-        b.add(.Get, "/console/assets/console.js", R_CONSOLE_JS)?
-        b.add(.Get, "/console/assets/datastar.js", R_CONSOLE_DATASTAR_JS)?
-        b.add(.Get, "/console/ds/live", R_CONSOLE_DS_LIVE)?
-        b.add(.Post, "/console/ds/*action", R_CONSOLE_DS_ACTION)?
-        b.add(.Get, "/console/*path", R_CONSOLE_SUB_GET)?
-        b.add(.Post, "/console/*path", R_CONSOLE_SUB_POST)?
+        register_core_routes(mut b)?
+        register_run_routes(mut b)?
+        register_ops_routes(mut b)?
+        register_v1_routes(mut b)?
+        register_v1_ext_routes(mut b)?
+        register_console_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(ans) {
             return ans
         }
-        try { dispatch_route(req)? } catch {
+        let rid = req.route_id
+        let is_reveal_route = rid == R_V1_SECRET_REVEAL_ENC || (rid == R_V1_SECRET_POST && is_secret_reveal_path(req.param(0) ?? ""))
+        let resp = try { dispatch_route(req)? } catch {
             e => json_resp(500, "{\"error\":\"db_error\",\"message\":${dagblood.json.quote("$e")}}")
         }
+        if is_unredacted_static_route(rid) || (is_reveal_route && resp.status == 200) {
+            return resp
+        }
+        redact_http_response(move resp)
     }
 }
 
@@ -197,7 +355,7 @@ priv fn split_run_step(dot: Option<u64>, p0: str, parsed: dagblood.json.JsonVal)
 }
 
 // bandage-ignore-next-line high-complexity -- top-level dispatcher/renderer keeps route and response mapping together
-priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, dagblood.console.RuntimeConfig } fails { sql.Error } {
+priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, dagblood.console.RuntimeConfig } fails { sql.Error } {
     let now = dagblood.store.now_ms()
     let body = bytes_to_str(req.body_bytes())
     let query = bytes_to_str(req.query())
@@ -219,6 +377,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             let text = dagblood.metrics.export_prometheus()?
             http.Response.text(200, text).with_content_type("text/plain; version=0.0.4; charset=utf-8")
         }
+        R_USAGE => handle_usage_get(query)?
         R_OPENAPI => json_resp(200, dagblood.openapi.spec_json())
         R_DOCS => http.Response.text(200, dagblood.openapi.docs_html()).with_content_type("text/html; charset=utf-8")
         R_EVENTS_STREAM => {
@@ -293,6 +452,14 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
                     }
                 }
             }
+            let ws_quota_override = match parse_run_workspace_quota(parsed) {
+                .Ok(q) => q
+                .Err(e) => return json_resp(e.status, e.to_json())
+            }
+            let quota_override = match parse_run_quotas(parsed) {
+                .Ok(q) => q
+                .Err(e) => return json_resp(e.status, e.to_json())
+            }
             match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
                 workflow_name: wf_name,
                 input_json,
@@ -301,8 +468,13 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
                 priority: parsed.i64_or("priority", 0),
                 idempotency_key: parsed.str_or("idempotency_key", ""),
                 actor: "api",
+                workspace_quota_bytes: ws_quota_override,
+                quota_override,
             }, now)? {
-                .Ok(r) => json_resp(201, run_to_json(r))
+                .Ok(r) => {
+                    let final_r = finish_started_run(r, cfg, now)?
+                    json_resp(201, run_to_json(final_r))
+                }
                 .Err(e) => json_resp(e.status, e.to_json())
             }
         }
@@ -371,12 +543,33 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             }
             json_resp(200, dagblood.json.raw_array_json(items))
         }
+        R_RUN_EFFECTS => handle_run_effects(p0)?
+        R_RUN_FUTURES => handle_run_futures(p0)?
+        R_RUN_STREAM => handle_run_stream(p0, query, req.header("Last-Event-ID"), req.header("Accept"))?
+        R_RUN_STREAM_APPEND => handle_run_stream_append(
+            p0,
+            body,
+            req.header("Idempotency-Key"),
+            req.header("Authorization"),
+            req.header("X-Forwarded-User"),
+            cfg,
+            now,
+        )?
+        R_RUN_SNAPSHOTS => handle_run_snapshots(p0)?
+        R_RUN_WS_LIST => handle_run_workspace_list(p0, cfg)?
+        R_RUN_WS_FILE => handle_run_workspace_file(p0, p1, cfg)?
+        R_RUN_ARTIFACT => handle_run_artifact(p0, p1, query, cfg)?
         R_RUN_CANCEL => {
             match dagblood.engine.cancel_run(p0, "api cancel", "api", now)? {
                 .Ok(()) => json_resp(200, "{\"cancelled\":true}")
                 .Err(e) => json_resp(e.status, e.to_json())
             }
         }
+        R_RUN_MIGRATE => handle_run_migrate(p0, body, req.header("Authorization"), req.header("X-Forwarded-User"), cfg, now)?
+        R_RUN_PAUSE => handle_run_pause(p0, req.header("Authorization"), req.header("X-Forwarded-User"), cfg, now)?
+        R_RUN_RESUME => handle_run_resume(p0, req.header("Authorization"), req.header("X-Forwarded-User"), cfg, now)?
+        R_RUN_REVERT => handle_run_revert(p0, body, req.header("Authorization"), req.header("X-Forwarded-User"), cfg, now)?
+        R_RUN_SIMULATE_CRASH => handle_run_simulate_crash(p0, body, req.header("Authorization"), req.header("X-Forwarded-User"), cfg, now)?
         R_RUN_SIGNAL => {
             match dagblood.engine.send_signal(p0, p1, body, now)? {
                 .Ok(()) => json_resp(200, "{\"ok\":true}")
@@ -553,11 +746,11 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             let wid = parsed.str_or("worker_id", dagblood.store.gen_id("wrk"))
             let groups = match parsed.get("groups") { .Some(v) => v.to_json(), .None => "[]" }
             let tasks = match parsed.get("tasks") { .Some(v) => v.to_json(), .None => "[]" }
-            let pv = match dagblood.store.protocol_version_from_json(parsed) {
+            let (pv, grants_json_opt) = match parse_worker_reg_meta(parsed) {
                 .Ok(v) => v
                 .Err(e) => return json_resp(e.status, e.to_json())
             }
-            dagblood.store.upsert_worker(wid, groups, tasks, 0, now, pv.clone())?
+            dagblood.store.upsert_worker(wid, groups, tasks, 0, now, pv.clone(), grants_json_opt)?
             json_resp(200, "{\"worker_id\":${dagblood.json.quote(wid)},\"status\":\"online\",\"protocol_version\":${dagblood.json.quote(pv)}}")
         }
         R_V1_POLL => {
@@ -566,11 +759,11 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             let tasks = dagblood.json.parse_str_array(match parsed.get("tasks") { .Some(v) => v.to_json(), .None => "[]" })
             let groups = dagblood.json.parse_str_array(match parsed.get("groups") { .Some(v) => v.to_json(), .None => "[]" })
             let lease_ms = parsed.i64_or("lease_ms", 30_000)
-            let pv = match dagblood.store.protocol_version_from_json(parsed) {
+            let (pv, grants_json_opt) = match parse_worker_reg_meta(parsed) {
                 .Ok(v) => v
                 .Err(e) => return json_resp(e.status, e.to_json())
             }
-            dagblood.store.upsert_worker(wid, dagblood.json.str_array_json(groups), dagblood.json.str_array_json(tasks), 0, now, pv.clone())?
+            dagblood.store.upsert_worker(wid, dagblood.json.str_array_json(groups), dagblood.json.str_array_json(tasks), 0, now, pv.clone(), grants_json_opt)?
             match dagblood.store.claim_next_task(wid, tasks, groups, lease_ms, now)? {
                 .None => http.Response.no_content()
                 .Some(row) => json_resp(200, "{\"queue_id\":${row.id},\"task\":${row.payload_json},\"task_name\":${dagblood.json.quote(row.task_name)},\"claim_epoch\":${row.claim_epoch},\"dispatch_nonce\":${dagblood.json.quote(row.dispatch_nonce)}}")
@@ -617,8 +810,8 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             let nonce = dagblood.store.fence_nonce_from_json(parsed)
             match dagblood.store.verify_claim_fence("", "", qid, .Some(wid.clone()), epoch, nonce)? {
                 .Err(e) => json_resp(e.status, e.to_json())
-                .Ok(_) => {
-                    let ok = dagblood.store.heartbeat_task(qid, wid, parsed.i64_or("lease_ms", 30_000), now)?
+                .Ok(fence) => {
+                    let ok = dagblood.store.heartbeat_task(fence.task_id, wid, parsed.i64_or("lease_ms", 30_000), now)?
                     json_resp(if ok { 200 } else { 409 }, "{\"ok\":$ok}")
                 }
             }
@@ -637,6 +830,19 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
                 }
             }
         }
+        R_V1_EFFECTS => handle_v1_effect(p0, p1, body, now)?
+        R_V1_USAGE => handle_v1_usage(p0, body, now)?
+        R_V1_STREAM_APPEND => handle_v1_stream_append(p0, body, req.header("Idempotency-Key"), now)?
+        R_V1_WS_PUT => handle_v1_ws_put(p0, p1, req, cfg, now)?
+        R_V1_WS_GET => handle_v1_ws_get(p0, p1, query, req, cfg)?
+        R_V1_STORAGE_BLOBS => handle_v1_storage_blobs(query, cfg)?
+        R_V1_STORAGE_PRUNE => handle_v1_storage_prune(
+            body,
+            req.header("Authorization"),
+            req.header("X-Forwarded-User"),
+            cfg,
+            now,
+        )?
         R_V1_TOKEN_LIST => {
             let rows = sql"SELECT token_hash, name, scopes_json, created_at_ms, revoked_at_ms FROM worker_tokens ORDER BY created_at_ms DESC".query_as<dagblood.store.WorkerTokenRow>()?
             let items: Vec<str> = []
@@ -674,6 +880,27 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
                 .Err(e) => json_resp(e.status, e.to_json())
             }
         }
+        R_V1_AUTH_CARDS_LIST => handle_authority_cards_list(query)?
+        R_V1_AUTH_CARDS_CREATE => handle_authority_cards_create(body, now)?
+        R_V1_AUTH_CARD_REVOKE => handle_authority_card_revoke(p0, body, now)?
+        R_V1_AUTH_DECISIONS => handle_authority_decisions(query)?
+        R_V1_SECRETS_LIST => handle_secrets_list()?
+        R_V1_SECRETS_CREATE => handle_secrets_create(body, now)?
+        R_V1_SECRET_GET | R_V1_SECRET_GET_ENC => handle_secret_get(p0)?
+        R_V1_SECRET_REV_ENC => handle_secret_add_revision(dagblood.secrets.decode_path_segment(p0), body, now)?
+        R_V1_SECRET_REVEAL_ENC => handle_secret_reveal(dagblood.secrets.decode_path_segment(p0), body, now)?
+        R_V1_SECRET_POST => handle_secret_post(p0, body, now)?
+        R_V1_TOOLS_LIST => handle_tools_list()?
+        R_V1_TOOLS_CREATE => handle_tools_create(body, now)?
+        R_V1_TOOL_GET => handle_tool_get(dagblood.secrets.decode_path_segment(p0))?
+        R_V1_TOOL_VERSION_GET => handle_tool_version_get(dagblood.secrets.decode_path_segment(p0), dagblood.secrets.decode_path_segment(p1))?
+        R_V1_TOOL_INVOKE => handle_tool_invoke(dagblood.secrets.decode_path_segment(p0), body, cfg.env, now)?
+        R_V1_POLICIES_GET => handle_policies_get(cfg)?
+        R_V1_POLICIES_DECISIONS => handle_policies_decisions(query)?
+        R_V1_POLICY_APPROVAL_RESOLVE => handle_policy_approval_resolve(p0, body, now)?
+        R_V1_CATALOG => json_resp(200, dagblood.catalog.build_catalog_json()?)
+        R_V1_CATALOG_INVOKE => handle_catalog_invoke(body, cfg, now)?
+        R_MCP => handle_mcp_post(body, req.header("Authorization"), req.header("X-Forwarded-User"), cfg, now)?
 
         // Console
         R_CONSOLE_ROOT => http.Response.empty(302).with_header("Location", "/console/")
@@ -732,5 +959,1337 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
             }
         }
         _ => json_resp(404, "{\"error\":\"not_found\"}")
+    }
+}
+
+priv fn handle_authority_cards_list(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let active_only = (dagblood.html.query_param(query, "active") ?? "") == "true"
+    let rt_filter = dagblood.html.query_param(query, "resource_type") ?? ""
+    let rows = dagblood.authority.list_cards(active_only, rt_filter)?
+    let items: Vec<str> = []
+    for c in rows {
+        items.push(authority_card_to_json(c))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+priv fn handle_authority_cards_create(body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        dagblood.json.JsonError { message } => return json_resp(400, "{\"error\":\"bad_json\",\"message\":${dagblood.json.quote(message)}}")
+    }
+    let grant_expr = parsed.str_or("grant", parsed.str_or("expr", ""))
+    let parent_id = parsed.str_or("parent_id", "")
+    let custom_id = parsed.str_or("id", "")
+    let actor = parsed.str_or("actor", "api")
+    match dagblood.authority.create_card(grant_expr, parent_id, actor, now, custom_id)? {
+        .Ok(card) => json_resp(201, authority_card_to_json(card))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_authority_card_revoke(card_id: str, body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let parsed: dagblood.json.JsonVal = if body.trim().is_empty() {
+        .Null
+    } else {
+        try { dagblood.json.parse(body)? } catch { _ => return json_resp(400, "{\"error\":\"bad_json\"}") }
+    }
+    let actor = parsed.str_or("actor", "api")
+    let reason = parsed.str_or("reason", "revoked via API")
+    match dagblood.authority.revoke_card(card_id, actor, reason, now)? {
+        .Ok(res) => json_resp(200, "{\"revoked\":true,\"card_id\":${dagblood.json.quote(res.card_id)},\"revoked_count\":${res.revoked_ids.len()},\"revoked_ids\":${dagblood.json.str_array_json(res.revoked_ids)}}")
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_authority_decisions(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let run_f = dagblood.html.query_param(query, "run_id") ?? ""
+    let dec_f = dagblood.html.query_param(query, "decision") ?? ""
+    let lim_s = dagblood.html.query_param(query, "limit") ?? "100"
+    let lim = try { std.num.parse_i64(lim_s)? } catch { _ => 100 }
+    let rows = dagblood.authority.list_decisions(run_f, dec_f, lim)?
+    let items: Vec<str> = []
+    for e in rows {
+        items.push(authority_decision_to_json(e))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+priv fn parse_worker_reg_meta(
+    parsed: dagblood.json.JsonVal,
+) -> Result<(str, Option<str>), dagblood.errors.EngineError> {
+    let pv = match dagblood.store.protocol_version_from_json(parsed) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match dagblood.authority.parse_grants_json_field(parsed) {
+        .Ok(.Some(gs)) => .Ok((pv, .Some(dagblood.json.str_array_json(gs))))
+        .Ok(.None) => .Ok((pv, .None))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn handle_secrets_list() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = dagblood.secrets.list_secrets()?
+    let items: Vec<str> = []
+    for m in rows {
+        items.push(secret_meta_to_json(m))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+priv fn handle_secrets_create(body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        dagblood.json.JsonError { message } => return json_resp(400, "{\"error\":\"bad_json\",\"message\":${dagblood.json.quote(message)}}")
+    }
+    let name = parsed.str_or("name", "")
+    let value = parsed.str_or("value", "")
+    let actor = parsed.str_or("actor", "api")
+    let desc = parsed.str_or("description", "")
+    match dagblood.secrets.create_secret(name, value, actor, now, desc)? {
+        .Ok(meta) => json_resp(201, secret_meta_to_json(meta))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_secret_get(raw_path: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let name = dagblood.secrets.decode_path_segment(dagblood.engine.normalize_path(raw_path))
+    match dagblood.secrets.get_secret(name)? {
+        .Ok(detail) => {
+            let revs: Vec<str> = []
+            for r in detail.revisions {
+                revs.push(secret_rev_to_json(r))
+            }
+            json_resp(200, "{\"secret\":${secret_meta_to_json(detail.secret)},\"revisions\":${dagblood.json.raw_array_json(revs)}}")
+        }
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_secret_post(raw_path: str, body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let p = dagblood.engine.normalize_path(raw_path)
+    if p.ends_with("/revisions") {
+        let name = dagblood.secrets.decode_path_segment(p[0..p.len() - 10].clone())
+        return handle_secret_add_revision(name, body, now)?
+    }
+    if p.ends_with("/reveal") {
+        let name = dagblood.secrets.decode_path_segment(p[0..p.len() - 7].clone())
+        return handle_secret_reveal(name, body, now)?
+    }
+    json_resp(404, "{\"error\":\"not_found\",\"message\":\"expected /v1/secrets/{name}/revisions or /v1/secrets/{name}/reveal\"}")
+}
+
+priv fn handle_secret_add_revision(name: str, body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        dagblood.json.JsonError { message } => return json_resp(400, "{\"error\":\"bad_json\",\"message\":${dagblood.json.quote(message)}}")
+    }
+    let value = parsed.str_or("value", "")
+    let actor = parsed.str_or("actor", "api")
+    match dagblood.secrets.add_secret_revision(name, value, actor, now)? {
+        .Ok(rev) => json_resp(201, secret_rev_to_json(rev))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn load_reveal_run_grants(
+    run_id: str,
+    step_id: str,
+) -> (Option<Vec<str>>, Option<Vec<str>>, str) needs { sql.Db } fails { sql.Error } {
+    if run_id.is_empty() {
+        return (.None, .None, "")
+    }
+    let run_opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
+    let .Some(run) = run_opt else {
+        return (.None, .None, "")
+    }
+    let wf_opt = dagblood.engine.load_pinned_workflow(run.def_hash)?
+    let .Some(wf) = wf_opt else {
+        return (.None, .None, run.workflow_name.clone())
+    }
+    let wf_grants: Option<Vec<str>> = if wf.has_grants { .Some(wf.grants.clone()) } else { .None }
+    let st_grants: Option<Vec<str>> = if step_id.is_empty() {
+        .None
+    } else {
+        match wf.find_step(step_id) {
+            .Some(sdef) if sdef.has_grants => .Some(sdef.grants.clone())
+            _ => .None
+        }
+    }
+    (move wf_grants, move st_grants, run.workflow_name.clone())
+}
+
+priv struct ScopedAuthCtx {
+    actor: str,
+    recipient: str,
+    owner: str,
+    run_id: str,
+    step_id: str,
+    workflow_name: str,
+    workflow_grants: Option<Vec<str>>,
+    step_grants: Option<Vec<str>>,
+    worker_grants: Option<Vec<str>>,
+}
+
+priv fn parse_scoped_auth_ctx(parsed: dagblood.json.JsonVal) -> ScopedAuthCtx needs { sql.Db } fails { sql.Error } {
+    let actor = parsed.str_or("actor", "")
+    let recipient = parsed.str_or("recipient", "")
+    let owner = parsed.str_or("owner", "")
+    let run_id = parsed.str_or("run_id", "")
+    let step_id = parsed.str_or("step_id", "")
+    let (wf_grants, st_grants, run_wf_name) = load_reveal_run_grants(run_id.clone(), step_id.clone())?
+    let wf_name = parsed.str_or("workflow", parsed.str_or("workflow_name", run_wf_name))
+    let worker_grants = dagblood.authority.parse_stored_grants_json(dagblood.store.worker_grants_json(actor)?)
+    ScopedAuthCtx {
+        actor,
+        recipient,
+        owner,
+        run_id,
+        step_id,
+        workflow_name: wf_name,
+        workflow_grants: move wf_grants,
+        step_grants: move st_grants,
+        worker_grants: move worker_grants,
+    }
+}
+
+priv fn handle_secret_reveal(name: str, body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        dagblood.json.JsonError { message } => return json_resp(400, "{\"error\":\"bad_json\",\"message\":${dagblood.json.quote(message)}}")
+    }
+    let revision = match dagblood.secrets.parse_positive_revision_json(parsed) {
+        .Ok(r) => r
+        .Err(e) => return json_resp(e.status, e.to_json())
+    }
+    let ctx = parse_scoped_auth_ctx(parsed)?
+    let req = dagblood.secrets.RevealRequest {
+        name: name.clone(),
+        revision,
+        actor: ctx.actor,
+        recipient: ctx.recipient,
+        owner: ctx.owner,
+        workflow_name: ctx.workflow_name,
+        run_id: ctx.run_id,
+        step_id: ctx.step_id,
+        workflow_grants: move ctx.workflow_grants,
+        step_grants: move ctx.step_grants,
+        worker_grants: move ctx.worker_grants,
+    }
+    match dagblood.secrets.reveal_secret(req, now)? {
+        .Ok(rev) => json_resp(200, "{\"handle\":${dagblood.json.quote(rev.handle)},\"name\":${dagblood.json.quote(rev.name)},\"revision\":${rev.revision},\"value\":${dagblood.json.quote(rev.value)},\"created_at_ms\":${rev.created_at_ms}}")
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn json_field_raw(parsed: dagblood.json.JsonVal, key: str, fallback: str) -> str {
+    match parsed.get(key) {
+        .Some(.Null) | .None => fallback.clone()
+        .Some(v) => v.to_json()
+    }
+}
+
+priv fn handle_tools_list() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = dagblood.tools.list_tools()?
+    let items: Vec<str> = []
+    for s in rows {
+        items.push(dagblood.tools.summary_to_json(s))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+priv fn handle_tools_create(body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        dagblood.json.JsonError { message } => return json_resp(400, "{\"error\":\"bad_json\",\"message\":${dagblood.json.quote(message)}}")
+    }
+    let transport = parsed.str_or("transport_kind", parsed.str_or("transport", ""))
+    let req = dagblood.tools.RegisterToolRequest {
+        name: parsed.str_or("name", ""),
+        version: parsed.str_or("version", ""),
+        transport_kind: transport,
+        commands_json: json_field_raw(parsed, "commands", "{}"),
+        positional_args_json: json_field_raw(parsed, "positional_args", "[]"),
+        options_json: json_field_raw(parsed, "options", "{}"),
+        constraints_json: json_field_raw(parsed, "constraints", "{}"),
+        streams_json: json_field_raw(parsed, "streams", "{}"),
+        result_schema_json: json_field_raw(parsed, "result_schema", "{}"),
+        error_cases_json: json_field_raw(parsed, "error_cases", "[]"),
+        middleware_json: json_field_raw(parsed, "middleware", "[]"),
+        description: parsed.str_or("description", ""),
+        actor: parsed.str_or("actor", "api"),
+    }
+    match dagblood.tools.register_tool(req, now)? {
+        .Ok(res) => json_resp(if res.created { 201 } else { 200 }, dagblood.tools.revision_to_json(res.revision))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_tool_get(name: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match dagblood.tools.get_tool(name)? {
+        .Ok(detail) => {
+            let revs: Vec<str> = []
+            let vers: Vec<str> = []
+            for r in detail.revisions {
+                vers.push(r.version.clone())
+                revs.push(dagblood.tools.revision_to_json(r))
+            }
+            let summary = dagblood.tools.ToolSummary {
+                name: detail.tool.name.clone(),
+                latest_version: detail.tool.latest_version.clone(),
+                latest_revision_hash: detail.tool.latest_revision_hash.clone(),
+                description: detail.tool.description.clone(),
+                created_by: detail.tool.created_by.clone(),
+                created_at_ms: detail.tool.created_at_ms,
+                updated_at_ms: detail.tool.updated_at_ms,
+                versions: move vers,
+            }
+            json_resp(200, "{\"tool\":${dagblood.tools.summary_to_json(summary)},\"revisions\":${dagblood.json.raw_array_json(revs)}}")
+        }
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_tool_version_get(name: str, version: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match dagblood.tools.get_tool_version(name, version)? {
+        .Ok(rev) => json_resp(200, dagblood.tools.revision_to_json(rev))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_tool_invoke(
+    name: str,
+    body: str,
+    env: str,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+    let parsed: dagblood.json.JsonVal = if body.trim().is_empty() {
+        .Null
+    } else {
+        try { dagblood.json.parse(body)? } catch {
+            dagblood.json.JsonError { message } => return json_resp(400, "{\"error\":\"bad_json\",\"message\":${dagblood.json.quote(message)}}")
+        }
+    }
+    let version = parsed.str_or("version", "")
+    let args_json = json_field_raw(parsed, "args", "{}")
+    let ctx = parse_scoped_auth_ctx(parsed)?
+    let req = dagblood.tools.InvokeToolRequest {
+        name: name.clone(),
+        version,
+        args_json,
+        actor: ctx.actor,
+        recipient: ctx.recipient,
+        owner: ctx.owner,
+        env: env.clone(),
+        workflow_name: ctx.workflow_name,
+        run_id: ctx.run_id,
+        step_id: ctx.step_id,
+        workflow_grants: move ctx.workflow_grants,
+        step_grants: move ctx.step_grants,
+        worker_grants: move ctx.worker_grants,
+        priority: parsed.i64_or("priority", 0),
+        idempotency_key: parsed.str_or("idempotency_key", ""),
+    }
+    match dagblood.tools.invoke_tool(req, now)? {
+        .Ok(res) => json_resp(res.status, res.body_json)
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn finish_started_run(
+    r: dagblood.store.RunRow,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> dagblood.store.RunRow needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    let _ = dagblood.workspace.materialize_run_workspace(data_dir, r.id, now)?
+    let drained = dagblood.engine.drain_host_tool_tasks(now)?
+    if drained > 0 {
+        sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = ${r.id}".query_one<dagblood.store.RunRow>()?
+    } else {
+        r
+    }
+}
+
+priv fn handle_catalog_invoke(
+    body: str,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        dagblood.json.JsonError { message } => return json_resp(400, "{\"error\":\"bad_json\",\"message\":${dagblood.json.quote(message)}}")
+    }
+    let kind = parsed.str_or("kind", "tool").trim().clone()
+    let name = parsed.str_or("name", "").trim().clone()
+    if name.is_empty() {
+        return json_resp(400, "{\"error\":\"bad_request\",\"message\":\"name is required\"}")
+    }
+    if kind == "tool" {
+        return handle_tool_invoke(name, body, cfg.env, now)?
+    }
+    if kind != "workflow" {
+        return json_resp(400, "{\"error\":\"bad_request\",\"message\":\"kind must be 'tool' or 'workflow'\"}")
+    }
+    let exists = sql"SELECT count(*) FROM workflow_defs WHERE name = $name".scalar<i64>()?
+    if exists == 0 {
+        return json_resp(404, "{\"error\":\"not_found\",\"message\":\"workflow '$name' not found\"}")
+    }
+    let ctx = parse_scoped_auth_ctx(parsed)?
+    let auth_req = dagblood.authority.AuthRequest {
+        run_id: ctx.run_id,
+        step_id: ctx.step_id,
+        workflow_name: name.clone(),
+        actor: ctx.actor.clone(),
+        recipient: ctx.recipient,
+        owner: ctx.owner,
+        env: cfg.env.clone(),
+        resource_type: "tool",
+        operation: "invoke",
+        target: "workflow:$name",
+        workflow_grants: move ctx.workflow_grants,
+        step_grants: move ctx.step_grants,
+        worker_grants: move ctx.worker_grants,
+    }
+    if dagblood.authority.enforce(auth_req, now)? is .Err(e) {
+        return json_resp(e.status, e.to_json())
+    }
+    let input_json = json_field_raw(parsed, "args", json_field_raw(parsed, "input", "{}"))
+    match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+        workflow_name: name,
+        input_json,
+        priority: parsed.i64_or("priority", 0),
+        idempotency_key: parsed.str_or("idempotency_key", ""),
+        actor: if ctx.actor.is_empty() { "catalog" } else { "catalog:${ctx.actor}" },
+    }, now)? {
+        .Ok(r) => {
+            let final_r = finish_started_run(r, cfg, now)?
+            json_resp(201, run_to_json(final_r))
+        }
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_mcp_post(
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+    let actor = match dagblood.console.check_auth(cfg, auth_hdr, fwd_user) {
+        .Err((st, msg)) => {
+            let r = json_resp(st, msg)
+            return if st == 401 { r.with_header("WWW-Authenticate", "Basic realm=\"dagblood\"") } else { r }
+        }
+        .Ok(a) => a
+    }
+    let (status, payload) = dagblood.mcp.handle_jsonrpc_request(body, actor, cfg.readonly, cfg.env, now)?
+    json_resp(status, payload)
+}
+
+priv fn handle_policies_get(cfg: dagblood.console.ConsoleConfig) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let env_mw = dagblood.policy.active_env_middleware_json()?
+    let wf_rows = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs ORDER BY name ASC".query_as<dagblood.store.WorkflowRow>()?
+    let wf_items: Vec<str> = []
+    for w in wf_rows {
+        let mw_j = try {
+            let wf = dagblood.dag.parse_workflow_json(w.def_json)?
+            wf.middleware_json
+        } catch { _ => "[]" }
+        wf_items.push("{\"workflow\":${dagblood.json.quote(w.name)},\"version\":${dagblood.json.quote(w.version)},\"middleware\":$mw_j}")
+    }
+    let tool_rows = sql"SELECT name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms FROM tools_revisions ORDER BY name ASC, version DESC".query_as<dagblood.store.ToolRevisionRow>()?
+    let tool_items: Vec<str> = []
+    for tr in tool_rows {
+        tool_items.push("{\"tool\":${dagblood.json.quote(tr.name)},\"version\":${dagblood.json.quote(tr.version)},\"middleware\":${tr.middleware_json}}")
+    }
+    let approvals = dagblood.policy.list_policy_approvals(true, 100)?
+    let apr_items: Vec<str> = []
+    for a in approvals {
+        apr_items.push(dagblood.policy.approval_view_to_json(a))
+    }
+    let body = "{\"order\":[\"env\",\"workflow\",\"tool\"],\"env_middleware\":$env_mw,\"workflows\":${dagblood.json.raw_array_json(wf_items)},\"tools\":${dagblood.json.raw_array_json(tool_items)},\"pending_approvals\":${dagblood.json.raw_array_json(apr_items)}}"
+    json_resp(200, body)
+}
+
+priv fn handle_policies_decisions(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let run_f = dagblood.html.query_param(query, "run_id") ?? ""
+    let lim_s = dagblood.html.query_param(query, "limit") ?? "100"
+    let lim = try { std.num.parse_i64(lim_s)? } catch { _ => 100 }
+    let rows = dagblood.policy.list_policy_decisions(run_f, lim)?
+    let items: Vec<str> = []
+    for e in rows {
+        let payload = if e.payload_json.is_empty() { "null" } else { e.payload_json }
+        items.push("{\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"event_type\":${dagblood.json.quote(e.event_type)},\"iteration\":${e.iteration},\"payload\":$payload,\"created_at_ms\":${e.created_at_ms}}")
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+priv fn handle_policy_approval_resolve(id: str, body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        dagblood.json.JsonError { message } => return json_resp(400, "{\"error\":\"bad_json\",\"message\":${dagblood.json.quote(message)}}")
+    }
+    let approved = match parsed.get_bool("approved") {
+        .Some(b) => b
+        .None => return json_resp(400, "{\"error\":\"bad_request\",\"message\":\"boolean field 'approved' is required\"}")
+    }
+    let actor = parsed.str_or("actor", "api")
+    let reason = parsed.str_or("reason", "")
+    match dagblood.policy.resolve_policy_approval(id, approved, actor, reason, now)? {
+        .Ok(res) => json_resp(200, "{\"resolved\":true,\"approved\":${res.approved},\"approval\":${dagblood.policy.approval_view_to_json(res.approval)}}")
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_run_effects(run_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return json_resp(404, "{\"error\":\"not_found\",\"message\":\"run not found\"}")
+    }
+    let rows = dagblood.effects.list_effects_for_run(run_id)?
+    let items: Vec<str> = []
+    for row in rows {
+        items.push(dagblood.effects.effect_row_to_json(row))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+priv fn handle_run_futures(run_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return json_resp(404, "{\"error\":\"not_found\",\"message\":\"run not found\"}")
+    }
+    json_resp(200, dagblood.futures.list_for_run_json(run_id)?)
+}
+
+priv fn parse_effect_http_method(m: str) -> http.Method {
+    match m {
+        "GET" => .Get
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        _ => .Post
+    }
+}
+
+priv fn dispatch_model_http(
+    dispatch_val: dagblood.json.JsonVal,
+) -> Result<(i64, str), dagblood.errors.EngineError> needs { http.Client } {
+    let url = dispatch_val.str_or("url", "")
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return .Err(dagblood.errors.EngineError.bad_request("dispatch.url must use http:// or https://"))
+    }
+    let method_str = dispatch_val.str_or("method", "POST")
+    let method = parse_effect_http_method(method_str)
+    let req0 = http.ClientRequest.new(method, url)
+    let cur = move req0
+    if dispatch_val.get("headers") is .Some(.Obj(entries)) {
+        for entry in entries {
+            let hv = match entry.1 {
+                .Str(s) => s.clone()
+                other => other.to_json()
+            }
+            cur = try { cur.with_header(entry.0, hv)? } catch {
+                _ => return .Err(dagblood.errors.EngineError.bad_request("invalid dispatch header '${entry.0}'"))
+            }
+        }
+    }
+    let req_final = match method {
+        .Get | .Delete => move cur
+        _ => {
+            let bstr = match dispatch_val.get("body") {
+                .Some(.Str(s)) => s.clone()
+                .Some(other) => other.to_json()
+                .None => "{}"
+            }
+            cur.with_json_body(bstr)
+        }
+    }
+    let resp = try { http.Client.execute(req_final)? } catch {
+        e => return .Err(dagblood.errors.EngineError { status: 502, code: "transport_error", message: "model dispatch failed: $e" })
+    }
+    let bld = std.text.Builder.new()
+    bld.push_utf8_lossy(resp.body.view_of())
+    .Ok((resp.status.to_i64(), bld.finish()))
+}
+
+priv fn handle_v1_model_dispatch(
+    fence: dagblood.store.ClaimFence,
+    iteration: i64,
+    explicit_seq: i64,
+    max_retries: i64,
+    dispatch_val: dagblood.json.JsonVal,
+    now: i64,
+) -> http.Response needs { sql.Db, http.Client } fails { sql.Error } {
+    if dagblood.effects.find_effect(fence.run_id, fence.step_id, iteration, "model", explicit_seq)? is .Some(existing) {
+        if existing.status == "recorded" {
+            dagblood.effects.emit_replayed(existing.clone(), now)?
+            let res = dagblood.effects.RecordEffectResult { row: existing, replayed: true, retryable: false, max_retries }
+            return json_resp(200, dagblood.effects.record_result_to_json(res))
+        }
+        if existing.status == "permanent_error" || existing.retry_count >= max_retries {
+            let res = dagblood.effects.RecordEffectResult { row: existing.clone(), replayed: existing.status == "permanent_error", retryable: false, max_retries }
+            return json_resp(200, dagblood.effects.record_result_to_json(res))
+        }
+    }
+    let req = match dispatch_model_http(dispatch_val) {
+        .Ok((status_code, body_text)) if status_code < 400 => dagblood.effects.RecordEffectRequest {
+            run_id: fence.run_id.clone(),
+            step_id: fence.step_id.clone(),
+            iteration,
+            explicit_seq,
+            effect_key: "model",
+            surface: "model",
+            claim_epoch: fence.claim_epoch,
+            is_error: false,
+            result_json: body_text,
+            max_retries,
+        }
+        .Ok((status_code, body_text)) => dagblood.effects.RecordEffectRequest {
+            run_id: fence.run_id.clone(),
+            step_id: fence.step_id.clone(),
+            iteration,
+            explicit_seq,
+            effect_key: "model",
+            surface: "model",
+            claim_epoch: fence.claim_epoch,
+            is_error: true,
+            status_code,
+            error_message: body_text,
+            max_retries,
+        }
+        .Err(e) => {
+            if e.status == 400 {
+                return json_resp(e.status, e.to_json())
+            }
+            dagblood.effects.RecordEffectRequest {
+                run_id: fence.run_id.clone(),
+                step_id: fence.step_id.clone(),
+                iteration,
+                explicit_seq,
+                effect_key: "model",
+                surface: "model",
+                claim_epoch: fence.claim_epoch,
+                is_error: true,
+                status_code: e.status.to_i64(),
+                error_code: e.code.clone(),
+                error_message: e.message.clone(),
+                max_retries,
+            }
+        }
+    }
+    match dagblood.effects.record_or_replay(req, now)? {
+        .Ok(res) => json_resp(if !res.replayed && res.row.status == "recorded" { 201 } else { 200 }, dagblood.effects.record_result_to_json(res))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn parse_v2_task_json(body: str) -> Result<dagblood.json.JsonVal, http.Response> {
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        _ => return .Err(json_resp(400, "{\"error\":\"bad_json\"}"))
+    }
+    if dagblood.store.require_protocol_v2(parsed) is .Err(e) {
+        return .Err(json_resp(e.status, e.to_json()))
+    }
+    .Ok(parsed)
+}
+
+priv fn verify_v2_task_fence(
+    p0: str,
+    parsed: dagblood.json.JsonVal,
+) -> Result<dagblood.store.ClaimFence, http.Response> needs { sql.Db } fails { sql.Error } {
+    let dot: Option<u64> = try p0.find(".")
+    let (run_id, step_id) = split_run_step(dot, p0, parsed)
+    let epoch = dagblood.store.fence_epoch_from_json(parsed)
+    let nonce = dagblood.store.fence_nonce_from_json(parsed)
+    match dagblood.store.verify_claim_fence(run_id, step_id, 0, .None, epoch, nonce)? {
+        .Ok(f) => .Ok(f)
+        .Err(e) => .Err(json_resp(e.status, e.to_json()))
+    }
+}
+
+priv fn parse_and_verify_v2_task(
+    p0: str,
+    body: str,
+) -> Result<(dagblood.json.JsonVal, dagblood.store.ClaimFence), http.Response> needs { sql.Db } fails { sql.Error } {
+    let parsed = match parse_v2_task_json(body) {
+        .Ok(v) => v
+        .Err(r) => return .Err(r)
+    }
+    let fence = match verify_v2_task_fence(p0, parsed)? {
+        .Ok(f) => f
+        .Err(r) => return .Err(r)
+    }
+    .Ok((parsed, fence))
+}
+
+priv fn active_step_iter_from_json(
+    fence: dagblood.store.ClaimFence,
+    parsed: dagblood.json.JsonVal,
+) -> Result<i64, http.Response> needs { sql.Db } fails { sql.Error } {
+    let cur_iter = sql"SELECT iteration FROM step_states WHERE run_id = ${fence.run_id} AND step_id = ${fence.step_id}".scalar<i64>()?
+    match parsed.get_i64("iteration") {
+        .Some(i) => {
+            if i != cur_iter {
+                return .Err(json_resp(409, "{\"error\":\"conflict\",\"message\":\"iteration does not match active step iteration\"}"))
+            }
+            .Ok(i)
+        }
+        .None => .Ok(cur_iter)
+    }
+}
+
+priv fn handle_v1_effect(
+    p0: str,
+    effect_key: str,
+    body: str,
+    now: i64,
+) -> http.Response needs { sql.Db, http.Client } fails { sql.Error } {
+    let parsed = match parse_v2_task_json(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    if dagblood.effects.validate_effect_key(effect_key) is .Err(e) {
+        return json_resp(e.status, e.to_json())
+    }
+    let fence = match verify_v2_task_fence(p0, parsed)? {
+        .Ok(f) => f
+        .Err(r) => return r
+    }
+    let iter = match active_step_iter_from_json(fence, parsed)? {
+        .Ok(i) => i
+        .Err(r) => return r
+    }
+    let explicit_seq = parsed.i64_or("seq", 0)
+    let max_retries = if parsed.i64_or("max_retries", 0) > 0 {
+        parsed.i64_or("max_retries", 0)
+    } else {
+        dagblood.effects.step_max_retries(fence.run_id, fence.step_id)?
+    }
+    if effect_key == "model" && parsed.get("dispatch") is .Some(dv) {
+        if dv is .Obj(_) {
+            return handle_v1_model_dispatch(fence, iter, explicit_seq, max_retries, dv, now)?
+        }
+    }
+    let is_error = parsed.bool_or("is_error", false)
+        || parsed.get("error") is .Some(_)
+        || parsed.get("error_code") is .Some(_)
+        || parsed.i64_or("status_code", 0) >= 400
+        || parsed.bool_or("permanent", false)
+    let result_json = match parsed.get("result") {
+        .Some(v) => v.to_json()
+        .None => "{}"
+    }
+    let surface = dagblood.effects.normalize_surface(parsed.str_or("surface", ""), effect_key)
+    let req = dagblood.effects.RecordEffectRequest {
+        run_id: fence.run_id.clone(),
+        step_id: fence.step_id.clone(),
+        iteration: iter,
+        explicit_seq,
+        effect_key: effect_key.clone(),
+        surface,
+        claim_epoch: fence.claim_epoch,
+        is_error,
+        result_json,
+        status_code: parsed.i64_or("status_code", 0),
+        error_code: parsed.str_or("error_code", ""),
+        error_message: parsed.str_or("error", parsed.str_or("error_message", "")),
+        explicit_permanent: parsed.bool_or("permanent", false),
+        max_retries,
+    }
+    match dagblood.effects.record_or_replay(req, now)? {
+        .Ok(res) => json_resp(if !res.replayed && !is_error { 201 } else { 200 }, dagblood.effects.record_result_to_json(res))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn parse_nonneg_int_opt(obj: dagblood.json.JsonVal, key: str) -> Result<i64, dagblood.errors.EngineError> {
+    match obj.get(key) {
+        .None | .Some(.Null) => .Ok(0)
+        .Some(.Int(n)) if n >= 0 => .Ok(n)
+        .Some(.Int(_)) => .Err(dagblood.errors.EngineError.bad_request("field '$key' must be >= 0"))
+        .Some(_) => .Err(dagblood.errors.EngineError.bad_request("field '$key' must be a non-negative integer"))
+    }
+}
+
+priv fn parse_nonneg_num_opt(obj: dagblood.json.JsonVal, key: str) -> Result<f64, dagblood.errors.EngineError> {
+    match obj.get(key) {
+        .None | .Some(.Null) => .Ok(0.0)
+        .Some(.Int(n)) if n >= 0 => .Ok(n.to_f64())
+        .Some(.Int(_)) => .Err(dagblood.errors.EngineError.bad_request("field '$key' must be >= 0"))
+        .Some(.Num(f)) if f == f && f >= 0.0 => .Ok(f)
+        .Some(.Num(_)) => .Err(dagblood.errors.EngineError.bad_request("field '$key' must be a finite number >= 0"))
+        .Some(_) => .Err(dagblood.errors.EngineError.bad_request("field '$key' must be a non-negative number"))
+    }
+}
+
+priv fn parse_run_quotas(parsed: dagblood.json.JsonVal) -> Result<Option<dagblood.dag.QuotaConfig>, dagblood.errors.EngineError> {
+    let raw = match parsed.get("quotas") {
+        .None | .Some(.Null) => return .Ok(.None)
+        .Some(obj) if obj is .Obj(_) => obj
+        .Some(_) => return .Err(dagblood.errors.EngineError.bad_request("field 'quotas' must be a JSON object")),
+    }
+    let tokens = match parse_nonneg_int_opt(raw, "tokens") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cost = match parse_nonneg_num_opt(raw, "cost") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let calls = match parse_nonneg_int_opt(raw, "calls") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let bytes = match parse_nonneg_int_opt(raw, "bytes") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(.Some(dagblood.dag.QuotaConfig { tokens, cost, calls, bytes }))
+}
+
+priv fn handle_usage_get(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let run_f = dagblood.html.query_param(query, "run_id") ?? ""
+    let wf_f = dagblood.html.query_param(query, "workflow") ?? ""
+    let step_f = dagblood.html.query_param(query, "step_id") ?? ""
+    json_resp(200, dagblood.metering.usage_report_json(run_f, wf_f, step_f, 50)?)
+}
+
+priv fn handle_v1_usage(p0: str, body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (parsed, fence) = match parse_and_verify_v2_task(p0, body)? {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let tokens = match parse_nonneg_int_opt(parsed, "tokens") { .Ok(v) => v, .Err(e) => return json_resp(e.status, e.to_json()) }
+    let cost = match parse_nonneg_num_opt(parsed, "cost") { .Ok(v) => v, .Err(e) => return json_resp(e.status, e.to_json()) }
+    let bytes = match parse_nonneg_int_opt(parsed, "bytes") { .Ok(v) => v, .Err(e) => return json_resp(e.status, e.to_json()) }
+    let calls = match parse_nonneg_int_opt(parsed, "calls") { .Ok(v) => v, .Err(e) => return json_resp(e.status, e.to_json()) }
+    let iter = match active_step_iter_from_json(fence, parsed)? {
+        .Ok(i) => i
+        .Err(r) => return r
+    }
+    let wf_name = sql"SELECT workflow_name FROM runs WHERE id = ${fence.run_id}".scalar_opt<str>()? ?? ""
+    dagblood.metering.record_usage(fence.run_id, wf_name, fence.step_id, iter, tokens, cost, bytes, calls, "worker", now)?
+    match dagblood.metering.evaluate_run_budgets_and_quotas(fence.run_id, fence.step_id, iter, now)? {
+        .Ok(ev) => {
+            let body_out = "{\"ok\":true,\"run_id\":${dagblood.json.quote(fence.run_id)},\"step_id\":${dagblood.json.quote(fence.step_id)},\"iteration\":$iter,\"status\":${dagblood.json.quote(ev.status)},\"warned\":${ev.warned},\"warn_emitted\":${ev.warn_emitted},\"force_stopped\":false,\"quota_exceeded\":false,\"totals\":${dagblood.metering.totals_to_json(ev.totals)},\"step_totals\":${dagblood.metering.totals_to_json(ev.step_totals)},\"quotas\":${dagblood.metering.quotas_to_json(ev.quotas)}}"
+            json_resp(200, body_out)
+        }
+        .Err(e) => {
+            let totals = dagblood.metering.run_usage_totals(fence.run_id)?
+            let quotas = dagblood.metering.run_effective_quotas(fence.run_id)?
+            let body_out = "{\"error\":${dagblood.json.quote(e.code)},\"message\":${dagblood.json.quote(e.message)},\"run_id\":${dagblood.json.quote(fence.run_id)},\"step_id\":${dagblood.json.quote(fence.step_id)},\"iteration\":$iter,\"force_stopped\":${e.code == "budget_force_stopped"},\"quota_exceeded\":${e.code == "quota_exceeded"},\"totals\":${dagblood.metering.totals_to_json(totals)},\"quotas\":${dagblood.metering.quotas_to_json(quotas)}}"
+            json_resp(e.status, body_out)
+        }
+    }
+}
+
+priv fn stream_payload_from_json(parsed: dagblood.json.JsonVal) -> str {
+    match parsed.get("payload") {
+        .Some(v) => v.to_json()
+        .None => match parsed.get("data") {
+            .Some(v) => v.to_json()
+            .None => "{}"
+        }
+    }
+}
+
+priv fn stream_idem_key(parsed: dagblood.json.JsonVal, hdr: Option<str>) -> str {
+    let from_body = parsed.str_or("idempotency_key", "").trim().clone()
+    if !from_body.is_empty() {
+        return from_body
+    }
+    match hdr {
+        .Some(h) => h.trim().clone()
+        .None => ""
+    }
+}
+
+priv fn attach_lineage_headers(move resp: http.Response, parent_run_id: str, parent_seq: i64) -> http.Response {
+    if parent_run_id.is_empty() {
+        return resp
+    }
+    resp.with_header("X-Dagblood-Parent-Run", parent_run_id)
+        .with_header("X-Dagblood-Parent-Seq", "$parent_seq")
+}
+
+priv fn handle_run_stream(
+    run_id: str,
+    query: str,
+    last_event_id: Option<str>,
+    accept_header: Option<str>,
+) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let after_seq = match dagblood.streams.parse_cursor(query, last_event_id) {
+        .Ok(n) => n
+        .Err(e) => return json_resp(e.status, e.to_json())
+    }
+    let limit = match dagblood.streams.parse_limit(query) {
+        .Ok(n) => n
+        .Err(e) => return json_resp(e.status, e.to_json())
+    }
+    let page = match dagblood.streams.read_run_stream(run_id, after_seq, limit)? {
+        .Ok(p) => p
+        .Err(e) => return json_resp(e.status(), e.to_json())
+    }
+    let parent_id = page.parent_run_id.clone()
+    let parent_seq = page.parent_seq
+    let resp = if dagblood.streams.wants_sse(query, accept_header) {
+        let sse = dagblood.streams.stream_page_to_sse(page)
+        http.Response.text(200, move sse)
+            .with_content_type("text/event-stream; charset=utf-8")
+            .with_header("Cache-Control", "no-cache")
+    } else {
+        json_resp(200, dagblood.streams.stream_page_to_json(page))
+            .with_header("Cache-Control", "no-cache")
+    }
+    attach_lineage_headers(move resp, parent_id, parent_seq)
+}
+
+priv fn check_operator_write_auth(
+    cfg: dagblood.console.ConsoleConfig,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+) -> Result<str, http.Response> {
+    match dagblood.console.check_auth(cfg, auth_hdr, fwd_user) {
+        .Err((st, msg)) => {
+            let r = json_resp(st, msg)
+            .Err(if st == 401 { r.with_header("WWW-Authenticate", "Basic realm=\"dagblood\"") } else { r })
+        }
+        .Ok(actor) => {
+            if cfg.readonly {
+                .Err(json_resp(403, "{\"error\":\"readonly\",\"message\":\"console is in read-only mode\"}"))
+            } else {
+                .Ok(actor)
+            }
+        }
+    }
+}
+
+priv fn handle_run_stream_append(
+    run_id: str,
+    body: str,
+    idem_hdr: Option<str>,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let actor = match check_operator_write_auth(cfg, auth_hdr, fwd_user) {
+        .Ok(a) => a
+        .Err(r) => return r
+    }
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        _ => return json_resp(400, "{\"error\":\"bad_json\"}")
+    }
+    let idem_key = stream_idem_key(parsed, idem_hdr)
+    let event_type = parsed.str_or("event_type", "stream.chunk")
+    let payload_json = stream_payload_from_json(parsed)
+    let source = parsed.str_or("source", "operator")
+    let step_id = parsed.str_or("step_id", "")
+    match dagblood.streams.append_stream_event(run_id, idem_key, event_type, payload_json, source, actor, step_id, 0, 0, now)? {
+        .Ok(res) => json_resp(if res.duplicate { 200 } else { 201 }, dagblood.streams.append_result_to_json(res))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_v1_stream_append(
+    p0: str,
+    body: str,
+    idem_hdr: Option<str>,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (parsed, fence) = match parse_and_verify_v2_task(p0, body)? {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let idem_key = stream_idem_key(parsed, idem_hdr)
+    let event_type = parsed.str_or("event_type", "stream.chunk")
+    let payload_json = stream_payload_from_json(parsed)
+    let source = parsed.str_or("source", "worker")
+    let actor = parsed.str_or("actor", fence.claimed_by.clone())
+    let attempt = sql"SELECT attempt FROM step_states WHERE run_id = ${fence.run_id} AND step_id = ${fence.step_id}".scalar<i64>()?
+    let iteration = sql"SELECT iteration FROM step_states WHERE run_id = ${fence.run_id} AND step_id = ${fence.step_id}".scalar<i64>()?
+    match dagblood.streams.append_stream_event(fence.run_id, idem_key, event_type, payload_json, source, actor, fence.step_id, attempt, iteration, now)? {
+        .Ok(res) => json_resp(if res.duplicate { 200 } else { 201 }, dagblood.streams.append_result_to_json(res))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_run_snapshots(run_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let snaps = match dagblood.snapshots.list_run_snapshots(run_id)? {
+        .Ok(xs) => xs
+        .Err(e) => return json_resp(e.status, e.to_json())
+    }
+    let items: Vec<str> = []
+    for s in snaps {
+        items.push(dagblood.snapshots.run_snapshot_to_json(s)?)
+    }
+    json_resp(200, "{\"run_id\":${dagblood.json.quote(run_id)},\"snapshots\":${dagblood.json.raw_array_json(items)}}")
+}
+
+priv fn handle_v1_storage_blobs(
+    query: str,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let limit = match dagblood.streams.parse_limit(query) {
+        .Ok(n) => n
+        .Err(e) => return json_resp(e.status, e.to_json())
+    }
+    let (blob_count, total_bytes) = dagblood.snapshots.blob_storage_stats()?
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    let keep_events = dagblood.snapshots.effective_keep_events(cfg.retention_keep_events)?
+    let pruned_total = dagblood.snapshots.total_pruned_events()?
+    let blobs = dagblood.snapshots.list_blobs(limit)?
+    let items: Vec<str> = []
+    for b in blobs {
+        items.push(dagblood.snapshots.blob_meta_to_json(b))
+    }
+    json_resp(200, "{\"data_dir\":${dagblood.json.quote(data_dir)},\"blob_count\":$blob_count,\"total_bytes\":$total_bytes,\"retention_keep_events\":$keep_events,\"retention_pruned_events_total\":$pruned_total,\"blobs\":${dagblood.json.raw_array_json(items)}}")
+}
+
+priv fn parse_prune_keep_events(
+    body: str,
+    default_keep: i64,
+) -> Result<i64, dagblood.errors.EngineError> {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return .Ok(default_keep)
+    }
+    let parsed = try { dagblood.json.parse(trimmed)? } catch {
+        _ => return .Err(dagblood.errors.EngineError.bad_request("invalid JSON body"))
+    }
+    match parsed.get("keep_events") {
+        .None => .Ok(default_keep)
+        .Some(.Int(n)) if n >= 0 => .Ok(n)
+        .Some(.Int(_)) => .Err(dagblood.errors.EngineError.bad_request("keep_events must be >= 0"))
+        _ => .Err(dagblood.errors.EngineError.bad_request("keep_events must be a non-negative integer"))
+    }
+}
+
+priv fn handle_v1_storage_prune(
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let actor = match check_operator_write_auth(cfg, auth_hdr, fwd_user) {
+        .Ok(a) => a
+        .Err(r) => return r
+    }
+    let default_keep = dagblood.snapshots.effective_keep_events(cfg.retention_keep_events)?
+    let keep = match parse_prune_keep_events(body, default_keep) {
+        .Ok(n) => n
+        .Err(e) => return json_resp(e.status, e.to_json())
+    }
+    let res = match dagblood.snapshots.prune_terminal_runs(keep, now)? {
+        .Ok(r) => r
+        .Err(e) => return json_resp(e.status, e.to_json())
+    }
+    let details = "{\"keep_events\":$keep,\"runs_scanned\":${res.runs_scanned},\"pruned_events\":${res.pruned_events},\"pruned_task_logs\":${res.pruned_task_logs},\"snapshots_preserved\":${res.snapshots_preserved}}"
+    dagblood.store.record_audit(actor, "storage.prune", "storage", "retention", details, now)?
+    json_resp(200, dagblood.snapshots.prune_all_to_json(res))
+}
+
+priv fn parse_run_workspace_quota(
+    parsed: dagblood.json.JsonVal,
+) -> Result<i64, dagblood.errors.EngineError> {
+    let raw_opt: Option<dagblood.json.JsonVal> = match parsed.get("workspace_quota_bytes") {
+        .Some(v) => .Some(v)
+        .None => match parsed.get("workspace") {
+            .Some(w) if w is .Obj(_) => w.get("quota_bytes")
+            _ => .None
+        }
+    }
+    match raw_opt {
+        .None | .Some(.Null) => .Ok(0)
+        .Some(.Int(n)) if n >= 0 => .Ok(n)
+        .Some(.Int(_)) => .Err(dagblood.errors.EngineError.bad_request("workspace_quota_bytes must be >= 0"))
+        _ => .Err(dagblood.errors.EngineError.bad_request("workspace_quota_bytes must be a non-negative integer"))
+    }
+}
+
+priv fn bytes_contain_zero(bs: [u8]) -> bool {
+    for b in bs {
+        if b == 0u8 { return true }
+    }
+    false
+}
+
+priv fn workspace_bytes_response(move data: Vec<u8>, blob_hash: str) -> http.Response {
+    let resp = if !bytes_contain_zero(data.view_of()) {
+        let utf8_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(data.view_of())
+        match utf8_res {
+            .Ok(text) => http.Response.text(200, move text).with_content_type("text/plain; charset=utf-8")
+            .Err(_) => http.Response.bytes(200, move data).with_content_type("application/octet-stream")
+        }
+    } else {
+        http.Response.bytes(200, move data).with_content_type("application/octet-stream")
+    }
+    if blob_hash.is_empty() {
+        resp
+    } else {
+        resp.with_header("X-Dagblood-Blob-Hash", blob_hash)
+    }
+}
+
+priv fn build_fence_json_from_vals(
+    proto_opt: Option<str>,
+    epoch_opt: Option<str>,
+    nonce_opt: Option<str>,
+) -> dagblood.json.JsonVal {
+    let pairs: Vec<(str, dagblood.json.JsonVal)> = []
+    if proto_opt is .Some(pv) {
+        pairs.push(("protocol_version", .Str(pv.clone())))
+    }
+    if epoch_opt is .Some(ep) {
+        pairs.push(("claim_epoch", .Str(ep.clone())))
+    }
+    if nonce_opt is .Some(nn) {
+        pairs.push(("dispatch_nonce", .Str(nn.clone())))
+    }
+    .Obj(move pairs)
+}
+
+priv fn decode_put_payload(parsed: dagblood.json.JsonVal) -> Result<Vec<u8>, http.Response> {
+    match parsed.get("content_base64") {
+        .Some(.Str(b64)) => {
+            let dec_res: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(b64, .Standard)
+            match dec_res {
+                .Ok(v) => .Ok(move v)
+                .Err(_) => .Err(json_resp(400, "{\"error\":\"bad_base64\",\"message\":\"content_base64 is not valid base64\"}"))
+            }
+        }
+        .Some(.Null) | .None => {
+            let content = parsed.str_or("content", "")
+            .Ok(std.bytes.of_str(content).view_of().to_vec())
+        }
+        _ => .Err(json_resp(400, "{\"error\":\"bad_request\",\"message\":\"content_base64 must be a string\"}")),
+    }
+}
+
+priv fn parse_ws_put_fence_and_bytes(
+    req: http.Request,
+) -> Result<(dagblood.json.JsonVal, Vec<u8>), http.Response> {
+    let h_proto = req.header("X-Dagblood-Protocol-Version")
+    let h_epoch = req.header("X-Dagblood-Claim-Epoch")
+    let h_nonce = req.header("X-Dagblood-Dispatch-Nonce")
+    if h_proto is .Some(_) || h_epoch is .Some(_) || h_nonce is .Some(_) {
+        let meta = build_fence_json_from_vals(h_proto, h_epoch, h_nonce)
+        if dagblood.store.require_protocol_v2(meta) is .Err(e) {
+            return .Err(json_resp(e.status, e.to_json()))
+        }
+        return .Ok((meta, req.body_bytes().to_vec()))
+    }
+    let body = bytes_to_str(req.body_bytes())
+    let parsed = match parse_v2_task_json(body) {
+        .Ok(v) => v
+        .Err(r) => return .Err(r)
+    }
+    let data = match decode_put_payload(parsed) {
+        .Ok(v) => v
+        .Err(r) => return .Err(r)
+    }
+    .Ok((parsed, move data))
+}
+
+priv fn handle_run_workspace_list(
+    run_id: str,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match dagblood.workspace.list_workspace_summary(run_id, cfg.workspace_quota_bytes)? {
+        .Ok(s) => json_resp(200, dagblood.workspace.workspace_summary_to_json(s))
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_run_workspace_file(
+    run_id: str,
+    rel_path: str,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    match dagblood.workspace.read_workspace_file(data_dir, run_id, rel_path)? {
+        .Ok((row, data)) => workspace_bytes_response(move data, row.blob_hash)
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_run_artifact(
+    run_id: str,
+    rel_path: str,
+    query: str,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    let step_id = dagblood.html.query_param(query, "step_id") ?? ""
+    let wait_override = -1
+    let stored_wait = dagblood.store.app_setting_get("dagblood_artifact_wait_ms", "")?
+    if stored_wait.is_empty() {
+        wait_override = cfg.artifact_wait_ms
+    }
+    match dagblood.workspace.serve_run_artifact(data_dir, run_id, rel_path, step_id, wait_override)? {
+        .Ok(art) => workspace_bytes_response(move art.bytes, art.blob_hash)
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_v1_ws_put(
+    p0: str,
+    rel_path: str,
+    req: http.Request,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let (parsed, data) = match parse_ws_put_fence_and_bytes(req) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let fence = match verify_v2_task_fence(p0, parsed)? {
+        .Ok(f) => f
+        .Err(r) => return r
+    }
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    let saved = match dagblood.workspace.write_workspace_file(data_dir, fence.run_id, rel_path, data, fence.step_id, cfg.workspace_quota_bytes, now)? {
+        .Ok(row) => row
+        .Err(e) => return json_resp(e.status, e.to_json())
+    }
+    let _ = dagblood.workspace.snapshot_run_workspace(data_dir, fence.run_id, fence.step_id, now)?
+    json_resp(200, dagblood.workspace.workspace_file_to_json(saved))
+}
+
+priv fn opt_or_query(hdr: Option<str>, query: str, key: str) -> Option<str> {
+    match hdr {
+        .Some(v) => .Some(v.clone())
+        .None => dagblood.html.query_param(query, key)
+    }
+}
+
+priv fn handle_v1_ws_get(
+    p0: str,
+    rel_path: str,
+    query: str,
+    req: http.Request,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let proto = opt_or_query(req.header("X-Dagblood-Protocol-Version"), query, "protocol_version")
+    let epoch = opt_or_query(req.header("X-Dagblood-Claim-Epoch"), query, "claim_epoch")
+    let nonce = opt_or_query(req.header("X-Dagblood-Dispatch-Nonce"), query, "dispatch_nonce")
+    let meta = build_fence_json_from_vals(proto, epoch, nonce)
+    if dagblood.store.require_protocol_v2(meta) is .Err(e) {
+        return json_resp(e.status, e.to_json())
+    }
+    let fence = match verify_v2_task_fence(p0, meta)? {
+        .Ok(f) => f
+        .Err(r) => return r
+    }
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    match dagblood.workspace.read_workspace_file(data_dir, fence.run_id, rel_path)? {
+        .Ok((row, data)) => workspace_bytes_response(move data, row.blob_hash)
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn parse_auth_json_body(
+    cfg: dagblood.console.ConsoleConfig,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    body: str,
+) -> Result<(str, dagblood.json.JsonVal), http.Response> {
+    let actor = match check_operator_write_auth(cfg, auth_hdr, fwd_user) {
+        .Ok(a) => a
+        .Err(r) => return .Err(r)
+    }
+    let parsed = try { dagblood.json.parse(body)? } catch {
+        _ => return .Err(json_resp(400, "{\"error\":\"bad_json\"}"))
+    }
+    .Ok((actor, parsed))
+}
+
+priv fn handle_run_migrate(
+    run_id: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let def_hash = parsed.str_or("def_hash", "")
+    match dagblood.governance.migrate_run(run_id, def_hash, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_run_pause(
+    run_id: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let actor = match check_operator_write_auth(cfg, auth_hdr, fwd_user) {
+        .Ok(a) => a
+        .Err(r) => return r
+    }
+    match dagblood.governance.pause_run(run_id, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_run_resume(
+    run_id: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let actor = match check_operator_write_auth(cfg, auth_hdr, fwd_user) {
+        .Ok(a) => a
+        .Err(r) => return r
+    }
+    match dagblood.governance.resume_run(run_id, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_run_revert(
+    run_id: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let rev = match parsed.get("revision") {
+        .Some(.Int(n)) => n
+        .Some(.Str(s)) => {
+            let n_opt: Option<i64> = try std.num.parse_i64(s.trim())
+            match n_opt {
+                .Some(n) => n
+                .None => return json_resp(400, "{\"error\":\"bad_request\",\"message\":\"revision must be an integer\"}")
+            }
+        }
+        _ => return json_resp(400, "{\"error\":\"bad_request\",\"message\":\"revision is required\"}")
+    }
+    match dagblood.governance.revert_run(run_id, rev, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => json_resp(e.status, e.to_json())
+    }
+}
+
+priv fn handle_run_simulate_crash(
+    run_id: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let epoch = dagblood.store.fence_epoch_from_json(parsed) ?? -1
+    let nonce = dagblood.store.fence_nonce_from_json(parsed)
+    let step_id = parsed.str_or("step_id", "")
+    match dagblood.governance.simulate_crash(run_id, epoch, nonce, step_id, cfg.allow_simulate_crash, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => json_resp(e.status, e.to_json())
     }
 }

@@ -1,0 +1,662 @@
+namespace dagblood.metering
+
+/// Cumulative usage totals aggregated from the shared `usage_ledger` table.
+/// Single source of truth for both T5 budget middleware and T11 metering extensions.
+@derive(sql.Row, Eq, Show)
+pub struct UsageTotals {
+    pub tokens: i64,
+    pub cost: f64,
+    pub bytes: i64,
+    pub calls: i64,
+}
+
+/// Effective per-run usage quotas (`0` / `0.0` = unlimited).
+@derive(sql.Row, Copy, Eq, Show)
+pub struct QuotaLimits {
+    pub tokens: i64,
+    pub cost: f64,
+    pub calls: i64,
+    pub bytes: i64,
+}
+
+/// Global or filtered usage totals including loop iterations and host fuel counter.
+/// `fuel` = cumulative agent-loop iterations (`step_states.iteration`) + recorded host model/tool calls (`usage_ledger.calls`), never CPU/VM instructions.
+@derive(Eq, Show)
+pub struct GlobalUsageTotals {
+    pub tokens: i64,
+    pub cost: f64,
+    pub bytes: i64,
+    pub calls: i64,
+    pub iterations: i64,
+    pub fuel: i64,
+}
+
+/// Attributed usage rollup grouped by workflow.
+pub struct WorkflowUsageRow {
+    pub workflow_name: str,
+    pub tokens: i64,
+    pub cost: f64,
+    pub bytes: i64,
+    pub calls: i64,
+    pub iterations: i64,
+    pub fuel: i64,
+}
+
+/// Attributed usage rollup grouped by run, paired with effective run quotas.
+pub struct RunUsageRow {
+    pub run_id: str,
+    pub workflow_name: str,
+    pub tokens: i64,
+    pub cost: f64,
+    pub bytes: i64,
+    pub calls: i64,
+    pub iterations: i64,
+    pub fuel: i64,
+    pub quota_tokens: i64,
+    pub quota_cost: f64,
+    pub quota_calls: i64,
+    pub quota_bytes: i64,
+}
+
+/// Attributed usage rollup grouped by `(run_id, step_id)`.
+pub struct StepUsageRow {
+    pub run_id: str,
+    pub workflow_name: str,
+    pub step_id: str,
+    pub tokens: i64,
+    pub cost: f64,
+    pub bytes: i64,
+    pub calls: i64,
+    pub iterations: i64,
+    pub fuel: i64,
+}
+
+/// Attributed usage rollup grouped by `(run_id, step_id, iteration)`.
+pub struct IterationUsageRow {
+    pub run_id: str,
+    pub workflow_name: str,
+    pub step_id: str,
+    pub iteration: i64,
+    pub tokens: i64,
+    pub cost: f64,
+    pub bytes: i64,
+    pub calls: i64,
+    pub fuel: i64,
+}
+
+/// Outcome returned after evaluating step budgets and effective run quotas.
+pub struct BudgetEvalResult {
+    pub totals: UsageTotals,
+    pub step_totals: UsageTotals,
+    pub quotas: QuotaLimits,
+    pub warned: bool,
+    pub warn_emitted: bool,
+    pub status: str,
+    pub reason: str,
+}
+
+@derive(sql.Row)
+priv struct WfUsageSqlRow {
+    workflow_name: str,
+    tokens: i64,
+    cost: f64,
+    bytes: i64,
+    calls: i64,
+}
+
+@derive(sql.Row)
+priv struct RunUsageSqlRow {
+    run_id: str,
+    workflow_name: str,
+    tokens: i64,
+    cost: f64,
+    bytes: i64,
+    calls: i64,
+    quota_tokens: i64,
+    quota_cost: f64,
+    quota_calls: i64,
+    quota_bytes: i64,
+}
+
+@derive(sql.Row)
+priv struct StepUsageSqlRow {
+    run_id: str,
+    workflow_name: str,
+    step_id: str,
+    tokens: i64,
+    cost: f64,
+    bytes: i64,
+    calls: i64,
+}
+
+@derive(sql.Row)
+priv struct IterUsageSqlRow {
+    run_id: str,
+    workflow_name: str,
+    step_id: str,
+    iteration: i64,
+    tokens: i64,
+    cost: f64,
+    bytes: i64,
+    calls: i64,
+}
+
+@derive(sql.Row)
+priv struct IterCountWfRow {
+    workflow_name: str,
+    iterations: i64,
+}
+
+@derive(sql.Row)
+priv struct IterCountRunRow {
+    run_id: str,
+    iterations: i64,
+}
+
+@derive(sql.Row)
+priv struct IterCountStepRow {
+    run_id: str,
+    step_id: str,
+    iterations: i64,
+}
+
+/// Compute stricter integer limit treating `0` as unlimited.
+pub fn effective_i64(wf_limit: i64, run_limit: i64) -> i64 {
+    if wf_limit <= 0 {
+        if run_limit > 0 { run_limit } else { 0 }
+    } else if run_limit <= 0 {
+        wf_limit
+    } else if run_limit < wf_limit {
+        run_limit
+    } else {
+        wf_limit
+    }
+}
+
+/// Compute stricter floating-point limit treating `0.0` as unlimited.
+pub fn effective_f64(wf_limit: f64, run_limit: f64) -> f64 {
+    let wf_ok = wf_limit > 0.0 && wf_limit == wf_limit
+    let run_ok = run_limit > 0.0 && run_limit == run_limit
+    if !wf_ok {
+        if run_ok { run_limit } else { 0.0 }
+    } else if !run_ok {
+        wf_limit
+    } else if run_limit < wf_limit {
+        run_limit
+    } else {
+        wf_limit
+    }
+}
+
+/// Combine workflow-level and run-start override quotas by taking the stricter limit per dimension.
+pub fn effective_quotas(wf_q: QuotaLimits, run_q: QuotaLimits) -> QuotaLimits {
+    QuotaLimits {
+        tokens: effective_i64(wf_q.tokens, run_q.tokens),
+        cost: effective_f64(wf_q.cost, run_q.cost),
+        calls: effective_i64(wf_q.calls, run_q.calls),
+        bytes: effective_i64(wf_q.bytes, run_q.bytes),
+    }
+}
+
+/// Reject negative or NaN quota values fail-fast.
+pub fn validate_quotas_nonneg(q: QuotaLimits) -> Result<(), dagblood.errors.EngineError> {
+    if q.tokens < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("quotas.tokens must be >= 0"))
+    }
+    if q.cost < 0.0 || q.cost != q.cost {
+        return .Err(dagblood.errors.EngineError.bad_request("quotas.cost must be >= 0"))
+    }
+    if q.calls < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("quotas.calls must be >= 0"))
+    }
+    if q.bytes < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("quotas.bytes must be >= 0"))
+    }
+    .Ok(())
+}
+
+/// Record one usage entry in the shared `usage_ledger` table.
+pub fn record_usage(
+    run_id: str,
+    workflow_name: str,
+    step_id: str,
+    iteration: i64,
+    tokens: i64,
+    cost: f64,
+    bytes: i64,
+    calls: i64,
+    source: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let tok = if tokens < 0 { 0 } else { tokens }
+    let cst = if cost < 0.0 || cost != cost { 0.0 } else { cost }
+    let byt = if bytes < 0 { 0 } else { bytes }
+    let cls = if calls < 0 { 0 } else { calls }
+    let iter = if iteration < 0 { 0 } else { iteration }
+    let wf = if workflow_name.is_empty() && !run_id.is_empty() {
+        let looked = sql"SELECT workflow_name FROM runs WHERE id = $run_id".scalar_opt<str>()?
+        looked ?? ""
+    } else {
+        workflow_name.clone()
+    }
+    let _ = sql"INSERT INTO usage_ledger (run_id, workflow_name, step_id, iteration, tokens, cost, bytes, calls, source, created_at_ms) VALUES ($run_id, $wf, $step_id, $iter, $tok, $cst, $byt, $cls, $source, $now_ms)".exec()?
+}
+
+/// Aggregate cumulative usage totals for a single run from `usage_ledger`.
+pub fn run_usage_totals(run_id: str) -> UsageTotals needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(sum(tokens), 0) AS tokens, coalesce(sum(cost), 0.0) AS cost, coalesce(sum(bytes), 0) AS bytes, coalesce(sum(calls), 0) AS calls FROM usage_ledger WHERE run_id = $run_id".query_one<UsageTotals>()?
+}
+
+/// Aggregate cumulative usage totals for a single `(run_id, step_id)` from `usage_ledger`.
+pub fn step_usage_totals(run_id: str, step_id: str) -> UsageTotals needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(sum(tokens), 0) AS tokens, coalesce(sum(cost), 0.0) AS cost, coalesce(sum(bytes), 0) AS bytes, coalesce(sum(calls), 0) AS calls FROM usage_ledger WHERE run_id = $run_id AND step_id = $step_id".query_one<UsageTotals>()?
+}
+
+/// Load persisted effective quotas for a run from `runs` (zeros when absent or run missing).
+pub fn run_effective_quotas(run_id: str) -> QuotaLimits needs { sql.Db } fails { sql.Error } {
+    if run_id.is_empty() {
+        return QuotaLimits { tokens: 0, cost: 0.0, calls: 0, bytes: 0 }
+    }
+    let opt = sql"SELECT quota_tokens AS tokens, quota_cost AS cost, quota_calls AS calls, quota_bytes AS bytes FROM runs WHERE id = $run_id".query_opt<QuotaLimits>()?
+    opt ?? QuotaLimits { tokens: 0, cost: 0.0, calls: 0, bytes: 0 }
+}
+
+/// Check cumulative run usage against optional positive budget limits.
+/// A limit of `0` (or `0.0`) means unbounded for that dimension.
+/// Returns `429 budget_exceeded` when any configured limit is reached or exceeded.
+pub fn check_budget(
+    run_id: str,
+    max_tokens: i64,
+    max_cost: f64,
+    max_bytes: i64,
+    max_calls: i64,
+) -> Result<UsageTotals, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let totals = run_usage_totals(run_id)?
+    if max_tokens > 0 && totals.tokens >= max_tokens {
+        return .Err(dagblood.errors.EngineError.budget_exceeded("token budget exceeded (${totals.tokens} >= $max_tokens)"))
+    }
+    if max_cost > 0.0 && totals.cost >= max_cost {
+        return .Err(dagblood.errors.EngineError.budget_exceeded("cost budget exceeded (${totals.cost} >= $max_cost)"))
+    }
+    if max_bytes > 0 && totals.bytes >= max_bytes {
+        return .Err(dagblood.errors.EngineError.budget_exceeded("byte budget exceeded (${totals.bytes} >= $max_bytes)"))
+    }
+    if max_calls > 0 && totals.calls >= max_calls {
+        return .Err(dagblood.errors.EngineError.budget_exceeded("call budget exceeded (${totals.calls} >= $max_calls)"))
+    }
+    .Ok(totals)
+}
+
+/// Read `(budget_warn_at, budget_force_at)` from a pinned workflow step's JSON config.
+pub fn step_budget_thresholds(run_id: str, step_id: str) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    if run_id.is_empty() || step_id.is_empty() {
+        return (0, 0)
+    }
+    let def_hash_opt = sql"SELECT def_hash FROM runs WHERE id = $run_id".scalar_opt<str>()?
+    let .Some(def_hash) = def_hash_opt else { return (0, 0) }
+    let def_json_opt = sql"SELECT def_json FROM workflow_def_revisions WHERE def_hash = $def_hash".scalar_opt<str>()?
+    let .Some(def_json) = def_json_opt else { return (0, 0) }
+    let root = try { dagblood.json.parse(def_json)? } catch { _ => return (0, 0) }
+    let .Some(.Arr(steps)) = root.get("steps") else { return (0, 0) }
+    for step_val in steps {
+        if step_val.str_or("id", "") == step_id {
+            let cfg = step_val.get("config") ?? .Null
+            return (cfg.i64_or("budget_warn_at", 0), cfg.i64_or("budget_force_at", 0))
+        }
+    }
+    (0, 0)
+}
+
+/// Check whether a run has already been stopped by `budget.force_stop` or `quota.exceeded`.
+pub fn run_is_budget_stopped(run_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if run_id.is_empty() {
+        return false
+    }
+    let n = sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type IN (${"budget.force_stop"}, ${"quota.exceeded"})".scalar<i64>()?
+    n > 0
+}
+
+priv fn step_has_warn_event(run_id: str, step_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM events WHERE run_id = $run_id AND step_id = $step_id AND event_type = ${"budget.warn"}".scalar<i64>()?
+    n > 0
+}
+
+priv fn quota_violation_msg(totals: UsageTotals, q: QuotaLimits) -> Option<str> {
+    if q.tokens > 0 && totals.tokens > q.tokens {
+        return .Some("run token quota exceeded (${totals.tokens} > ${q.tokens})")
+    }
+    if q.cost > 0.0 && totals.cost > q.cost {
+        return .Some("run cost quota exceeded (${totals.cost} > ${q.cost})")
+    }
+    if q.calls > 0 && totals.calls > q.calls {
+        return .Some("run call quota exceeded (${totals.calls} > ${q.calls})")
+    }
+    if q.bytes > 0 && totals.bytes > q.bytes {
+        return .Some("run byte quota exceeded (${totals.bytes} > ${q.bytes})")
+    }
+    .None
+}
+
+priv fn force_stop_run_and_step(
+    run_id: str,
+    step_id: str,
+    iteration: i64,
+    event_type: str,
+    reason: str,
+    payload_json: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE step_states SET status = ${"failed"}, error_text = $reason, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id AND status IN (${"pending"}, ${"running"}, ${"waiting"}, ${"retrying"})".exec()?
+    let _ = sql"UPDATE step_states SET status = ${"cancelled"}, error_text = $reason, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id != $step_id AND status IN (${"pending"}, ${"running"}, ${"waiting"}, ${"retrying"})".exec()?
+    let _ = sql"UPDATE task_queue SET status = ${"cancelled"} WHERE run_id = $run_id AND status IN (${"pending"}, ${"claimed"})".exec()?
+    let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND fired = 0".exec()?
+    let _ = sql"DELETE FROM leases WHERE holder_id LIKE ${"${run_id}:%"}".exec()?
+    let _ = sql"UPDATE runs SET status = ${"failed"}, error_text = $reason, completed_at_ms = $now_ms WHERE id = $run_id AND status IN (${"scheduled"}, ${"queued"}, ${"running"}, ${"compensating"})".exec()?
+    dagblood.store.append_event(run_id, step_id, event_type, 0, iteration, payload_json, now_ms)?
+}
+
+/// Evaluate a step's `budget_warn_at` / `budget_force_at` thresholds and the run's effective quotas.
+/// - `budget_warn_at`: emits `"budget.warn"` into unified `events` EXACTLY ONCE per `(run_id, step_id)`.
+/// - `budget_force_at`: emits `"budget.force_stop"`, force-stops step & run, cancels queued tasks, returns `429 budget_force_stopped`.
+/// - Effective run quotas: emits `"quota.exceeded"`, force-stops step & run, cancels queued tasks, returns `429 quota_exceeded`.
+pub fn evaluate_run_budgets_and_quotas(
+    run_id: str,
+    step_id: str,
+    iteration: i64,
+    now_ms: i64,
+) -> Result<BudgetEvalResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let totals = run_usage_totals(run_id)?
+    let step_totals = step_usage_totals(run_id, step_id)?
+    let quotas = run_effective_quotas(run_id)?
+    let (warn_at, force_at) = step_budget_thresholds(run_id, step_id)?
+    let used_metric = step_totals.tokens
+
+    let warned = false
+    let warn_emitted = false
+    if warn_at > 0 && used_metric >= warn_at {
+        warned = true
+        if !step_has_warn_event(run_id, step_id)? {
+            let wp = "{\"run_id\":${dagblood.json.quote(run_id)},\"step_id\":${dagblood.json.quote(step_id)},\"iteration\":$iteration,\"tokens\":${step_totals.tokens},\"threshold\":$warn_at,\"totals\":${totals_to_json(totals)}}"
+            dagblood.store.append_event(run_id, step_id, "budget.warn", 0, iteration, wp, now_ms)?
+            warn_emitted = true
+        }
+    }
+
+    if force_at > 0 && used_metric >= force_at {
+        let reason = "budget_force_at reached on step '$step_id' ($used_metric >= $force_at)"
+        let fp = "{\"run_id\":${dagblood.json.quote(run_id)},\"step_id\":${dagblood.json.quote(step_id)},\"iteration\":$iteration,\"tokens\":${step_totals.tokens},\"threshold\":$force_at,\"reason\":${dagblood.json.quote(reason)},\"totals\":${totals_to_json(totals)}}"
+        force_stop_run_and_step(run_id, step_id, iteration, "budget.force_stop", reason, fp, now_ms)?
+        return .Err(dagblood.errors.EngineError.budget_force_stopped(reason))
+    }
+
+    if quota_violation_msg(totals, quotas) is .Some(qreason) {
+        let qp = "{\"run_id\":${dagblood.json.quote(run_id)},\"step_id\":${dagblood.json.quote(step_id)},\"iteration\":$iteration,\"reason\":${dagblood.json.quote(qreason)},\"totals\":${totals_to_json(totals)},\"quotas\":${quotas_to_json(quotas)}}"
+        force_stop_run_and_step(run_id, step_id, iteration, "quota.exceeded", qreason, qp, now_ms)?
+        return .Err(dagblood.errors.EngineError.quota_exceeded(qreason))
+    }
+
+    .Ok(BudgetEvalResult {
+        totals,
+        step_totals,
+        quotas,
+        warned,
+        warn_emitted,
+        status: if warned { "warn" } else { "ok" },
+        reason: if warned { "budget_warn_at reached" } else { "" },
+    })
+}
+
+/// Pre-flight check before a host tool call executes: denies when already budget-stopped
+/// or when adding `add_calls` would exceed the run's effective `quota_calls`.
+pub fn check_run_quota_preflight(
+    run_id: str,
+    step_id: str,
+    iteration: i64,
+    add_calls: i64,
+    now_ms: i64,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if run_id.is_empty() {
+        return .Ok(())
+    }
+    if run_is_budget_stopped(run_id)? {
+        return .Err(dagblood.errors.EngineError.quota_exceeded("run '$run_id' is stopped due to budget or quota enforcement"))
+    }
+    let quotas = run_effective_quotas(run_id)?
+    let totals = run_usage_totals(run_id)?
+    if quota_violation_msg(totals, quotas) is .Some(msg) {
+        let qp = "{\"run_id\":${dagblood.json.quote(run_id)},\"step_id\":${dagblood.json.quote(step_id)},\"iteration\":$iteration,\"reason\":${dagblood.json.quote(msg)},\"totals\":${totals_to_json(totals)},\"quotas\":${quotas_to_json(quotas)}}"
+        force_stop_run_and_step(run_id, step_id, iteration, "quota.exceeded", msg, qp, now_ms)?
+        return .Err(dagblood.errors.EngineError.quota_exceeded(msg))
+    }
+    if quotas.calls > 0 && add_calls > 0 && totals.calls + add_calls > quotas.calls {
+        let msg = "run call quota exceeded (${totals.calls + add_calls} > ${quotas.calls})"
+        let qp = "{\"run_id\":${dagblood.json.quote(run_id)},\"step_id\":${dagblood.json.quote(step_id)},\"iteration\":$iteration,\"reason\":${dagblood.json.quote(msg)},\"totals\":${totals_to_json(totals)},\"quotas\":${quotas_to_json(quotas)}}"
+        force_stop_run_and_step(run_id, step_id, iteration, "quota.exceeded", msg, qp, now_ms)?
+        return .Err(dagblood.errors.EngineError.quota_exceeded(msg))
+    }
+    .Ok(())
+}
+
+/// Refuse dispatching a step when the run is already force-stopped or over an effective quota.
+pub fn check_dispatch_allowed(
+    run_id: str,
+    step_id: str,
+    iteration: i64,
+    now_ms: i64,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    check_run_quota_preflight(run_id, step_id, iteration, 0, now_ms)?
+}
+
+priv fn sum_iterations(run_filter: str, wf_filter: str, step_filter: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if wf_filter.is_empty() {
+        sql"SELECT coalesce(sum(s.iteration), 0) FROM step_states s WHERE ($run_filter = '' OR s.run_id = $run_filter) AND ($step_filter = '' OR s.step_id = $step_filter)".scalar<i64>()?
+    } else {
+        sql"SELECT coalesce(sum(s.iteration), 0) FROM step_states s JOIN runs r ON r.id = s.run_id WHERE r.workflow_name = $wf_filter AND ($run_filter = '' OR s.run_id = $run_filter) AND ($step_filter = '' OR s.step_id = $step_filter)".scalar<i64>()?
+    }
+}
+
+/// Compute global or filtered usage totals including loop iterations and fuel counter.
+pub fn usage_totals_with_fuel(
+    run_filter: str,
+    wf_filter: str,
+    step_filter: str,
+) -> GlobalUsageTotals needs { sql.Db } fails { sql.Error } {
+    let base = sql"SELECT coalesce(sum(tokens), 0) AS tokens, coalesce(sum(cost), 0.0) AS cost, coalesce(sum(bytes), 0) AS bytes, coalesce(sum(calls), 0) AS calls FROM usage_ledger WHERE ($run_filter = '' OR run_id = $run_filter) AND ($wf_filter = '' OR workflow_name = $wf_filter) AND ($step_filter = '' OR step_id = $step_filter)".query_one<UsageTotals>()?
+    let iters = sum_iterations(run_filter, wf_filter, step_filter)?
+    GlobalUsageTotals {
+        tokens: base.tokens,
+        cost: base.cost,
+        bytes: base.bytes,
+        calls: base.calls,
+        iterations: iters,
+        fuel: base.calls + iters,
+    }
+}
+
+priv fn lookup_iter_wf(rows: Vec<IterCountWfRow>, wf: str) -> i64 {
+    for r in rows {
+        if r.workflow_name == wf { return r.iterations }
+    }
+    0
+}
+
+priv fn lookup_iter_run(rows: Vec<IterCountRunRow>, rid: str) -> i64 {
+    for r in rows {
+        if r.run_id == rid { return r.iterations }
+    }
+    0
+}
+
+priv fn lookup_iter_step(rows: Vec<IterCountStepRow>, rid: str, sid: str) -> i64 {
+    for r in rows {
+        if r.run_id == rid && r.step_id == sid { return r.iterations }
+    }
+    0
+}
+
+/// Grouped usage rollup by `workflow_name`.
+pub fn usage_by_workflow(
+    run_filter: str,
+    wf_filter: str,
+    step_filter: str,
+) -> Vec<WorkflowUsageRow> needs { sql.Db } fails { sql.Error } {
+    let sql_rows = sql"SELECT workflow_name, coalesce(sum(tokens), 0) AS tokens, coalesce(sum(cost), 0.0) AS cost, coalesce(sum(bytes), 0) AS bytes, coalesce(sum(calls), 0) AS calls FROM usage_ledger WHERE ($run_filter = '' OR run_id = $run_filter) AND ($wf_filter = '' OR workflow_name = $wf_filter) AND ($step_filter = '' OR step_id = $step_filter) GROUP BY workflow_name ORDER BY workflow_name ASC".query_as<WfUsageSqlRow>()?
+    let iter_rows = sql"SELECT r.workflow_name AS workflow_name, coalesce(sum(s.iteration), 0) AS iterations FROM step_states s JOIN runs r ON r.id = s.run_id WHERE ($run_filter = '' OR s.run_id = $run_filter) AND ($wf_filter = '' OR r.workflow_name = $wf_filter) AND ($step_filter = '' OR s.step_id = $step_filter) GROUP BY r.workflow_name".query_as<IterCountWfRow>()?
+    let out: Vec<WorkflowUsageRow> = []
+    for r in sql_rows {
+        let iters = lookup_iter_wf(iter_rows, r.workflow_name)
+        out.push(WorkflowUsageRow {
+            workflow_name: r.workflow_name.clone(),
+            tokens: r.tokens,
+            cost: r.cost,
+            bytes: r.bytes,
+            calls: r.calls,
+            iterations: iters,
+            fuel: r.calls + iters,
+        })
+    }
+    move out
+}
+
+/// Grouped usage rollup by `run_id`, joined with persisted effective run quotas.
+pub fn usage_by_run(
+    run_filter: str,
+    wf_filter: str,
+    step_filter: str,
+) -> Vec<RunUsageRow> needs { sql.Db } fails { sql.Error } {
+    let sql_rows = sql"SELECT u.run_id AS run_id, coalesce(max(u.workflow_name), '') AS workflow_name, coalesce(sum(u.tokens), 0) AS tokens, coalesce(sum(u.cost), 0.0) AS cost, coalesce(sum(u.bytes), 0) AS bytes, coalesce(sum(u.calls), 0) AS calls, coalesce(max(r.quota_tokens), 0) AS quota_tokens, coalesce(max(r.quota_cost), 0.0) AS quota_cost, coalesce(max(r.quota_calls), 0) AS quota_calls, coalesce(max(r.quota_bytes), 0) AS quota_bytes FROM usage_ledger u LEFT JOIN runs r ON r.id = u.run_id WHERE ($run_filter = '' OR u.run_id = $run_filter) AND ($wf_filter = '' OR u.workflow_name = $wf_filter) AND ($step_filter = '' OR u.step_id = $step_filter) GROUP BY u.run_id ORDER BY u.run_id DESC".query_as<RunUsageSqlRow>()?
+    let iter_rows = sql"SELECT run_id, coalesce(sum(iteration), 0) AS iterations FROM step_states WHERE ($run_filter = '' OR run_id = $run_filter) AND ($step_filter = '' OR step_id = $step_filter) GROUP BY run_id".query_as<IterCountRunRow>()?
+    let out: Vec<RunUsageRow> = []
+    for r in sql_rows {
+        let iters = lookup_iter_run(iter_rows, r.run_id)
+        out.push(RunUsageRow {
+            run_id: r.run_id.clone(),
+            workflow_name: r.workflow_name.clone(),
+            tokens: r.tokens,
+            cost: r.cost,
+            bytes: r.bytes,
+            calls: r.calls,
+            iterations: iters,
+            fuel: r.calls + iters,
+            quota_tokens: r.quota_tokens,
+            quota_cost: r.quota_cost,
+            quota_calls: r.quota_calls,
+            quota_bytes: r.quota_bytes,
+        })
+    }
+    move out
+}
+
+/// Grouped usage rollup by `(run_id, step_id)`.
+pub fn usage_by_step(
+    run_filter: str,
+    wf_filter: str,
+    step_filter: str,
+) -> Vec<StepUsageRow> needs { sql.Db } fails { sql.Error } {
+    let sql_rows = sql"SELECT run_id, coalesce(max(workflow_name), '') AS workflow_name, step_id, coalesce(sum(tokens), 0) AS tokens, coalesce(sum(cost), 0.0) AS cost, coalesce(sum(bytes), 0) AS bytes, coalesce(sum(calls), 0) AS calls FROM usage_ledger WHERE ($run_filter = '' OR run_id = $run_filter) AND ($wf_filter = '' OR workflow_name = $wf_filter) AND ($step_filter = '' OR step_id = $step_filter) GROUP BY run_id, step_id ORDER BY run_id DESC, step_id ASC".query_as<StepUsageSqlRow>()?
+    let iter_rows = sql"SELECT run_id, step_id, coalesce(sum(iteration), 0) AS iterations FROM step_states WHERE ($run_filter = '' OR run_id = $run_filter) AND ($step_filter = '' OR step_id = $step_filter) GROUP BY run_id, step_id".query_as<IterCountStepRow>()?
+    let out: Vec<StepUsageRow> = []
+    for r in sql_rows {
+        let iters = lookup_iter_step(iter_rows, r.run_id, r.step_id)
+        out.push(StepUsageRow {
+            run_id: r.run_id.clone(),
+            workflow_name: r.workflow_name.clone(),
+            step_id: r.step_id.clone(),
+            tokens: r.tokens,
+            cost: r.cost,
+            bytes: r.bytes,
+            calls: r.calls,
+            iterations: iters,
+            fuel: r.calls + iters,
+        })
+    }
+    move out
+}
+
+/// Grouped usage rollup by `(run_id, step_id, iteration)`.
+pub fn usage_by_iteration(
+    run_filter: str,
+    wf_filter: str,
+    step_filter: str,
+) -> Vec<IterationUsageRow> needs { sql.Db } fails { sql.Error } {
+    let sql_rows = sql"SELECT run_id, coalesce(max(workflow_name), '') AS workflow_name, step_id, iteration, coalesce(sum(tokens), 0) AS tokens, coalesce(sum(cost), 0.0) AS cost, coalesce(sum(bytes), 0) AS bytes, coalesce(sum(calls), 0) AS calls FROM usage_ledger WHERE ($run_filter = '' OR run_id = $run_filter) AND ($wf_filter = '' OR workflow_name = $wf_filter) AND ($step_filter = '' OR step_id = $step_filter) GROUP BY run_id, step_id, iteration ORDER BY run_id DESC, step_id ASC, iteration ASC".query_as<IterUsageSqlRow>()?
+    let out: Vec<IterationUsageRow> = []
+    for r in sql_rows {
+        let iter_fuel: i64 = if r.iteration > 0 { 1 } else { 0 }
+        out.push(IterationUsageRow {
+            run_id: r.run_id.clone(),
+            workflow_name: r.workflow_name.clone(),
+            step_id: r.step_id.clone(),
+            iteration: r.iteration,
+            tokens: r.tokens,
+            cost: r.cost,
+            bytes: r.bytes,
+            calls: r.calls,
+            fuel: r.calls + iter_fuel,
+        })
+    }
+    move out
+}
+
+/// List recent `budget.warn`, `budget.force_stop`, and `quota.exceeded` events from unified `events`.
+pub fn list_budget_warnings(
+    run_filter: str,
+    wf_filter: str,
+    step_filter: str,
+    limit: i64 = 50,
+) -> Vec<dagblood.store.EventRow> needs { sql.Db } fails { sql.Error } {
+    let lim = if limit <= 0 || limit > 200 { 50 } else { limit }
+    if wf_filter.is_empty() {
+        sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE event_type IN (${"budget.warn"}, ${"budget.force_stop"}, ${"quota.exceeded"}) AND ($run_filter = '' OR run_id = $run_filter) AND ($step_filter = '' OR step_id = $step_filter) ORDER BY seq DESC LIMIT $lim".query_as<dagblood.store.EventRow>()?
+    } else {
+        sql"SELECT e.seq AS seq, e.run_id AS run_id, e.step_id AS step_id, e.event_type AS event_type, e.attempt AS attempt, e.iteration AS iteration, e.payload_json AS payload_json, e.trace_parent AS trace_parent, e.created_at_ms AS created_at_ms FROM events e JOIN runs r ON r.id = e.run_id WHERE r.workflow_name = $wf_filter AND e.event_type IN (${"budget.warn"}, ${"budget.force_stop"}, ${"quota.exceeded"}) AND ($run_filter = '' OR e.run_id = $run_filter) AND ($step_filter = '' OR e.step_id = $step_filter) ORDER BY e.seq DESC LIMIT $lim".query_as<dagblood.store.EventRow>()?
+    }
+}
+
+/// Serialize `UsageTotals` as JSON.
+pub fn totals_to_json(t: UsageTotals) -> str {
+    "{\"tokens\":${t.tokens},\"cost\":${t.cost},\"bytes\":${t.bytes},\"calls\":${t.calls}}"
+}
+
+/// Serialize `QuotaLimits` as JSON.
+pub fn quotas_to_json(q: QuotaLimits) -> str {
+    "{\"tokens\":${q.tokens},\"cost\":${q.cost},\"calls\":${q.calls},\"bytes\":${q.bytes}}"
+}
+
+/// Serialize the complete attributed `/usage` report JSON with optional filters.
+pub fn usage_report_json(
+    run_filter: str,
+    wf_filter: str,
+    step_filter: str,
+    warning_limit: i64 = 50,
+) -> str needs { sql.Db } fails { sql.Error } {
+    let totals = usage_totals_with_fuel(run_filter, wf_filter, step_filter)?
+    let by_wf = usage_by_workflow(run_filter, wf_filter, step_filter)?
+    let by_run = usage_by_run(run_filter, wf_filter, step_filter)?
+    let by_step = usage_by_step(run_filter, wf_filter, step_filter)?
+    let by_iter = usage_by_iteration(run_filter, wf_filter, step_filter)?
+    let warnings = list_budget_warnings(run_filter, wf_filter, step_filter, warning_limit)?
+
+    let wf_items: Vec<str> = []
+    for w in by_wf {
+        wf_items.push("{\"workflow_name\":${dagblood.json.quote(w.workflow_name)},\"tokens\":${w.tokens},\"cost\":${w.cost},\"bytes\":${w.bytes},\"calls\":${w.calls},\"iterations\":${w.iterations},\"fuel\":${w.fuel}}")
+    }
+    let run_items: Vec<str> = []
+    for r in by_run {
+        run_items.push("{\"run_id\":${dagblood.json.quote(r.run_id)},\"workflow_name\":${dagblood.json.quote(r.workflow_name)},\"tokens\":${r.tokens},\"cost\":${r.cost},\"bytes\":${r.bytes},\"calls\":${r.calls},\"iterations\":${r.iterations},\"fuel\":${r.fuel},\"quotas\":{\"tokens\":${r.quota_tokens},\"cost\":${r.quota_cost},\"calls\":${r.quota_calls},\"bytes\":${r.quota_bytes}}}")
+    }
+    let step_items: Vec<str> = []
+    for s in by_step {
+        step_items.push("{\"run_id\":${dagblood.json.quote(s.run_id)},\"workflow_name\":${dagblood.json.quote(s.workflow_name)},\"step_id\":${dagblood.json.quote(s.step_id)},\"tokens\":${s.tokens},\"cost\":${s.cost},\"bytes\":${s.bytes},\"calls\":${s.calls},\"iterations\":${s.iterations},\"fuel\":${s.fuel}}")
+    }
+    let iter_items: Vec<str> = []
+    for it in by_iter {
+        iter_items.push("{\"run_id\":${dagblood.json.quote(it.run_id)},\"workflow_name\":${dagblood.json.quote(it.workflow_name)},\"step_id\":${dagblood.json.quote(it.step_id)},\"iteration\":${it.iteration},\"tokens\":${it.tokens},\"cost\":${it.cost},\"bytes\":${it.bytes},\"calls\":${it.calls},\"fuel\":${it.fuel}}")
+    }
+    let warn_items: Vec<str> = []
+    for ev in warnings {
+        let pl = if ev.payload_json.is_empty() { "null" } else { ev.payload_json }
+        warn_items.push("{\"seq\":${ev.seq},\"run_id\":${dagblood.json.quote(ev.run_id)},\"step_id\":${dagblood.json.quote(ev.step_id)},\"event_type\":${dagblood.json.quote(ev.event_type)},\"iteration\":${ev.iteration},\"payload\":$pl,\"created_at_ms\":${ev.created_at_ms}}")
+    }
+    "{\"totals\":{\"tokens\":${totals.tokens},\"cost\":${totals.cost},\"bytes\":${totals.bytes},\"calls\":${totals.calls},\"iterations\":${totals.iterations},\"fuel\":${totals.fuel}},\"filters\":{\"run_id\":${dagblood.json.quote(run_filter)},\"workflow\":${dagblood.json.quote(wf_filter)},\"step_id\":${dagblood.json.quote(step_filter)}},\"by_workflow\":${dagblood.json.raw_array_json(wf_items)},\"by_run\":${dagblood.json.raw_array_json(run_items)},\"by_step\":${dagblood.json.raw_array_json(step_items)},\"by_iteration\":${dagblood.json.raw_array_json(iter_items)},\"budget_warnings\":${dagblood.json.raw_array_json(warn_items)}}"
+}

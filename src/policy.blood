@@ -1,0 +1,874 @@
+namespace dagblood.policy
+
+/// Declarative policy middleware specification attached at env, workflow, or tool level.
+pub struct MiddlewareSpec {
+    pub name: str,
+    pub config_json: str = "{}",
+    pub secret_scopes: Vec<str> = [],
+}
+
+pub fn MiddlewareSpec.dup(m: MiddlewareSpec) -> MiddlewareSpec {
+    let scopes: Vec<str> = []
+    for s in m.secret_scopes {
+        scopes.push(s.clone())
+    }
+    MiddlewareSpec {
+        name: m.name.clone(),
+        config_json: m.config_json.clone(),
+        secret_scopes: move scopes,
+    }
+}
+
+pub fn MiddlewareSpec.to_json(m: MiddlewareSpec) -> str {
+    "{\"name\":${dagblood.json.quote(m.name)},\"config\":${m.config_json},\"secret_scopes\":${dagblood.json.str_array_json(m.secret_scopes)}}"
+}
+
+/// Execution context passed into the fixed `env -> workflow -> tool` middleware chain.
+pub struct PolicyContext {
+    pub run_id: str = "",
+    pub step_id: str = "",
+    pub iteration: i64 = 0,
+    pub seq: i64 = 0,
+    pub workflow_name: str = "",
+    pub actor: str = "",
+    pub recipient: str = "",
+    pub owner: str = "",
+    pub env: str = "",
+    pub payload_json: str = "{}",
+    pub workflow_grants: Option<Vec<str>> = .None,
+    pub step_grants: Option<Vec<str>> = .None,
+    pub worker_grants: Option<Vec<str>> = .None,
+    pub env_middleware_json: str = "",
+    pub workflow_middleware_json: str = "[]",
+    pub tool_middleware_json: str = "[]",
+    pub is_tool_call: bool = false,
+}
+
+/// Result of running the full `env -> workflow -> tool` policy middleware chain.
+pub struct PolicyOutcome {
+    pub payload_json: str,
+    pub executed_stages: Vec<str>,
+    pub replayed_count: i64,
+}
+
+/// Public view of a policy approval row with `approval_token` strictly scrubbed.
+pub struct PolicyApprovalView {
+    pub id: str,
+    pub status: str,
+    pub stage: str,
+    pub middleware: str,
+    pub reason: str,
+    pub resolved_by: str,
+    pub created_at_ms: i64,
+    pub resolved_at_ms: i64,
+    pub run_id: str,
+    pub step_id: str,
+    pub iteration: i64,
+    pub seq: i64,
+}
+
+/// Result of resolving a pending policy approval via single-use CAS.
+pub struct ResolvePolicyApprovalResult {
+    pub approval: PolicyApprovalView,
+    pub approved: bool,
+}
+
+/// Supported built-in policy middleware names.
+pub fn is_valid_middleware_name(name: str) -> bool {
+    match name {
+        "approval" | "redaction" | "rate_limit" | "path_policy" | "budget" => true
+        _ => false
+    }
+}
+
+priv fn has_null_byte(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    for b in raw.view_of() {
+        if b == 0 { return true }
+    }
+    false
+}
+
+priv fn is_scope_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '/'
+}
+
+/// Validate a secret scope pattern (`[a-zA-Z0-9._/-]` with optional trailing `*`, no `..`).
+pub fn validate_secret_scope(scope: str) -> Result<(), str> {
+    if scope.is_empty() {
+        return .Err("secret_scope must not be empty")
+    }
+    if scope.len() > 128 {
+        return .Err("secret_scope must be at most 128 bytes")
+    }
+    if scope.contains("..") {
+        return .Err("secret_scope must not contain '..'")
+    }
+    if scope == "*" {
+        return .Ok(())
+    }
+    let trimmed = if scope.ends_with("*") {
+        let base = scope[0..scope.len() - 1]
+        if base.contains("*") {
+            return .Err("secret_scope wildcard '*' is only allowed as a trailing suffix")
+        }
+        if base.is_empty() || base.starts_with("/") || base.contains("//") {
+            return .Err("secret_scope prefix is malformed")
+        }
+        let raw_b = std.bytes.of_str(base)
+        for ch in raw_b.view_of() {
+            if !is_scope_char(ch) {
+                return .Err("secret_scope contains invalid character")
+            }
+        }
+        return .Ok(())
+    } else {
+        scope
+    }
+    if trimmed.contains("*") {
+        return .Err("secret_scope wildcard '*' is only allowed as a trailing suffix")
+    }
+    dagblood.secrets.validate_secret_name(trimmed)
+}
+
+priv fn validate_str_array_field(cfg: dagblood.json.JsonVal, key: str) -> Result<(), str> {
+    match cfg.get(key) {
+        .None | .Some(.Null) => .Ok(())
+        .Some(.Arr(items)) => {
+            for item in items {
+                match item {
+                    .Str(s) => {
+                        if has_null_byte(s) {
+                            return .Err("config.$key entries must not contain null bytes")
+                        }
+                    }
+                    _ => return .Err("config.$key must be an array of strings"),
+                }
+            }
+            .Ok(())
+        }
+        .Some(_) => .Err("config.$key must be an array of strings"),
+    }
+}
+
+priv fn validate_optional_pos_int(cfg: dagblood.json.JsonVal, key: str) -> Result<(), str> {
+    match cfg.get(key) {
+        .None | .Some(.Null) => .Ok(())
+        .Some(.Int(n)) if n > 0 => .Ok(())
+        .Some(.Int(_)) => .Err("config.$key must be a positive integer"),
+        .Some(_) => .Err("config.$key must be a positive integer"),
+    }
+}
+
+priv fn validate_optional_nonneg_int(cfg: dagblood.json.JsonVal, key: str) -> Result<(), str> {
+    match cfg.get(key) {
+        .None | .Some(.Null) => .Ok(())
+        .Some(.Int(n)) if n >= 0 => .Ok(())
+        .Some(.Int(_)) => .Err("config.$key must be a non-negative integer"),
+        .Some(_) => .Err("config.$key must be a non-negative integer"),
+    }
+}
+
+priv fn validate_optional_nonneg_num(cfg: dagblood.json.JsonVal, key: str) -> Result<(), str> {
+    match cfg.get(key) {
+        .None | .Some(.Null) => .Ok(())
+        .Some(.Int(n)) if n >= 0 => .Ok(())
+        .Some(.Num(f)) if f >= 0.0 && f == f => .Ok(())
+        .Some(_) => .Err("config.$key must be a non-negative number"),
+    }
+}
+
+priv fn validate_optional_str(cfg: dagblood.json.JsonVal, key: str) -> Result<(), str> {
+    match cfg.get(key) {
+        .None | .Some(.Null) => .Ok(())
+        .Some(.Str(s)) => {
+            if has_null_byte(s) {
+                .Err("config.$key must not contain null bytes")
+            } else {
+                .Ok(())
+            }
+        }
+        .Some(_) => .Err("config.$key must be a string"),
+    }
+}
+
+priv fn validate_optional_bool(cfg: dagblood.json.JsonVal, key: str) -> Result<(), str> {
+    match cfg.get(key) {
+        .None | .Some(.Null) | .Some(.Bool(_)) => .Ok(())
+        .Some(_) => .Err("config.$key must be a boolean"),
+    }
+}
+
+priv fn validate_middleware_config(name: str, cfg: dagblood.json.JsonVal) -> Result<(), str> {
+    if !(cfg is .Obj(_)) {
+        return .Err("middleware '$name' config must be a JSON object")
+    }
+    match name {
+        "approval" => {
+            validate_optional_str(cfg, "reason")?
+            validate_optional_str(cfg, "subject")?
+            validate_optional_nonneg_int(cfg, "timeout_ms")?
+            validate_optional_str(cfg, "secret_op")
+        }
+        "redaction" => {
+            validate_optional_bool(cfg, "enabled")?
+            validate_str_array_field(cfg, "fields")?
+            validate_optional_str(cfg, "secret_op")
+        }
+        "rate_limit" => {
+            validate_optional_pos_int(cfg, "limit")?
+            validate_optional_pos_int(cfg, "per_minute")?
+            validate_optional_pos_int(cfg, "window_ms")?
+            validate_optional_pos_int(cfg, "period_ms")?
+            validate_optional_pos_int(cfg, "units")?
+            validate_optional_str(cfg, "key")?
+            validate_optional_str(cfg, "secret_op")
+        }
+        "path_policy" => {
+            validate_optional_str(cfg, "root")?
+            validate_optional_str(cfg, "root_dir")?
+            validate_str_array_field(cfg, "allowed_prefixes")?
+            validate_str_array_field(cfg, "denied_prefixes")?
+            validate_str_array_field(cfg, "allowed_extensions")?
+            validate_str_array_field(cfg, "denied_extensions")?
+            validate_optional_str(cfg, "secret_op")
+        }
+        "budget" => {
+            validate_optional_nonneg_int(cfg, "max_tokens")?
+            validate_optional_nonneg_num(cfg, "max_cost")?
+            validate_optional_nonneg_int(cfg, "max_bytes")?
+            validate_optional_nonneg_int(cfg, "max_calls")?
+            validate_optional_str(cfg, "secret_op")
+        }
+        _ => .Err("unknown middleware '$name'"),
+    }
+}
+
+priv fn parse_secret_scopes(item: dagblood.json.JsonVal) -> Result<Vec<str>, str> {
+    match item.get("secret_scopes") {
+        .None | .Some(.Null) => .Ok([])
+        .Some(.Arr(arr)) => {
+            let out: Vec<str> = []
+            for entry in arr {
+                match entry {
+                    .Str(s) => {
+                        validate_secret_scope(s)?
+                        out.push(s.clone())
+                    }
+                    _ => return .Err("secret_scopes elements must be strings"),
+                }
+            }
+            .Ok(move out)
+        }
+        .Some(_) => .Err("secret_scopes must be a JSON array of strings"),
+    }
+}
+
+/// Strictly parse and validate a single `MiddlewareSpec` JSON object.
+pub fn parse_middleware_entry(item: dagblood.json.JsonVal) -> Result<MiddlewareSpec, str> {
+    if !(item is .Obj(_)) {
+        return .Err("each middleware entry must be a JSON object")
+    }
+    let name = match item.get("name") {
+        .Some(.Str(s)) => s.trim().clone()
+        _ => return .Err("middleware entry requires string field 'name'"),
+    }
+    if !is_valid_middleware_name(name) {
+        return .Err("unknown middleware '$name' (allowed: approval, redaction, rate_limit, path_policy, budget)")
+    }
+    let cfg_val = match item.get("config") {
+        .None | .Some(.Null) => dagblood.json.JsonVal.Obj([])
+        .Some(v) => v
+    }
+    validate_middleware_config(name, cfg_val)?
+    let scopes = parse_secret_scopes(item)?
+    .Ok(MiddlewareSpec {
+        name,
+        config_json: cfg_val.to_json(),
+        secret_scopes: move scopes,
+    })
+}
+
+/// Parse and strictly validate a declarative middleware JSON array.
+pub fn parse_middleware_list(raw: str) -> Result<Vec<MiddlewareSpec>, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Ok([])
+    }
+    let val = try { dagblood.json.parse(trimmed)? } catch {
+        dagblood.json.JsonError { message } => return .Err("malformed middleware JSON: $message")
+    }
+    let .Arr(items) = val else {
+        return .Err("middleware must be a JSON array")
+    }
+    let out: Vec<MiddlewareSpec> = []
+    for item in items {
+        out.push(parse_middleware_entry(item)?)
+    }
+    .Ok(move out)
+}
+
+/// Serialize a `Vec<MiddlewareSpec>` to canonical JSON.
+pub fn middleware_list_to_json(specs: Vec<MiddlewareSpec>) -> str {
+    let items: Vec<str> = []
+    for sp in specs {
+        items.push(sp.to_json())
+    }
+    dagblood.json.raw_array_json(items)
+}
+
+/// Validate middleware JSON and return canonical normalized JSON string.
+pub fn validate_middleware_json(raw: str) -> Result<str, str> {
+    let specs = parse_middleware_list(raw)?
+    .Ok(middleware_list_to_json(specs))
+}
+
+/// Fail-fast validator for the `DAGBLOOD_MIDDLEWARE` environment variable.
+/// Empty or unset normalizes to `"[]"`.
+pub fn parse_and_validate_env_middleware(raw: str) -> Result<str, str> {
+    validate_middleware_json(raw)
+}
+
+/// Read the active env-level middleware JSON stored in `app_settings`.
+pub fn active_env_middleware_json() -> str needs { sql.Db } fails { sql.Error } {
+    let raw = dagblood.store.app_setting_get("dagblood_middleware", "[]")?
+    if raw.trim().is_empty() { "[]" } else { raw }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let cur = s.clone()
+    while cur.len() > 1 && cur.ends_with("/") {
+        cur = cur[0..cur.len() - 1].clone()
+    }
+    cur
+}
+
+priv fn join_segments(segs: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..segs.len() {
+        if i > 0 { b.push_byte('/') }
+        b.push_str(segs[i])
+    }
+    b.finish()
+}
+
+priv fn split_clean_root(root_dir: str) -> Result<(bool, Vec<str>), dagblood.errors.EngineError> {
+    if root_dir.trim().is_empty() || has_null_byte(root_dir) || root_dir.contains("\\") {
+        return .Err(dagblood.errors.EngineError.bad_request("invalid root directory for path_policy"))
+    }
+    let is_abs = root_dir.starts_with("/")
+    let parts = root_dir.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            return .Err(dagblood.errors.EngineError.forbidden("path_policy root must not contain '..'"))
+        }
+        segs.push(p.clone())
+    }
+    .Ok((is_abs, move segs))
+}
+
+/// Reusable path containment verifier (shared with T9 per-run workspaces).
+/// Rejects null bytes, backslashes, absolute paths, `..` traversal, and escapes outside `root_dir`.
+pub fn validate_path_containment(
+    root_dir: str,
+    rel_path: str,
+) -> Result<str, dagblood.errors.EngineError> {
+    if has_null_byte(rel_path) {
+        return .Err(dagblood.errors.EngineError.forbidden("path_policy denied null byte in path"))
+    }
+    if rel_path.contains("\\") {
+        return .Err(dagblood.errors.EngineError.forbidden("path_policy denied backslash in path"))
+    }
+    let trimmed = rel_path.trim()
+    if trimmed.is_empty() {
+        return .Err(dagblood.errors.EngineError.bad_request("path_policy path must not be empty"))
+    }
+    if trimmed.starts_with("/") {
+        return .Err(dagblood.errors.EngineError.forbidden("path_policy denied absolute path escape"))
+    }
+    let (is_abs, root_segs) = match split_clean_root(root_dir) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let rel_segs: Vec<str> = []
+    for seg in trimmed.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            return .Err(dagblood.errors.EngineError.forbidden("path_policy denied '..' traversal"))
+        }
+        rel_segs.push(seg.clone())
+    }
+    let root_norm = if is_abs { "/${join_segments(root_segs)}" } else { join_segments(root_segs) }
+    let root_base = if root_norm.is_empty() { "." } else { trim_trailing_slashes(root_norm) }
+    let rel_norm = join_segments(rel_segs)
+    if rel_norm.is_empty() {
+        return .Ok(root_base)
+    }
+    let joined = if root_base == "/" { "/$rel_norm" } else { "$root_base/$rel_norm" }
+    let expected_prefix = if root_base == "/" { "/" } else { "$root_base/" }
+    if !joined.starts_with(expected_prefix) {
+        return .Err(dagblood.errors.EngineError.forbidden("path_policy escape outside root directory"))
+    }
+    .Ok(joined)
+}
+
+priv fn str_vec_from_cfg(cfg: dagblood.json.JsonVal, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if cfg.get(key) is .Some(.Arr(items)) {
+        for item in items {
+            if item is .Str(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    move out
+}
+
+priv fn extract_candidate_path(payload_json: str) -> Option<str> {
+    let parsed = try { dagblood.json.parse(payload_json)? } catch { _ => return .None }
+    let keys = ["path", "file_path", "rel_path", "target_path"]
+    for k in keys {
+        if parsed.get_str(k) is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn check_path_rules(cfg: dagblood.json.JsonVal, rel_path: str) -> Result<(), dagblood.errors.EngineError> {
+    let root = cfg.str_or("root_dir", cfg.str_or("root", "."))
+    let _ = match validate_path_containment(root, rel_path) {
+        .Ok(resolved) => resolved
+        .Err(e) => return .Err(e)
+    }
+    let denied_prefixes = str_vec_from_cfg(cfg, "denied_prefixes")
+    for dp in denied_prefixes {
+        if !dp.is_empty() && rel_path.starts_with(dp) {
+            return .Err(dagblood.errors.EngineError.forbidden("path_policy denied prefix '$dp'"))
+        }
+    }
+    let allowed_prefixes = str_vec_from_cfg(cfg, "allowed_prefixes")
+    if !allowed_prefixes.is_empty() {
+        let matched = false
+        for ap in allowed_prefixes {
+            if rel_path.starts_with(ap) { matched = true }
+        }
+        if !matched {
+            return .Err(dagblood.errors.EngineError.forbidden("path_policy path does not match allowed_prefixes"))
+        }
+    }
+    let denied_exts = str_vec_from_cfg(cfg, "denied_extensions")
+    for de in denied_exts {
+        if !de.is_empty() && rel_path.ends_with(de) {
+            return .Err(dagblood.errors.EngineError.forbidden("path_policy denied extension '$de'"))
+        }
+    }
+    let allowed_exts = str_vec_from_cfg(cfg, "allowed_extensions")
+    if !allowed_exts.is_empty() {
+        let matched = false
+        for ae in allowed_exts {
+            if rel_path.ends_with(ae) { matched = true }
+        }
+        if !matched {
+            return .Err(dagblood.errors.EngineError.forbidden("path_policy path does not match allowed_extensions"))
+        }
+    }
+    .Ok(())
+}
+
+/// Evaluate `path_policy` middleware configuration against any path field inside `payload_json`.
+pub fn check_path_policy_config(
+    cfg_json: str,
+    payload_json: str,
+) -> Result<(), dagblood.errors.EngineError> {
+    let .Some(rel_path) = extract_candidate_path(payload_json) else {
+        return .Ok(())
+    }
+    let cfg = try { dagblood.json.parse(cfg_json)? } catch {
+        _ => return .Err(dagblood.errors.EngineError.bad_request("malformed path_policy config"))
+    }
+    check_path_rules(cfg, rel_path)
+}
+
+priv fn view_from_row(r: dagblood.store.PolicyApprovalRow) -> PolicyApprovalView {
+    PolicyApprovalView {
+        id: r.id.clone(),
+        status: r.status.clone(),
+        run_id: r.run_id.clone(),
+        step_id: r.step_id.clone(),
+        iteration: r.iteration,
+        seq: r.seq,
+        stage: r.stage.clone(),
+        middleware: r.middleware.clone(),
+        reason: r.reason.clone(),
+        resolved_by: r.resolved_by.clone(),
+        created_at_ms: r.created_at_ms,
+        resolved_at_ms: r.resolved_at_ms,
+    }
+}
+
+/// Serialize a scrubbed `PolicyApprovalView` to JSON (never contains `approval_token`).
+pub fn approval_view_to_json(a: PolicyApprovalView) -> str {
+    "{\"id\":${dagblood.json.quote(a.id)},\"status\":${dagblood.json.quote(a.status)},\"run_id\":${dagblood.json.quote(a.run_id)},\"step_id\":${dagblood.json.quote(a.step_id)},\"iteration\":${a.iteration},\"seq\":${a.seq},\"stage\":${dagblood.json.quote(a.stage)},\"middleware\":${dagblood.json.quote(a.middleware)},\"reason\":${dagblood.json.quote(a.reason)},\"resolved_by\":${dagblood.json.quote(a.resolved_by)},\"created_at_ms\":${a.created_at_ms},\"resolved_at_ms\":${a.resolved_at_ms}}"
+}
+
+/// List policy approvals (pending-only or all), strictly scrubbing `approval_token`.
+pub fn list_policy_approvals(
+    pending_only: bool = false,
+    limit: i64 = 100,
+) -> Vec<PolicyApprovalView> needs { sql.Db } fails { sql.Error } {
+    let lim = if limit <= 0 || limit > 500 { 100 } else { limit }
+    let rows = if pending_only {
+        sql"SELECT id, approval_token, status, run_id, step_id, iteration, seq, stage, middleware, reason, resolved_by, created_at_ms, resolved_at_ms FROM policy_approvals WHERE status = ${"pending"} ORDER BY created_at_ms DESC LIMIT $lim".query_as<dagblood.store.PolicyApprovalRow>()?
+    } else {
+        sql"SELECT id, approval_token, status, run_id, step_id, iteration, seq, stage, middleware, reason, resolved_by, created_at_ms, resolved_at_ms FROM policy_approvals ORDER BY created_at_ms DESC LIMIT $lim".query_as<dagblood.store.PolicyApprovalRow>()?
+    }
+    let out: Vec<PolicyApprovalView> = []
+    for r in rows {
+        out.push(view_from_row(r))
+    }
+    move out
+}
+
+/// List recent policy middleware decision events from the unified `events` log.
+pub fn list_policy_decisions(
+    run_id: str = "",
+    limit: i64 = 100,
+) -> Vec<dagblood.store.EventRow> needs { sql.Db } fails { sql.Error } {
+    let lim = if limit <= 0 || limit > 500 { 100 } else { limit }
+    let rows = if run_id.is_empty() {
+        sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE event_type IN (${"policy.middleware.allow"}, ${"policy.middleware.deny"}, ${"policy.middleware.pending"}, ${"policy.middleware.approved"}, ${"policy.middleware.rejected"}, ${"policy.allow"}, ${"policy.deny"}) ORDER BY seq DESC LIMIT $lim".query_as<dagblood.store.EventRow>()?
+    } else {
+        sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE run_id = $run_id AND event_type IN (${"policy.middleware.allow"}, ${"policy.middleware.deny"}, ${"policy.middleware.pending"}, ${"policy.middleware.approved"}, ${"policy.middleware.rejected"}, ${"policy.allow"}, ${"policy.deny"}) ORDER BY seq DESC LIMIT $lim".query_as<dagblood.store.EventRow>()?
+    }
+    move rows
+}
+
+/// Resolve a pending policy approval using a single-use server-side CAS on `approval_token`.
+/// Updates `policy_replay_decisions` so subsequent replay sees `approved`/`rejected` without re-consuming the token.
+pub fn resolve_policy_approval(
+    approval_id: str,
+    approved: bool,
+    actor: str,
+    reason: str,
+    now_ms: i64,
+) -> Result<ResolvePolicyApprovalResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let row_opt = sql"SELECT id, approval_token, status, run_id, step_id, iteration, seq, stage, middleware, reason, resolved_by, created_at_ms, resolved_at_ms FROM policy_approvals WHERE id = $approval_id".query_opt<dagblood.store.PolicyApprovalRow>()?
+    let .Some(row) = row_opt else {
+        return .Err(dagblood.errors.EngineError.not_found("policy approval '$approval_id' not found"))
+    }
+    if row.status != "pending" {
+        return .Err(dagblood.errors.EngineError.conflict("policy approval '$approval_id' already resolved (${row.status})"))
+    }
+    let next_status = if approved { "approved" } else { "rejected" }
+    let who = if actor.trim().is_empty() { "operator" } else { actor.trim().clone() }
+    let why = if reason.trim().is_empty() { row.reason.clone() } else { reason.trim().clone() }
+    let updated = sql"UPDATE policy_approvals SET status = $next_status, resolved_by = $who, reason = $why, resolved_at_ms = $now_ms WHERE id = $approval_id AND approval_token = ${row.approval_token} AND status = ${"pending"}".exec()?
+    if updated == 0 {
+        return .Err(dagblood.errors.EngineError.conflict("policy approval '$approval_id' was already resolved"))
+    }
+    if !row.run_id.is_empty() {
+        let _ = sql"UPDATE policy_replay_decisions SET decision = $next_status, reason = $why, approval_id = $approval_id WHERE run_id = ${row.run_id} AND step_id = ${row.step_id} AND iteration = ${row.iteration} AND seq = ${row.seq} AND stage = ${row.stage} AND middleware = ${row.middleware}".exec()?
+    }
+    let ev_type = if approved { "policy.middleware.approved" } else { "policy.middleware.rejected" }
+    let pol_ev = if approved { "policy.allow" } else { "policy.deny" }
+    let payload = "{\"approval_id\":${dagblood.json.quote(approval_id)},\"stage\":${dagblood.json.quote(row.stage)},\"middleware\":${dagblood.json.quote(row.middleware)},\"decision\":${dagblood.json.quote(next_status)},\"actor\":${dagblood.json.quote(who)},\"reason\":${dagblood.json.quote(why)}}"
+    dagblood.store.append_event(row.run_id, row.step_id, ev_type, 0, row.iteration, payload.clone(), now_ms)?
+    dagblood.store.append_event(row.run_id, row.step_id, pol_ev, 0, row.iteration, payload.clone(), now_ms)?
+    dagblood.store.record_audit(who, "policy.approval.resolve", "policy_approval", approval_id, payload, now_ms)?
+    let fresh = sql"SELECT id, approval_token, status, run_id, step_id, iteration, seq, stage, middleware, reason, resolved_by, created_at_ms, resolved_at_ms FROM policy_approvals WHERE id = $approval_id".query_one<dagblood.store.PolicyApprovalRow>()?
+    .Ok(ResolvePolicyApprovalResult { approval: view_from_row(fresh), approved })
+}
+
+priv fn emit_mw_event(
+    ctx: PolicyContext,
+    stage: str,
+    mw_name: str,
+    decision: str,
+    reason: str,
+    approval_id: str,
+    replayed: bool,
+    detail_json: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let ev_type = match decision {
+        "allow" | "approved" => "policy.middleware.allow"
+        "pending" => "policy.middleware.pending"
+        _ => "policy.middleware.deny"
+    }
+    let pol_type = if decision == "allow" || decision == "approved" { "policy.allow" } else { "policy.deny" }
+    let safe_detail = if detail_json.trim().is_empty() { "{}" } else { detail_json }
+    let payload = "{\"stage\":${dagblood.json.quote(stage)},\"middleware\":${dagblood.json.quote(mw_name)},\"decision\":${dagblood.json.quote(decision)},\"replayed\":$replayed,\"reason\":${dagblood.json.quote(reason)},\"approval_id\":${dagblood.json.quote(approval_id)},\"detail\":$safe_detail}"
+    dagblood.store.append_event(ctx.run_id, ctx.step_id, ev_type, 0, ctx.iteration, payload.clone(), now_ms)?
+    dagblood.store.append_event(ctx.run_id, ctx.step_id, pol_type, 0, ctx.iteration, payload, now_ms)?
+}
+
+priv fn record_replay_decision(
+    ctx: PolicyContext,
+    stage: str,
+    mw_name: str,
+    decision: str,
+    reason: str,
+    approval_id: str,
+    detail_json: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    if ctx.run_id.is_empty() {
+        return
+    }
+    let safe_detail = if detail_json.trim().is_empty() { "{}" } else { detail_json }
+    let _ = sql"INSERT OR IGNORE INTO policy_replay_decisions (run_id, step_id, iteration, seq, stage, middleware, decision, reason, approval_id, detail_json, created_at_ms) VALUES (${ctx.run_id}, ${ctx.step_id}, ${ctx.iteration}, ${ctx.seq}, $stage, $mw_name, $decision, $reason, $approval_id, $safe_detail, $now_ms)".exec()?
+}
+
+priv fn lookup_replay_decision(
+    ctx: PolicyContext,
+    stage: str,
+    mw_name: str,
+) -> Option<dagblood.store.PolicyReplayDecisionRow> needs { sql.Db } fails { sql.Error } {
+    if ctx.run_id.is_empty() {
+        return .None
+    }
+    sql"SELECT run_id, step_id, iteration, seq, stage, middleware, decision, reason, approval_id, detail_json, created_at_ms FROM policy_replay_decisions WHERE run_id = ${ctx.run_id} AND step_id = ${ctx.step_id} AND iteration = ${ctx.iteration} AND seq = ${ctx.seq} AND stage = $stage AND middleware = $mw_name".query_opt<dagblood.store.PolicyReplayDecisionRow>()?
+}
+
+priv fn enforce_secret_scopes(
+    ctx: PolicyContext,
+    spec: MiddlewareSpec,
+    now_ms: i64,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if spec.secret_scopes.is_empty() {
+        return .Ok(())
+    }
+    let cfg = try { dagblood.json.parse(spec.config_json)? } catch { _ => dagblood.json.JsonVal.Obj([]) }
+    let sec_op = cfg.str_or("secret_op", "read")
+    for scope in spec.secret_scopes {
+        if validate_secret_scope(scope) is .Err(msg) {
+            return .Err(dagblood.errors.EngineError.bad_request("invalid secret scope '$scope': $msg"))
+        }
+        let req = dagblood.authority.AuthRequest {
+            run_id: ctx.run_id.clone(),
+            step_id: ctx.step_id.clone(),
+            workflow_name: ctx.workflow_name.clone(),
+            actor: ctx.actor.clone(),
+            env: ctx.env.clone(),
+            resource_type: "secret",
+            owner: ctx.owner.clone(),
+            recipient: ctx.recipient.clone(),
+            operation: sec_op.clone(),
+            target: scope.clone(),
+            workflow_grants: ctx.workflow_grants.clone(),
+            step_grants: ctx.step_grants.clone(),
+            worker_grants: ctx.worker_grants.clone(),
+        }
+        match dagblood.authority.enforce(req, now_ms)? {
+            .Ok(_) => ()
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+priv fn apply_replayed_decision(
+    ctx: PolicyContext,
+    stage: str,
+    mw_name: str,
+    row: dagblood.store.PolicyReplayDecisionRow,
+    now_ms: i64,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    emit_mw_event(ctx, stage, mw_name, row.decision, row.reason, row.approval_id, true, row.detail_json, now_ms)?
+    match row.decision {
+        "allow" | "approved" => .Ok(())
+        "pending" => .Err(dagblood.errors.EngineError.approval_pending("policy approval pending: ${row.approval_id}")),
+        _ => .Err(dagblood.errors.EngineError.forbidden("replayed policy deny ($stage:$mw_name): ${row.reason}")),
+    }
+}
+
+priv fn run_approval_mw(
+    ctx: PolicyContext,
+    stage: str,
+    spec: MiddlewareSpec,
+    now_ms: i64,
+) -> Result<str, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let cfg = try { dagblood.json.parse(spec.config_json)? } catch { _ => dagblood.json.JsonVal.Obj([]) }
+    let reason = cfg.str_or("reason", cfg.str_or("subject", "approval required by $stage middleware"))
+    let aid = dagblood.store.gen_id("polapr")
+    let tok = dagblood.store.gen_secret_token()
+    let _ = sql"INSERT INTO policy_approvals (id, approval_token, status, run_id, step_id, iteration, seq, stage, middleware, reason, resolved_by, created_at_ms, resolved_at_ms) VALUES ($aid, $tok, ${"pending"}, ${ctx.run_id}, ${ctx.step_id}, ${ctx.iteration}, ${ctx.seq}, $stage, ${spec.name}, $reason, ${""}, $now_ms, 0)".exec()?
+    record_replay_decision(ctx, stage, spec.name, "pending", reason, aid.clone(), "{}", now_ms)?
+    emit_mw_event(ctx, stage, spec.name, "pending", reason, aid.clone(), false, "{}", now_ms)?
+    .Err(dagblood.errors.EngineError.approval_pending("policy approval pending: $aid ($reason)"))
+}
+
+priv fn run_rate_limit_mw(
+    ctx: PolicyContext,
+    stage: str,
+    spec: MiddlewareSpec,
+    now_ms: i64,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let cfg = try { dagblood.json.parse(spec.config_json)? } catch { _ => dagblood.json.JsonVal.Obj([]) }
+    let limit = cfg.i64_or("limit", cfg.i64_or("per_minute", 60))
+    let window_ms = cfg.i64_or("window_ms", cfg.i64_or("period_ms", 60_000))
+    let units = cfg.i64_or("units", 1)
+    let raw_key = cfg.str_or("key", "")
+    let key_part = if !raw_key.is_empty() {
+        raw_key
+    } else if !ctx.workflow_name.is_empty() {
+        ctx.workflow_name.clone()
+    } else if !ctx.run_id.is_empty() {
+        ctx.run_id.clone()
+    } else {
+        "global"
+    }
+    let bucket = "policy:$stage:$key_part"
+    if dagblood.store.rate_limit_allow(bucket, limit, window_ms, units, now_ms)? {
+        .Ok(())
+    } else {
+        .Err(dagblood.errors.EngineError.too_many_requests("policy rate limit exceeded for '$bucket' ($limit per ${window_ms}ms)"))
+    }
+}
+
+priv fn run_budget_mw(
+    ctx: PolicyContext,
+    spec: MiddlewareSpec,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let cfg = try { dagblood.json.parse(spec.config_json)? } catch { _ => dagblood.json.JsonVal.Obj([]) }
+    let max_tokens = cfg.i64_or("max_tokens", 0)
+    let max_cost = cfg.get_f64("max_cost") ?? 0.0
+    let max_bytes = cfg.i64_or("max_bytes", 0)
+    let max_calls = cfg.i64_or("max_calls", 0)
+    match dagblood.metering.check_budget(ctx.run_id, max_tokens, max_cost, max_bytes, max_calls)? {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn finish_unit_mw(
+    ctx: PolicyContext,
+    stage: str,
+    mw_name: str,
+    move result: Result<(), dagblood.errors.EngineError>,
+    ok_reason: str,
+    cur_payload: str,
+    now_ms: i64,
+) -> Result<(str, bool), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    match result {
+        .Ok(()) => {
+            record_replay_decision(ctx, stage, mw_name, "allow", ok_reason, "", "{}", now_ms)?
+            emit_mw_event(ctx, stage, mw_name, "allow", ok_reason, "", false, "{}", now_ms)?
+            .Ok((cur_payload.clone(), false))
+        }
+        .Err(e) => {
+            record_replay_decision(ctx, stage, mw_name, "deny", e.message, "", "{}", now_ms)?
+            emit_mw_event(ctx, stage, mw_name, "deny", e.message, "", false, "{}", now_ms)?
+            .Err(e)
+        }
+    }
+}
+
+priv fn execute_one_middleware(
+    ctx: PolicyContext,
+    stage: str,
+    spec: MiddlewareSpec,
+    cur_payload: str,
+    now_ms: i64,
+) -> Result<(str, bool), dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if lookup_replay_decision(ctx, stage, spec.name)? is .Some(replayed) {
+        match apply_replayed_decision(ctx, stage, spec.name, replayed, now_ms)? {
+            .Ok(()) => return .Ok((cur_payload.clone(), true)),
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    if enforce_secret_scopes(ctx, spec, now_ms)? is .Err(e) {
+        record_replay_decision(ctx, stage, spec.name, "deny", e.message, "", "{\"kind\":\"secret_scope\"}", now_ms)?
+        emit_mw_event(ctx, stage, spec.name, "deny", e.message, "", false, "{\"kind\":\"secret_scope\"}", now_ms)?
+        return .Err(e)
+    }
+
+    match spec.name {
+        "approval" => {
+            let _ = match run_approval_mw(ctx, stage, spec, now_ms)? {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            .Ok((cur_payload.clone(), false))
+        }
+        "redaction" => {
+            let redacted = dagblood.store.redact_text(cur_payload)?
+            record_replay_decision(ctx, stage, spec.name, "allow", "redacted", "", "{\"redacted\":true}", now_ms)?
+            emit_mw_event(ctx, stage, spec.name, "allow", "redacted", "", false, "{\"redacted\":true}", now_ms)?
+            .Ok((redacted, false))
+        }
+        "rate_limit" => finish_unit_mw(ctx, stage, spec.name, run_rate_limit_mw(ctx, stage, spec, now_ms)?, "within rate limit", cur_payload, now_ms)?,
+        "path_policy" => finish_unit_mw(ctx, stage, spec.name, check_path_policy_config(spec.config_json, cur_payload), "path allowed", cur_payload, now_ms)?,
+        "budget" => finish_unit_mw(ctx, stage, spec.name, run_budget_mw(ctx, spec)?, "within budget", cur_payload, now_ms)?,
+        other => .Err(dagblood.errors.EngineError.bad_request("unknown middleware '$other'")),
+    }
+}
+
+priv fn run_stage(
+    ctx: PolicyContext,
+    stage: str,
+    raw_json: str,
+    cur_payload: str,
+    mut executed: Vec<str>,
+    replayed_acc: i64,
+    now_ms: i64,
+) -> Result<(str, i64), dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let specs = match parse_middleware_list(raw_json) {
+        .Ok(xs) => xs
+        .Err(msg) => return .Err(dagblood.errors.EngineError.bad_request("$stage middleware invalid: $msg")),
+    }
+    let payload = cur_payload.clone()
+    let rep = replayed_acc
+    for sp in specs {
+        let (next_p, was_replayed) = match execute_one_middleware(ctx, stage, sp, payload, now_ms)? {
+            .Ok(pair) => pair
+            .Err(e) => return .Err(e),
+        }
+        payload = next_p
+        if was_replayed {
+            rep += 1
+        }
+        executed.push("$stage:${sp.name}")
+    }
+    .Ok((payload, rep))
+}
+
+/// Evaluate the declarative policy middleware chain in fixed host-enforced order:
+/// `env -> workflow -> tool`.
+pub fn evaluate_chain(
+    ctx: PolicyContext,
+    now_ms: i64,
+) -> Result<PolicyOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let env_json = if !ctx.env_middleware_json.trim().is_empty() {
+        ctx.env_middleware_json.clone()
+    } else {
+        active_env_middleware_json()?
+    }
+    let executed: Vec<str> = []
+    let (p1, r1) = match run_stage(ctx, "env", env_json, ctx.payload_json, mut executed, 0, now_ms)? {
+        .Ok(t) => t
+        .Err(e) => return .Err(e),
+    }
+    let (p2, r2) = match run_stage(ctx, "workflow", ctx.workflow_middleware_json, p1, mut executed, r1, now_ms)? {
+        .Ok(t) => t
+        .Err(e) => return .Err(e),
+    }
+    if ctx.is_tool_call {
+        let (p3, r3) = match run_stage(ctx, "tool", ctx.tool_middleware_json, p2, mut executed, r2, now_ms)? {
+            .Ok(t) => t
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(PolicyOutcome { payload_json: p3, executed_stages: move executed, replayed_count: r3 })
+    }
+    .Ok(PolicyOutcome { payload_json: p2, executed_stages: move executed, replayed_count: r2 })
+}

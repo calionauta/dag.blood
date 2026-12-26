@@ -206,14 +206,112 @@ pub struct SleepConfig {
 
 /// Config for `sub_workflow` steps.
 pub struct SubWorkflowConfig {
-    pub workflow: str,
+    pub workflow: str = "",
+    pub workflows: Vec<str> = [],
+    pub has_workflows: bool = false,
+    pub wait_mode: str = "",
     pub input_path: str = "",
+}
+
+pub fn SubWorkflowConfig.dup(c: SubWorkflowConfig) -> SubWorkflowConfig {
+    let wfs: Vec<str> = []
+    for w in c.workflows { wfs.push(w.clone()) }
+    SubWorkflowConfig {
+        workflow: c.workflow.clone(),
+        workflows: move wfs,
+        has_workflows: c.has_workflows,
+        wait_mode: c.wait_mode.clone(),
+        input_path: c.input_path.clone(),
+    }
+}
+
+pub fn SubWorkflowConfig.effective_wait_mode(c: SubWorkflowConfig) -> str {
+    if c.wait_mode == "any" { "any" } else { "all" }
+}
+
+pub fn SubWorkflowConfig.to_json(c: SubWorkflowConfig) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('{')
+    let wrote = false
+    if !c.workflow.is_empty() {
+        out.push_str("\"workflow\":")
+        out.push_str(dagblood.json.quote(c.workflow))
+        wrote = true
+    }
+    if !c.workflows.is_empty() || c.has_workflows {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"workflows\":")
+        out.push_str(dagblood.json.str_array_json(c.workflows))
+        wrote = true
+    }
+    if !c.wait_mode.is_empty() {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"wait_mode\":")
+        out.push_str(dagblood.json.quote(c.wait_mode))
+        wrote = true
+    }
+    if !c.input_path.is_empty() {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"input_path\":")
+        out.push_str(dagblood.json.quote(c.input_path))
+    }
+    out.push_byte('}')
+    out.finish()
 }
 
 /// Config for `wait_for_event` steps.
 pub struct WaitForEventConfig {
-    pub signal: str,
+    pub signal: str = "",
+    pub signals: Vec<str> = [],
+    pub has_signals: bool = false,
+    pub wait_mode: str = "",
     pub timeout_ms: i64 = 0,
+}
+
+pub fn WaitForEventConfig.dup(c: WaitForEventConfig) -> WaitForEventConfig {
+    let sigs: Vec<str> = []
+    for s in c.signals { sigs.push(s.clone()) }
+    WaitForEventConfig {
+        signal: c.signal.clone(),
+        signals: move sigs,
+        has_signals: c.has_signals,
+        wait_mode: c.wait_mode.clone(),
+        timeout_ms: c.timeout_ms,
+    }
+}
+
+pub fn WaitForEventConfig.effective_wait_mode(c: WaitForEventConfig) -> str {
+    if c.wait_mode == "any" { "any" } else { "all" }
+}
+
+pub fn WaitForEventConfig.to_json(c: WaitForEventConfig) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('{')
+    let wrote = false
+    if !c.signal.is_empty() {
+        out.push_str("\"signal\":")
+        out.push_str(dagblood.json.quote(c.signal))
+        wrote = true
+    }
+    if !c.signals.is_empty() || c.has_signals {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"signals\":")
+        out.push_str(dagblood.json.str_array_json(c.signals))
+        wrote = true
+    }
+    if !c.wait_mode.is_empty() {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"wait_mode\":")
+        out.push_str(dagblood.json.quote(c.wait_mode))
+        wrote = true
+    }
+    if c.timeout_ms > 0 {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"timeout\":")
+        out.push_str(dagblood.json.quote(dagblood.duration.format_ms(c.timeout_ms)))
+    }
+    out.push_byte('}')
+    out.finish()
 }
 
 /// Config for `approval` steps.
@@ -249,6 +347,20 @@ pub fn TriggerDef.dup(t: TriggerDef) -> TriggerDef {
     }
 }
 
+/// Immutable tool reference pinning a DAG step to an exact `(name, version)`.
+@derive(Eq, Show)
+pub struct ToolPin {
+    pub name: str,
+    pub version: str,
+}
+
+pub fn ToolPin.dup(p: ToolPin) -> ToolPin {
+    ToolPin {
+        name: p.name.clone(),
+        version: p.version.clone(),
+    }
+}
+
 /// One step definition inside a workflow DAG.
 pub struct StepDef {
     pub id: str,
@@ -271,7 +383,10 @@ pub struct StepDef {
     pub sticky: bool = false,
     pub priority: i64 = 0,
     pub required_capabilities: Vec<str> = [],
+    pub grants: Vec<str> = [],
+    pub has_grants: bool = false,
     pub output_schema_json: str = "",
+    pub tool: Option<ToolPin> = .None,
 }
 
 pub fn StepDef.dup(s: StepDef) -> StepDef {
@@ -281,12 +396,18 @@ pub fn StepDef.dup(s: StepDef) -> StepDef {
     for m in s.metadata { meta.push((m.0.clone(), m.1.clone())) }
     let caps: Vec<str> = []
     for c in s.required_capabilities { caps.push(c.clone()) }
+    let grants: Vec<str> = []
+    for g in s.grants { grants.push(g.clone()) }
     let skip: Option<ParentCond> = match s.skip_if {
         .Some(c) => .Some(c.dup())
         .None => .None
     }
     let krl: Option<KeyedRateLimit> = match s.keyed_rate_limit {
         .Some(r) => .Some(r.dup())
+        .None => .None
+    }
+    let tool_pin: Option<ToolPin> = match s.tool {
+        .Some(tp) => .Some(tp.dup())
         .None => .None
     }
     StepDef {
@@ -310,8 +431,52 @@ pub fn StepDef.dup(s: StepDef) -> StepDef {
         sticky: s.sticky,
         priority: s.priority,
         required_capabilities: move caps,
+        grants: move grants,
+        has_grants: s.has_grants,
         output_schema_json: s.output_schema_json.clone(),
+        tool: move tool_pin,
     }
+}
+
+/// Initial file seeded into a run's workspace when the run starts.
+pub struct WorkspaceSeedFile {
+    pub path: str,
+    pub content: str,
+}
+
+pub fn WorkspaceSeedFile.dup(f: WorkspaceSeedFile) -> WorkspaceSeedFile {
+    WorkspaceSeedFile {
+        path: f.path.clone(),
+        content: f.content.clone(),
+    }
+}
+
+/// Optional per-workflow workspace quota and initial seed files.
+pub struct WorkspaceConfig {
+    pub quota_bytes: i64 = 0,
+    pub has_quota: bool = false,
+    pub initial_files: Vec<WorkspaceSeedFile> = [],
+}
+
+pub fn WorkspaceConfig.dup(w: WorkspaceConfig) -> WorkspaceConfig {
+    let files: Vec<WorkspaceSeedFile> = []
+    for f in w.initial_files {
+        files.push(f.dup())
+    }
+    WorkspaceConfig {
+        quota_bytes: w.quota_bytes,
+        has_quota: w.has_quota,
+        initial_files: move files,
+    }
+}
+
+/// Optional per-workflow usage quotas (0 / 0.0 means unlimited for that dimension).
+@derive(Copy, Eq, Show)
+pub struct QuotaConfig {
+    pub tokens: i64 = 0,
+    pub cost: f64 = 0.0,
+    pub calls: i64 = 0,
+    pub bytes: i64 = 0,
 }
 
 /// Complete workflow DAG definition.
@@ -326,6 +491,11 @@ pub struct WorkflowDef {
     pub triggers: Vec<TriggerDef> = [],
     pub steps: Vec<StepDef> = [],
     pub priority: i64 = 0,
+    pub grants: Vec<str> = [],
+    pub has_grants: bool = false,
+    pub middleware_json: str = "[]",
+    pub workspace: Option<WorkspaceConfig> = .None,
+    pub quotas: Option<QuotaConfig> = .None,
 }
 
 pub fn WorkflowDef.dup(wf: WorkflowDef) -> WorkflowDef {
@@ -337,6 +507,12 @@ pub fn WorkflowDef.dup(wf: WorkflowDef) -> WorkflowDef {
     for t in wf.triggers { triggers.push(t.dup()) }
     let steps: Vec<StepDef> = []
     for st in wf.steps { steps.push(st.dup()) }
+    let grants: Vec<str> = []
+    for g in wf.grants { grants.push(g.clone()) }
+    let workspace: Option<WorkspaceConfig> = match wf.workspace {
+        .Some(w) => .Some(w.dup())
+        .None => .None
+    }
     WorkflowDef {
         name: wf.name.clone(),
         version: wf.version.clone(),
@@ -348,6 +524,11 @@ pub fn WorkflowDef.dup(wf: WorkflowDef) -> WorkflowDef {
         triggers: move triggers,
         steps: move steps,
         priority: wf.priority,
+        grants: move grants,
+        has_grants: wf.has_grants,
+        middleware_json: wf.middleware_json.clone(),
+        workspace: move workspace,
+        quotas: wf.quotas,
     }
 }
 
@@ -456,18 +637,39 @@ pub fn parse_sleep_config(config_json: str) -> SleepConfig fails { dagblood.json
     }
 }
 
+priv fn parse_opt_str_field(
+    obj: dagblood.json.JsonVal,
+    key: str,
+) -> str fails { dagblood.json.JsonError } {
+    match obj.get(key) {
+        .None | .Some(.Null) => ""
+        .Some(.Str(s)) => s.clone()
+        _ => fail dagblood.json.JsonError { message: "field '$key' must be a string" }
+    }
+}
+
 pub fn parse_sub_workflow_config(config_json: str) -> SubWorkflowConfig fails { dagblood.json.JsonError } {
     let v = dagblood.json.parse(config_json)?
+    let (workflows, has_workflows) = parse_opt_str_array_field(v, "workflows")?
+    let wait_mode = parse_opt_str_field(v, "wait_mode")?
     SubWorkflowConfig {
         workflow: v.str_or("workflow", ""),
+        workflows: move workflows,
+        has_workflows,
+        wait_mode,
         input_path: v.str_or("input_path", ""),
     }
 }
 
 pub fn parse_wait_for_event_config(config_json: str) -> WaitForEventConfig fails { dagblood.json.JsonError } {
     let v = dagblood.json.parse(config_json)?
+    let (signals, has_signals) = parse_opt_str_array_field(v, "signals")?
+    let wait_mode = parse_opt_str_field(v, "wait_mode")?
     WaitForEventConfig {
         signal: v.str_or("signal", v.str_or("event", "")),
+        signals: move signals,
+        has_signals,
+        wait_mode,
         timeout_ms: parse_duration_field(v, "timeout")?,
     }
 }
@@ -580,6 +782,15 @@ pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonEr
         }
     }
 
+    let (grants, has_grants) = parse_opt_str_array_field(v, "grants")?
+    let middleware_json = match v.get("middleware") {
+        .None | .Some(.Null) => "[]"
+        .Some(.Arr(items)) => dagblood.json.JsonVal.Arr(items).to_json()
+        .Some(_) => fail dagblood.json.JsonError { message: "field 'middleware' must be a JSON array" },
+    }
+    let workspace = parse_workspace_field(v)?
+    let quotas = parse_quotas_field(v)?
+
     WorkflowDef {
         name,
         version,
@@ -591,6 +802,98 @@ pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonEr
         triggers: move triggers,
         steps: move steps,
         priority,
+        grants: move grants,
+        has_grants,
+        middleware_json,
+        workspace: move workspace,
+        quotas,
+    }
+}
+
+priv fn parse_opt_quota_int(obj: dagblood.json.JsonVal, key: str) -> i64 fails { dagblood.json.JsonError } {
+    match obj.get(key) {
+        .None | .Some(.Null) => 0
+        .Some(.Int(n)) => n
+        .Some(_) => fail dagblood.json.JsonError { message: "field 'quotas.$key' must be an integer" },
+    }
+}
+
+priv fn parse_opt_quota_cost(obj: dagblood.json.JsonVal) -> f64 fails { dagblood.json.JsonError } {
+    match obj.get("cost") {
+        .None | .Some(.Null) => 0.0
+        .Some(.Int(n)) => n.to_f64()
+        .Some(.Num(f)) if f == f => f
+        .Some(_) => fail dagblood.json.JsonError { message: "field 'quotas.cost' must be a finite number" },
+    }
+}
+
+priv fn parse_quotas_field(v: dagblood.json.JsonVal) -> Option<QuotaConfig> fails { dagblood.json.JsonError } {
+    let raw = match v.get("quotas") {
+        .None | .Some(.Null) => return .None
+        .Some(obj) if obj is .Obj(_) => obj
+        .Some(_) => fail dagblood.json.JsonError { message: "field 'quotas' must be a JSON object" },
+    }
+    .Some(QuotaConfig {
+        tokens: parse_opt_quota_int(raw, "tokens")?,
+        cost: parse_opt_quota_cost(raw)?,
+        calls: parse_opt_quota_int(raw, "calls")?,
+        bytes: parse_opt_quota_int(raw, "bytes")?,
+    })
+}
+
+priv fn parse_workspace_field(v: dagblood.json.JsonVal) -> Option<WorkspaceConfig> fails { dagblood.json.JsonError } {
+    let raw = match v.get("workspace") {
+        .None | .Some(.Null) => return .None
+        .Some(obj) if obj is .Obj(_) => obj
+        .Some(_) => fail dagblood.json.JsonError { message: "field 'workspace' must be a JSON object" },
+    }
+    let (quota_bytes, has_quota): (i64, bool) = match raw.get("quota_bytes") {
+        .None | .Some(.Null) => (0i64, false)
+        .Some(.Int(n)) => (n, true)
+        .Some(_) => fail dagblood.json.JsonError { message: "field 'workspace.quota_bytes' must be an integer" },
+    }
+    let initial_files: Vec<WorkspaceSeedFile> = []
+    match raw.get("initial_files") {
+        .None | .Some(.Null) => ()
+        .Some(.Arr(items)) => {
+            for item in items {
+                if !(item is .Obj(_)) {
+                    fail dagblood.json.JsonError { message: "each entry in 'workspace.initial_files' must be an object" }
+                }
+                let path = match item.get("path") {
+                    .Some(.Str(s)) => s.clone()
+                    _ => fail dagblood.json.JsonError { message: "workspace.initial_files[].path must be a string" },
+                }
+                let content = match item.get("content") {
+                    .None | .Some(.Null) => ""
+                    .Some(.Str(s)) => s.clone()
+                    _ => fail dagblood.json.JsonError { message: "workspace.initial_files[].content must be a string" },
+                }
+                initial_files.push(WorkspaceSeedFile { path, content })
+            }
+        }
+        .Some(_) => fail dagblood.json.JsonError { message: "field 'workspace.initial_files' must be a JSON array" },
+    }
+    .Some(WorkspaceConfig { quota_bytes, has_quota, initial_files: move initial_files })
+}
+
+priv fn parse_opt_str_array_field(
+    obj: dagblood.json.JsonVal,
+    key: str,
+) -> (Vec<str>, bool) fails { dagblood.json.JsonError } {
+    match obj.get(key) {
+        .None | .Some(.Null) => ([], false)
+        .Some(.Arr(items)) => {
+            let out: Vec<str> = []
+            for item in items {
+                match item {
+                    .Str(s) => out.push(s.clone())
+                    _ => fail dagblood.json.JsonError { message: "field '$key' elements must be strings" }
+                }
+            }
+            (move out, true)
+        }
+        _ => fail dagblood.json.JsonError { message: "field '$key' must be an array of strings" }
     }
 }
 
@@ -660,11 +963,22 @@ priv fn parse_step_val(item: dagblood.json.JsonVal) -> StepDef fails { dagblood.
         })
         _ => .None
     }
-    let required_capabilities: Vec<str> = []
-    if item.get("required_capabilities") is .Some(.Arr(arr)) {
-        for c in arr {
-            if c is .Str(s) { required_capabilities.push(s.clone()) }
+    let (required_capabilities, _) = parse_opt_str_array_field(item, "required_capabilities")?
+    let (grants, has_grants) = parse_opt_str_array_field(item, "grants")?
+    let tool_pin: Option<ToolPin> = match item.get("tool") {
+        .None | .Some(.Null) => .None
+        .Some(tv) if tv is .Obj(_) => {
+            let tname = match tv.get("name") {
+                .Some(.Str(s)) => s.clone()
+                _ => fail dagblood.json.JsonError { message: "step '$id': tool.name must be a string" }
+            }
+            let tver = match tv.get("version") {
+                .Some(.Str(s)) => s.clone()
+                _ => fail dagblood.json.JsonError { message: "step '$id': tool.version must be a string" }
+            }
+            .Some(ToolPin { name: tname, version: tver })
         }
+        _ => fail dagblood.json.JsonError { message: "step '$id': tool must be an object with name and version" }
     }
     let output_schema_json = match item.get("output_schema") {
         .Some(s) if !(s is .Null) => s.to_json()
@@ -691,7 +1005,10 @@ priv fn parse_step_val(item: dagblood.json.JsonVal) -> StepDef fails { dagblood.
         sticky: item.bool_or("sticky", false),
         priority: item.i64_or("priority", 0),
         required_capabilities: move required_capabilities,
+        grants: move grants,
+        has_grants,
         output_schema_json,
+        tool: move tool_pin,
     }
 }
 
@@ -765,44 +1082,101 @@ pub fn WorkflowDef.to_json(wf: WorkflowDef) -> str {
         out.push_str(",\"cancel_on\":")
         out.push_str(dagblood.json.str_array_json(wf.cancel_on))
     }
+    if wf.has_grants {
+        out.push_str(",\"grants\":")
+        out.push_str(dagblood.json.str_array_json(wf.grants))
+    }
+    if !wf.middleware_json.trim().is_empty() && wf.middleware_json.trim() != "[]" {
+        out.push_str(",\"middleware\":")
+        out.push_str(wf.middleware_json)
+    }
+    if wf.workspace is .Some(ws) {
+        out.push_str(",\"workspace\":")
+        push_workspace_json(mut out, ws)
+    }
+    if wf.quotas is .Some(q) {
+        out.push_str(",\"quotas\":{\"tokens\":${q.tokens},\"cost\":${q.cost},\"calls\":${q.calls},\"bytes\":${q.bytes}}")
+    }
     out.push_str(",\"steps\":[")
     for i in 0..wf.steps.len() {
         if i > 0 { out.push_byte(',') }
-        let st = wf.steps[i]
-        out.push_str("{\"id\":")
-        out.push_str(dagblood.json.quote(st.id))
-        out.push_str(",\"type\":")
-        out.push_str(dagblood.json.quote(st.step_type.as_str()))
-        if !st.task.is_empty() {
-            out.push_str(",\"task\":")
-            out.push_str(dagblood.json.quote(st.task))
-        }
-        if !st.depends_on.is_empty() {
-            out.push_str(",\"depends_on\":")
-            out.push_str(dagblood.json.str_array_json(st.depends_on))
-        }
-        if st.timeout_ms > 0 {
-            out.push_str(",\"timeout\":")
-            out.push_str(dagblood.json.quote(dagblood.duration.format_ms(st.timeout_ms)))
-        }
-        if !st.config_json.is_empty() {
-            out.push_str(",\"config\":")
-            out.push_str(st.config_json)
-        }
-        if !st.worker_group.is_empty() {
-            out.push_str(",\"worker_group\":")
-            out.push_str(dagblood.json.quote(st.worker_group))
-        }
-        if !st.on_failure.is_empty() {
-            out.push_str(",\"on_failure\":")
-            out.push_str(dagblood.json.quote(st.on_failure))
-        }
-        if !st.compensate.is_empty() {
-            out.push_str(",\"compensate\":")
-            out.push_str(dagblood.json.quote(st.compensate))
-        }
-        out.push_byte('}')
+        push_step_json(mut out, wf.steps[i])
     }
     out.push_str("]}")
     out.finish()
+}
+
+priv fn push_workspace_json(mut out: std.text.Builder, ws: WorkspaceConfig) {
+    out.push_str("{")
+    let wrote = false
+    if ws.has_quota {
+        out.push_str("\"quota_bytes\":${ws.quota_bytes}")
+        wrote = true
+    }
+    if !ws.initial_files.is_empty() {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"initial_files\":[")
+        for i in 0..ws.initial_files.len() {
+            if i > 0 { out.push_byte(',') }
+            let f = ws.initial_files[i]
+            out.push_str("{\"path\":")
+            out.push_str(dagblood.json.quote(f.path))
+            out.push_str(",\"content\":")
+            out.push_str(dagblood.json.quote(f.content))
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn push_step_json(mut out: std.text.Builder, st: StepDef) {
+    out.push_str("{\"id\":")
+    out.push_str(dagblood.json.quote(st.id))
+    out.push_str(",\"type\":")
+    out.push_str(dagblood.json.quote(st.step_type.as_str()))
+    if !st.task.is_empty() {
+        out.push_str(",\"task\":")
+        out.push_str(dagblood.json.quote(st.task))
+    }
+    if !st.depends_on.is_empty() {
+        out.push_str(",\"depends_on\":")
+        out.push_str(dagblood.json.str_array_json(st.depends_on))
+    }
+    if st.timeout_ms > 0 {
+        out.push_str(",\"timeout\":")
+        out.push_str(dagblood.json.quote(dagblood.duration.format_ms(st.timeout_ms)))
+    }
+    if !st.config_json.is_empty() {
+        out.push_str(",\"config\":")
+        out.push_str(st.config_json)
+    }
+    if !st.worker_group.is_empty() {
+        out.push_str(",\"worker_group\":")
+        out.push_str(dagblood.json.quote(st.worker_group))
+    }
+    if !st.on_failure.is_empty() {
+        out.push_str(",\"on_failure\":")
+        out.push_str(dagblood.json.quote(st.on_failure))
+    }
+    if !st.compensate.is_empty() {
+        out.push_str(",\"compensate\":")
+        out.push_str(dagblood.json.quote(st.compensate))
+    }
+    if !st.required_capabilities.is_empty() {
+        out.push_str(",\"required_capabilities\":")
+        out.push_str(dagblood.json.str_array_json(st.required_capabilities))
+    }
+    if st.has_grants {
+        out.push_str(",\"grants\":")
+        out.push_str(dagblood.json.str_array_json(st.grants))
+    }
+    if st.tool is .Some(tp) {
+        out.push_str(",\"tool\":{\"name\":")
+        out.push_str(dagblood.json.quote(tp.name))
+        out.push_str(",\"version\":")
+        out.push_str(dagblood.json.quote(tp.version))
+        out.push_byte('}')
+    }
+    out.push_byte('}')
 }

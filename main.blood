@@ -37,64 +37,230 @@ pub fn main() needs {
             }
         }
         "serve" => {
-            let bind_addr = dagblood.cli.flag_or_env(args, "--addr", "DAGBLOOD_HTTP_ADDR", "127.0.0.1:8080")
-            let db_path = dagblood.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
-            let password = std.sys.Env.var("DAGBLOOD_CONSOLE_PASSWORD") ?? ""
-            let trust_fwd = (std.sys.Env.var("DAGBLOOD_CONSOLE_TRUST_FORWARDED_AUTH") ?? "") == "true"
-            let readonly = (std.sys.Env.var("DAGBLOOD_CONSOLE_READONLY") ?? "") == "true"
-            let cfg = dagblood.console.ConsoleConfig {
-                bind_addr: bind_addr.clone(),
-                db_path: db_path.clone(),
-                password,
-                trust_forwarded_auth: trust_fwd,
-                readonly,
+            match parse_serve_config(args) {
+                .Ok(cfg) => run_serve(cfg)
+                .Err(msg) => std.sys.Stdio.eprintln(msg)
             }
-            run_serve(cfg)
         }
-        _ => {
-            let server = dagblood.cli.flag_or_env(args, "--server", "DAGBLOOD_SERVER", "http://127.0.0.1:8080")
-            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-                let code = try { dagblood.cli.run_remote(args, pos, server)? } catch {
-                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: $path"); 1 }
-                    _ => { std.sys.Stdio.eprintln("cli error connecting to $server"); 1 }
+        "tool" if pos.len() >= 2 && pos[1] == "invoke" => {
+            if dagblood.cli.has_explicit_flag(args, "--server") {
+                run_remote_cli(args, pos)
+            } else {
+                let db_path = dagblood.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
+                let env_val = (std.sys.Env.var("DAGBLOOD_ENV") ?? "").trim().clone()
+                try {
+                    dagblood.store.ensure_db_file_mode(db_path.clone())?
+                    provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}), std.sys.SystemFs, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                        dagblood.store.migrate()?
+                        seed_app_settings()?
+                        let _ = dagblood.store.ensure_db_file_mode(db_path.clone())?
+                        let code = dagblood.cli.run_tool_invoke(args, pos, env_val, dagblood.store.now_ms())?
+                        let _ = code
+                    }
+                } catch {
+                    std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("tool invoke io error: $path")
+                    e => std.sys.Stdio.eprintln("tool invoke error: $e")
                 }
-                let _ = code
             }
         }
+        _ => run_remote_cli(args, pos)
     }
 }
 
-/// Seed env-derived app settings defaults after migration.
-pub fn seed_app_settings() needs { sql.Db, std.sys.Env } fails { sql.Error } {
-    let env_default = std.sys.Env.var("DAGBLOOD_ENV") ?? "development"
-    if dagblood.store.app_setting_get("env", "")?.is_empty() {
-        dagblood.store.app_setting_put("env", env_default)?
+priv fn parse_serve_config(args: Vec<str>) -> Result<dagblood.console.ConsoleConfig, str> needs { std.sys.Env } {
+    let bind_addr = dagblood.cli.flag_or_env(args, "--addr", "DAGBLOOD_HTTP_ADDR", "127.0.0.1:8080")
+    let db_path = dagblood.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
+    let password = std.sys.Env.var("DAGBLOOD_CONSOLE_PASSWORD") ?? ""
+    let trust_fwd = (std.sys.Env.var("DAGBLOOD_CONSOLE_TRUST_FORWARDED_AUTH") ?? "") == "true"
+    let readonly = (std.sys.Env.var("DAGBLOOD_CONSOLE_READONLY") ?? "") == "true"
+    let env = (std.sys.Env.var("DAGBLOOD_ENV") ?? "").trim().clone()
+    let data_dir_env = (std.sys.Env.var("DAGBLOOD_DATA_DIR") ?? "").trim().clone()
+    let data_dir = if !data_dir_env.is_empty() { data_dir_env } else { dagblood.snapshots.default_data_dir(db_path) }
+    let retention_keep_events = match dagblood.snapshots.parse_keep_events(std.sys.Env.var("DAGBLOOD_RETENTION_KEEP_EVENTS") ?? "") {
+        .Ok(n) => n
+        .Err(msg) => return .Err("invalid DAGBLOOD_RETENTION_KEEP_EVENTS: $msg")
+    }
+    let workspace_quota_bytes = match dagblood.workspace.parse_workspace_quota_bytes(std.sys.Env.var("DAGBLOOD_WORKSPACE_QUOTA_BYTES") ?? "") {
+        .Ok(n) => n
+        .Err(msg) => return .Err("invalid DAGBLOOD_WORKSPACE_QUOTA_BYTES: $msg")
+    }
+    let artifact_wait_ms = match dagblood.workspace.parse_artifact_wait_ms(std.sys.Env.var("DAGBLOOD_ARTIFACT_WAIT_MS") ?? "") {
+        .Ok(n) => n
+        .Err(msg) => return .Err("invalid DAGBLOOD_ARTIFACT_WAIT_MS: $msg")
+    }
+    let allow_simulate_crash = match dagblood.governance.parse_allow_simulate_crash(std.sys.Env.var("DAGBLOOD_ALLOW_SIMULATE_CRASH") ?? "") {
+        .Ok(b) => b
+        .Err(msg) => return .Err("invalid DAGBLOOD_ALLOW_SIMULATE_CRASH: $msg")
+    }
+    let middleware = match dagblood.policy.parse_and_validate_env_middleware(std.sys.Env.var("DAGBLOOD_MIDDLEWARE") ?? "[]") {
+        .Ok(normalized) => normalized
+        .Err(msg) => return .Err("invalid DAGBLOOD_MIDDLEWARE: $msg")
+    }
+    let mcp_raw = std.sys.Env.var("DAGBLOOD_MCP_SERVERS") ?? "[]"
+    let mcp_servers_json = if mcp_raw.trim().is_empty() { "[]" } else { mcp_raw.trim().clone() }
+    if dagblood.mcp.parse_and_validate_mcp_servers_json(mcp_servers_json) is .Err(msg) {
+        return .Err("invalid DAGBLOOD_MCP_SERVERS: $msg")
+    }
+    .Ok(dagblood.console.ConsoleConfig {
+        bind_addr: bind_addr.clone(),
+        db_path: db_path.clone(),
+        password,
+        trust_forwarded_auth: trust_fwd,
+        readonly,
+        env,
+        middleware,
+        mcp_servers_json,
+        data_dir,
+        retention_keep_events,
+        workspace_quota_bytes,
+        artifact_wait_ms,
+        allow_simulate_crash,
+    })
+}
+
+priv fn run_remote_cli(args: Vec<str>, pos: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let server = dagblood.cli.flag_or_env(args, "--server", "DAGBLOOD_SERVER", "http://127.0.0.1:8080")
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let code = try { dagblood.cli.run_remote(args, pos, server)? } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: $path"); 1 }
+            _ => { std.sys.Stdio.eprintln("cli error connecting to $server"); 1 }
+        }
+        let _ = code
     }
 }
 
-priv fn run_serve(cfg: dagblood.console.ConsoleConfig) needs {
-    std.sys.Stdio,
-    std.sys.Env,
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Dns,
-    std.sys.TlsRoots,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.Signals,
-} {
+priv fn seed_mcp_servers_setting(mcp_servers_override: str) needs { sql.Db, std.sys.Env } fails { sql.Error } {
+    let mcp_raw = if !mcp_servers_override.trim().is_empty() {
+        mcp_servers_override.trim().clone()
+    } else {
+        let env_mcp = (std.sys.Env.var("DAGBLOOD_MCP_SERVERS") ?? "[]").trim().clone()
+        if env_mcp.is_empty() { "[]" } else { env_mcp }
+    }
+    let mcp_val = match dagblood.mcp.parse_and_validate_mcp_servers_json(mcp_raw) {
+        .Ok(_) => mcp_raw
+        .Err(_) => "[]"
+    }
+    dagblood.store.app_setting_put("dagblood_mcp_servers", mcp_val)?
+}
+
+/// Seed env-derived app settings after migration.
+/// Unset or empty `DAGBLOOD_ENV` stores `""` so `?env` placeholders fail closed.
+/// Unset or empty `DAGBLOOD_MIDDLEWARE` or `DAGBLOOD_MCP_SERVERS` stores `"[]"`.
+/// Also seeds `dagblood_data_dir`, `dagblood_retention_keep_events`,
+/// `dagblood_workspace_quota_bytes`, `dagblood_artifact_wait_ms`,
+/// `dagblood_allow_simulate_crash`, and initializes `retention_pruned_events_total` to `"0"` when absent.
+pub fn seed_app_settings(
+    data_dir_override: str = "",
+    keep_events_override: i64 = -1,
+    workspace_quota_override: i64 = -1,
+    artifact_wait_override: i64 = -1,
+    allow_simulate_crash_override: Option<bool> = .None,
+    mcp_servers_override: str = "",
+) needs { sql.Db, std.sys.Env } fails { sql.Error } {
+    let env_val = (std.sys.Env.var("DAGBLOOD_ENV") ?? "").trim().clone()
+    dagblood.store.app_setting_put("env", env_val)?
+    let mw_raw = std.sys.Env.var("DAGBLOOD_MIDDLEWARE") ?? "[]"
+    let mw_val = match dagblood.policy.parse_and_validate_env_middleware(mw_raw) {
+        .Ok(norm) => norm
+        .Err(_) => "[]"
+    }
+    dagblood.store.app_setting_put("dagblood_middleware", mw_val)?
+    seed_mcp_servers_setting(mcp_servers_override)?
+    let data_dir = if !data_dir_override.trim().is_empty() {
+        data_dir_override.trim().clone()
+    } else {
+        let dd_env = (std.sys.Env.var("DAGBLOOD_DATA_DIR") ?? "").trim().clone()
+        if !dd_env.is_empty() {
+            dd_env
+        } else {
+            let db_env = (std.sys.Env.var("DAGBLOOD_DB") ?? "./dagblood.db").trim().clone()
+            dagblood.snapshots.default_data_dir(db_env)
+        }
+    }
+    dagblood.store.app_setting_put("dagblood_data_dir", data_dir)?
+    let keep_val = if keep_events_override >= 0 {
+        keep_events_override
+    } else {
+        let keep_raw = std.sys.Env.var("DAGBLOOD_RETENTION_KEEP_EVENTS") ?? ""
+        match dagblood.snapshots.parse_keep_events(keep_raw) {
+            .Ok(n) => n
+            .Err(_) => dagblood.snapshots.DEFAULT_KEEP_EVENTS
+        }
+    }
+    dagblood.store.app_setting_put("dagblood_retention_keep_events", "$keep_val")?
+    let ws_quota_val = if workspace_quota_override >= 0 {
+        workspace_quota_override
+    } else {
+        let ws_raw = std.sys.Env.var("DAGBLOOD_WORKSPACE_QUOTA_BYTES") ?? ""
+        match dagblood.workspace.parse_workspace_quota_bytes(ws_raw) {
+            .Ok(n) => n
+            .Err(_) => dagblood.workspace.DEFAULT_WORKSPACE_QUOTA_BYTES
+        }
+    }
+    dagblood.store.app_setting_put("dagblood_workspace_quota_bytes", "$ws_quota_val")?
+    let art_wait_val = if artifact_wait_override >= 0 {
+        artifact_wait_override
+    } else {
+        let aw_raw = std.sys.Env.var("DAGBLOOD_ARTIFACT_WAIT_MS") ?? ""
+        match dagblood.workspace.parse_artifact_wait_ms(aw_raw) {
+            .Ok(n) => n
+            .Err(_) => dagblood.workspace.DEFAULT_ARTIFACT_WAIT_MS
+        }
+    }
+    dagblood.store.app_setting_put("dagblood_artifact_wait_ms", "$art_wait_val")?
+    let allow_crash = match allow_simulate_crash_override {
+        .Some(b) => b
+        .None => match dagblood.governance.parse_allow_simulate_crash(std.sys.Env.var("DAGBLOOD_ALLOW_SIMULATE_CRASH") ?? "") {
+            .Ok(b) => b
+            .Err(_) => false
+        }
+    }
+    dagblood.store.app_setting_put("dagblood_allow_simulate_crash", if allow_crash { "true" } else { "false" })?
+    let pruned_opt = sql"SELECT value FROM app_settings WHERE key = ${"retention_pruned_events_total"}".scalar_opt<str>()?
+    if pruned_opt is .None {
+        dagblood.store.app_setting_put("retention_pruned_events_total", "0")?
+    }
+}
+
+// bandage-ignore-next-line code-duplication -- main and run_serve share the same host service capability list
+priv fn run_serve(cfg: dagblood.console.ConsoleConfig) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } {
     let (ip, port) = dagblood.cli.parse_bind_addr(cfg.bind_addr)
     let auth_mode = if dagblood.console.is_loopback_bind(cfg.bind_addr) { "loopback" }
         else if !cfg.password.is_empty() && !cfg.trust_forwarded_auth { "basic" }
         else if cfg.trust_forwarded_auth && cfg.password.is_empty() { "forward" }
         else { "disabled (non-loopback without auth returns 503)" }
 
+    if dagblood.policy.parse_and_validate_env_middleware(cfg.middleware) is .Err(msg) {
+        std.sys.Stdio.eprintln("invalid DAGBLOOD_MIDDLEWARE: $msg")
+        return
+    }
+    if dagblood.mcp.parse_and_validate_mcp_servers_json(cfg.mcp_servers_json) is .Err(msg) {
+        std.sys.Stdio.eprintln("invalid DAGBLOOD_MCP_SERVERS: $msg")
+        return
+    }
+    if cfg.retention_keep_events < 0 {
+        std.sys.Stdio.eprintln("invalid DAGBLOOD_RETENTION_KEEP_EVENTS: must be >= 0")
+        return
+    }
+    if cfg.workspace_quota_bytes < 0 {
+        std.sys.Stdio.eprintln("invalid DAGBLOOD_WORKSPACE_QUOTA_BYTES: must be >= 0")
+        return
+    }
+    if cfg.artifact_wait_ms < 0 {
+        std.sys.Stdio.eprintln("invalid DAGBLOOD_ARTIFACT_WAIT_MS: must be >= 0")
+        return
+    }
+
     try {
         dagblood.store.ensure_db_file_mode(cfg.db_path.clone())?
         provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions {}), dagblood.console.LiveConfig(cfg), std.sys.SystemFs, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), dagblood.api.DagBloodApp } {
             dagblood.store.migrate()?
-            seed_app_settings()?
+            let eff_dir = if !cfg.data_dir.trim().is_empty() { cfg.data_dir.clone() } else { dagblood.snapshots.default_data_dir(cfg.db_path) }
+            seed_app_settings(eff_dir, cfg.retention_keep_events, cfg.workspace_quota_bytes, cfg.artifact_wait_ms, .Some(cfg.allow_simulate_crash), cfg.mcp_servers_json.clone())?
+            if dagblood.mcp.sync_mcp_servers_to_tools(cfg.mcp_servers_json, "env:mcp", dagblood.store.now_ms())? is .Err(e) {
+                std.sys.Stdio.eprintln("failed to project DAGBLOOD_MCP_SERVERS: ${e.message}")
+                return
+            }
             let _ = dagblood.store.ensure_db_file_mode(cfg.db_path.clone())?
             let listener = http.listen_on(ip, port)?
             defer { std.sys.Net.close(move listener) ?? () }
@@ -107,7 +273,9 @@ priv fn run_serve(cfg: dagblood.console.ConsoleConfig) needs {
 
             let opts = http.ServeOptions { addr: ip, tick_ms: .Some(200) }
             http.serve_on_signals(listener, signals, opts, { _ =>
-                let _ = try dagblood.engine.tick_once(dagblood.store.now_ms())
+                let t = dagblood.store.now_ms()
+                let _ = try dagblood.engine.tick_once(t)
+                let _ = try dagblood.engine.drain_host_tool_tasks(t)
                 http.TickAction.Continue
             })?
         }

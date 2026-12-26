@@ -1,0 +1,738 @@
+namespace dagblood.snapshots
+
+pub const DEFAULT_KEEP_EVENTS: i64 = 500
+pub const MAX_BLOB_BYTES: u64 = 67_108_864
+priv const BLOB_FILE_MODE: u32 = 0o600u32
+
+/// Metadata row for a content-addressed blob stored on disk under `0600`.
+@derive(sql.Row)
+pub struct BlobMeta {
+    pub hash: str,
+    pub size_bytes: i64,
+    pub content_type: str,
+    pub rel_path: str,
+    pub created_at_ms: i64,
+}
+
+/// One named binary part supplied when saving or returned when restoring a multipart checkpoint.
+pub struct BlobPart {
+    pub name: str,
+    pub content_type: str,
+    pub data: Vec<u8>,
+}
+
+/// Metadata linking a snapshot part name to its content-addressed blob.
+@derive(sql.Row)
+pub struct SnapshotBlobRefRow {
+    pub snapshot_id: i64,
+    pub part_name: str,
+    pub blob_hash: str,
+}
+
+/// Durable checkpoint or terminal snapshot metadata stored in SQLite.
+@derive(sql.Row)
+pub struct RunSnapshot {
+    pub id: i64,
+    pub run_id: str,
+    pub step_id: str,
+    pub revision: i64,
+    pub kind: str,
+    pub state_json: str,
+    pub parts_json: str,
+    pub created_at_ms: i64,
+}
+
+/// Result of restoring a run from a saved snapshot without re-running initialization side effects.
+pub struct RestoredSnapshot {
+    pub snapshot: RunSnapshot,
+    pub parts: Vec<BlobPart>,
+    pub step_states_restored: i64,
+}
+
+/// Per-run summary returned by `prune_terminal_run`.
+pub struct PruneRunResult {
+    pub run_id: str,
+    pub pruned_events: i64,
+    pub pruned_task_logs: i64,
+    pub retained_min_seq: i64,
+    pub snapshot_preserved: bool,
+    pub total_pruned_events: i64,
+}
+
+/// Aggregate summary returned by `prune_terminal_runs` and `POST /v1/storage/prune`.
+pub struct PruneAllResult {
+    pub runs_scanned: i64,
+    pub pruned_events: i64,
+    pub pruned_task_logs: i64,
+    pub total_pruned_events: i64,
+    pub snapshots_preserved: i64,
+}
+
+@derive(sql.Row)
+priv struct RunStatusOutputRow {
+    status: str,
+    output_json: str,
+}
+
+@derive(sql.Row)
+priv struct RunIdOnly {
+    id: str,
+}
+
+@derive(sql.Row)
+priv struct StepSnapshotRow {
+    step_id: str,
+    status: str,
+    checkpoint_data: str,
+    output_json: str,
+}
+
+@derive(sql.Row)
+priv struct BlobStatsRow {
+    cnt: i64,
+    total_bytes: i64,
+}
+
+/// Derive the default `DAGBLOOD_DATA_DIR` from a SQLite database path.
+pub fn default_data_dir(db_path: str) -> str {
+    let trimmed = db_path.trim()
+    if trimmed.is_empty() || trimmed == ":memory:" || trimmed.starts_with("file:") {
+        return "./dagblood-data"
+    }
+    let bs = std.bytes.of_str(trimmed)
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < bs.len() {
+        let ch = bs.byte(i)
+        if ch == '/' || ch == '\\' {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    match found {
+        .None => "./dagblood-data"
+        .Some(0) => "/dagblood-data"
+        .Some(idx) => {
+            let end = idx
+            while end > 1 && (bs.byte(end - 1) == '/' || bs.byte(end - 1) == '\\') {
+                end -= 1
+            }
+            "${trimmed[0..end]}/dagblood-data"
+        }
+    }
+}
+
+/// Parse a non-negative integer setting (returns `default_val` when empty).
+pub fn parse_non_neg_i64(raw: str, default_val: i64) -> Result<i64, str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Ok(default_val)
+    }
+    let bs = std.bytes.of_str(s)
+    for b in bs.view_of() {
+        if b < '0' || b > '9' {
+            return .Err("must be a non-negative integer, got '$s'")
+        }
+    }
+    let parsed_opt: Option<i64> = try std.num.parse_i64(s)
+    match parsed_opt {
+        .Some(n) if n >= 0 => .Ok(n)
+        _ => .Err("integer out of range: '$s'")
+    }
+}
+
+/// Parse a non-negative integer for `DAGBLOOD_RETENTION_KEEP_EVENTS` (empty = default `500`).
+pub fn parse_keep_events(raw: str) -> Result<i64, str> {
+    parse_non_neg_i64(raw, DEFAULT_KEEP_EVENTS)
+}
+
+/// Resolve the effective blob data directory from explicit override or `app_settings`.
+pub fn effective_data_dir(cfg_override: str = "") -> str needs { sql.Db } fails { sql.Error } {
+    if !cfg_override.trim().is_empty() {
+        return cfg_override.trim().clone()
+    }
+    let stored = dagblood.store.app_setting_get("dagblood_data_dir", "")?.trim().clone()
+    if !stored.is_empty() {
+        return stored
+    }
+    "./dagblood-data"
+}
+
+/// Resolve the effective `keep_events` retention limit from explicit override or `app_settings`.
+pub fn effective_keep_events(cfg_override: i64 = -1) -> i64 needs { sql.Db } fails { sql.Error } {
+    if cfg_override >= 0 {
+        return cfg_override
+    }
+    let raw = dagblood.store.app_setting_get("dagblood_retention_keep_events", "")?
+    match parse_keep_events(raw) {
+        .Ok(n) => n
+        .Err(_) => DEFAULT_KEEP_EVENTS
+    }
+}
+
+/// Read the persisted cumulative pruned-events counter (`retention_pruned_events_total`).
+pub fn total_pruned_events() -> i64 needs { sql.Db } fails { sql.Error } {
+    let raw = dagblood.store.app_setting_get("retention_pruned_events_total", "0")?
+    match parse_keep_events(raw) {
+        .Ok(n) => n
+        .Err(_) => 0
+    }
+}
+
+priv fn add_pruned_events_total(delta: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let cur = total_pruned_events()?
+    if delta <= 0 {
+        return cur
+    }
+    let next = cur + delta
+    dagblood.store.app_setting_put("retention_pruned_events_total", "$next")?
+    next
+}
+
+/// Compute lowercase hex BLAKE3 digest (64 chars) of a byte slice.
+pub fn blake3_hex(data: [u8]) -> str {
+    let digest = std.hash.blake3(data)
+    dagblood.html.to_hex(digest)
+}
+
+/// Validate a 64-character lowercase hex BLAKE3 hash (prevents path traversal).
+pub fn is_valid_blake3_hex(h: str) -> bool {
+    if h.len() != 64 {
+        return false
+    }
+    let bs = std.bytes.of_str(h)
+    for b in bs.view_of() {
+        let is_digit = b >= '0' && b <= '9'
+        let is_hex_lower = b >= 'a' && b <= 'f'
+        if !is_digit && !is_hex_lower {
+            return false
+        }
+    }
+    true
+}
+
+pub fn trim_trailing_slash(p: str) -> str {
+    let s = p.trim()
+    let bs = std.bytes.of_str(s)
+    let end = bs.len()
+    while end > 1 && bs.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn join_path(base: str, rel: str) -> str {
+    let b = trim_trailing_slash(base)
+    if b == "/" {
+        "/$rel"
+    } else {
+        "$b/$rel"
+    }
+}
+
+priv fn expected_rel_path(hash: str) -> str {
+    "blobs/${hash[0..2]}/$hash"
+}
+
+pub fn write_blob_file_0600(
+    full_path: str,
+    data: [u8],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp_path = "${full_path}.tmp"
+    let os_tmp = std.path.OsPath.from_str(tmp_path.clone())
+    let fd = std.sys.Fs.open_mode_os(os_tmp, .ReadWriteCreateTrunc, BLOB_FILE_MODE)?
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, BLOB_FILE_MODE)?
+        std.sys.Fs.write_all(fd, data)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match write_res {
+        .Ok(()) => ()
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail e
+        }
+    }
+    std.sys.Fs.rename(tmp_path, full_path)?
+}
+
+priv fn tighten_blob_file_mode(full_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let os_p = std.path.OsPath.from_str(full_path.clone())
+    let fd = std.sys.Fs.open_mode_os(os_p, .ReadWriteNoFollow, BLOB_FILE_MODE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, BLOB_FILE_MODE)?
+}
+
+/// Store raw bytes as a content-addressed BLAKE3 blob under `<data_dir>/blobs/<first2>/<hash>` with mode `0600`.
+pub fn put_blob(
+    data_dir: str,
+    content_type: str,
+    data: Vec<u8>,
+    now_ms: i64 = 0,
+) -> Result<BlobMeta, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let dir = data_dir.trim().clone()
+    if dir.is_empty() {
+        return .Err(dagblood.errors.EngineError.bad_request("data_dir must not be empty"))
+    }
+    let hash = blake3_hex(data.view_of())
+    let rel_path = expected_rel_path(hash)
+    let shard_dir = join_path(dir, "blobs/${hash[0..2]}")
+    let full_path = join_path(dir, rel_path)
+    let ctype = if content_type.trim().is_empty() { "application/octet-stream" } else { content_type.trim().clone() }
+    let size_bytes = data.len().to_i64()
+    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
+
+    let io_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(shard_dir)?
+        if std.sys.Fs.exists(full_path)? {
+            tighten_blob_file_mode(full_path)?
+        } else {
+            write_blob_file_0600(full_path, data.view_of())?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if io_res is .Err(io_err) {
+        return .Err(dagblood.errors.EngineError.internal("storage_io_error", "failed to write blob $hash: $io_err"))
+    }
+
+    let _ = sql"INSERT OR IGNORE INTO blobs (hash, size_bytes, content_type, rel_path, created_at_ms) VALUES ($hash, $size_bytes, $ctype, $rel_path, $ts)".exec()?
+    let stored = sql"SELECT hash, size_bytes, content_type, rel_path, created_at_ms FROM blobs WHERE hash = $hash".query_one<BlobMeta>()?
+    .Ok(stored)
+}
+
+/// Read a content-addressed blob by BLAKE3 hash and verify integrity on read.
+pub fn get_blob(
+    data_dir: str,
+    hash: str,
+) -> Result<Vec<u8>, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let dir = data_dir.trim().clone()
+    if dir.is_empty() {
+        return .Err(dagblood.errors.EngineError.bad_request("data_dir must not be empty"))
+    }
+    if !is_valid_blake3_hex(hash) {
+        return .Err(dagblood.errors.EngineError.bad_request("invalid blake3 hash"))
+    }
+    let meta_opt = sql"SELECT hash, size_bytes, content_type, rel_path, created_at_ms FROM blobs WHERE hash = $hash".query_opt<BlobMeta>()?
+    let .Some(meta) = meta_opt else {
+        return .Err(dagblood.errors.EngineError.not_found("blob not found: $hash"))
+    }
+    let expected_rel = expected_rel_path(hash)
+    if meta.rel_path != expected_rel {
+        return .Err(dagblood.errors.EngineError.internal("blob_integrity_error", "unexpected blob path metadata for $hash"))
+    }
+    let full_path = join_path(dir, expected_rel)
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try {
+        let b = std.sys.Fs.read_regular_bounded_nofollow(full_path, MAX_BLOB_BYTES)?
+        .Ok(b.into_vec())
+    } catch {
+        e => .Err(e)
+    }
+    let bytes = match raw_res {
+        .Ok(v) => v
+        .Err(io_err) => return .Err(dagblood.errors.EngineError.internal("storage_io_error", "failed to read blob $hash: $io_err"))
+    }
+    let actual_hash = blake3_hex(bytes.view_of())
+    if actual_hash != hash {
+        return .Err(dagblood.errors.EngineError.internal("blob_integrity_error", "blake3 mismatch for blob $hash"))
+    }
+    .Ok(move bytes)
+}
+
+priv fn next_snapshot_revision(run_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let max_rev = sql"SELECT coalesce(max(revision), 0) FROM run_snapshots WHERE run_id = $run_id".scalar<i64>()?
+    max_rev + 1
+}
+
+priv fn part_meta_json(name: str, meta: BlobMeta) -> str {
+    "{\"part_name\":${dagblood.json.quote(name)},\"blob_hash\":${dagblood.json.quote(meta.hash)},\"size_bytes\":${meta.size_bytes},\"content_type\":${dagblood.json.quote(meta.content_type)},\"rel_path\":${dagblood.json.quote(meta.rel_path)}}"
+}
+
+priv fn has_name(seen: Vec<str>, target: str) -> bool {
+    for s in seen {
+        if s == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Persist a multipart checkpoint: redact `state_json`, store binary parts as `0600` BLAKE3 blobs,
+/// allocate a monotonic revision, record metadata, and emit `"snapshot.saved"`.
+pub fn save_multipart_checkpoint(
+    data_dir: str,
+    run_id: str,
+    step_id: str,
+    kind: str,
+    state_json: str,
+    parts: Vec<BlobPart>,
+    now_ms: i64 = 0,
+) -> Result<RunSnapshot, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return .Err(dagblood.errors.EngineError.not_found("run not found: $run_id"))
+    }
+    let seen_names: Vec<str> = []
+    for p in parts {
+        let pname = p.name.trim().clone()
+        if pname.is_empty() {
+            return .Err(dagblood.errors.EngineError.bad_request("checkpoint part name must not be empty"))
+        }
+        if has_name(seen_names, pname) {
+            return .Err(dagblood.errors.EngineError.bad_request("duplicate checkpoint part name: $pname"))
+        }
+        seen_names.push(pname)
+    }
+
+    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
+    let eff_kind = if kind.trim().is_empty() { "checkpoint" } else { kind.trim().clone() }
+    let safe_state = dagblood.store.redact_text(if state_json.trim().is_empty() { "{}" } else { state_json })?
+
+    let refs: Vec<(str, str)> = []
+    let part_items: Vec<str> = []
+    for p in parts {
+        let pname = p.name.trim().clone()
+        let meta = match put_blob(data_dir, p.content_type, p.data, ts)? {
+            .Ok(m) => m
+            .Err(e) => return .Err(e)
+        }
+        refs.push((pname.clone(), meta.hash.clone()))
+        part_items.push(part_meta_json(pname, meta))
+    }
+    let parts_json = dagblood.json.raw_array_json(part_items)
+    let rev = next_snapshot_revision(run_id)?
+    let _ = sql"INSERT INTO run_snapshots (run_id, step_id, revision, kind, state_json, parts_json, created_at_ms) VALUES ($run_id, $step_id, $rev, $eff_kind, $safe_state, $parts_json, $ts)".exec()?
+    let snap_id = sql"SELECT last_insert_rowid()".scalar<i64>()?
+    for r in refs {
+        let _ = sql"INSERT INTO snapshot_blob_refs (snapshot_id, part_name, blob_hash) VALUES ($snap_id, ${r.0}, ${r.1})".exec()?
+    }
+    let ev_payload = "{\"snapshot_id\":$snap_id,\"revision\":$rev,\"kind\":${dagblood.json.quote(eff_kind)},\"parts_count\":${refs.len()}}"
+    dagblood.store.append_event(run_id, step_id, "snapshot.saved", 0, 0, ev_payload, ts)?
+    let snap = sql"SELECT id, run_id, step_id, revision, kind, state_json, parts_json, created_at_ms FROM run_snapshots WHERE id = $snap_id".query_one<RunSnapshot>()?
+    .Ok(snap)
+}
+
+/// List snapshots for a run ordered by ascending revision (`404` if run does not exist).
+pub fn list_run_snapshots(
+    run_id: str,
+) -> Result<Vec<RunSnapshot>, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return .Err(dagblood.errors.EngineError.not_found("run not found: $run_id"))
+    }
+    let rows = sql"SELECT id, run_id, step_id, revision, kind, state_json, parts_json, created_at_ms FROM run_snapshots WHERE run_id = $run_id ORDER BY revision ASC".query_as<RunSnapshot>()?
+    .Ok(move rows)
+}
+
+/// Fetch one snapshot for `(run_id, revision)`.
+pub fn get_run_snapshot(
+    run_id: str,
+    revision: i64,
+) -> Option<RunSnapshot> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, run_id, step_id, revision, kind, state_json, parts_json, created_at_ms FROM run_snapshots WHERE run_id = $run_id AND revision = $revision".query_opt<RunSnapshot>()?
+}
+
+/// List content-addressed blob metadata ordered newest first.
+pub fn list_blobs(limit: i64 = 200) -> Vec<BlobMeta> needs { sql.Db } fails { sql.Error } {
+    let eff = if limit <= 0 { 200 } else if limit > 1000 { 1000 } else { limit }
+    sql"SELECT hash, size_bytes, content_type, rel_path, created_at_ms FROM blobs ORDER BY created_at_ms DESC, hash ASC LIMIT $eff".query_as<BlobMeta>()?
+}
+
+/// Return `(blob_count, total_bytes)` across all stored blobs.
+pub fn blob_storage_stats() -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT count(*) AS cnt, coalesce(sum(size_bytes), 0) AS total_bytes FROM blobs".query_one<BlobStatsRow>()?
+    (row.cnt, row.total_bytes)
+}
+
+priv fn restore_step_array(
+    run_id: str,
+    items: Vec<dagblood.json.JsonVal>,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let restored: i64 = 0
+    for item in items {
+        let sid = item.str_or("step_id", "")
+        if sid.is_empty() {
+            continue
+        }
+        let ckpt_opt = item.get("checkpoint_data")
+        let out_opt = item.get("output_json")
+        if ckpt_opt is .Some(.Str(ckpt)) {
+            let safe_ckpt = dagblood.store.redact_text(ckpt)?
+            let n = sql"UPDATE step_states SET checkpoint_data = $safe_ckpt WHERE run_id = $run_id AND step_id = $sid".exec()?
+            if n > 0 { restored += 1 }
+        }
+        if out_opt is .Some(.Str(out_s)) {
+            let safe_out = dagblood.store.redact_text(out_s)?
+            let n = sql"UPDATE step_states SET output_json = $safe_out WHERE run_id = $run_id AND step_id = $sid".exec()?
+            if n > 0 && ckpt_opt is .None { restored += 1 }
+        }
+    }
+    restored
+}
+
+priv fn apply_snapshot_state(
+    run_id: str,
+    snap: RunSnapshot,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let safe_state = dagblood.store.redact_text(snap.state_json)?
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(safe_state)
+    let restored: i64 = 0
+    let handled_structured = false
+    if parsed_opt is .Some(.Obj(_)) {
+        let obj = parsed_opt ?? dagblood.json.JsonVal.Null
+        match obj.get("output") {
+            .Some(out_v) => {
+                let out_s = match out_v {
+                    .Str(s) => s.clone()
+                    other => other.to_json()
+                }
+                let safe_out = dagblood.store.redact_text(out_s)?
+                let _ = sql"UPDATE runs SET output_json = $safe_out WHERE id = $run_id".exec()?
+                handled_structured = true
+            }
+            .None => ()
+        }
+        match obj.get("step_states") {
+            .Some(.Arr(items)) => {
+                restored = restore_step_array(run_id, items)?
+                handled_structured = true
+            }
+            .Some(_) => ()
+            .None => ()
+        }
+    }
+    if !handled_structured {
+        if !snap.step_id.is_empty() {
+            let n = sql"UPDATE step_states SET checkpoint_data = $safe_state WHERE run_id = $run_id AND step_id = ${snap.step_id}".exec()?
+            restored = n
+        } else {
+            let _ = sql"UPDATE runs SET output_json = $safe_state WHERE id = $run_id".exec()?
+        }
+    }
+    restored
+}
+
+/// Restore a run's checkpoint state and optional binary blob parts WITHOUT re-running
+/// workflow initialization side effects or changing step/run execution statuses.
+pub fn restore_run_from_snapshot(
+    data_dir: str,
+    run_id: str,
+    revision: i64,
+    load_parts: bool = true,
+    now_ms: i64 = 0,
+) -> Result<RestoredSnapshot, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return .Err(dagblood.errors.EngineError.not_found("run not found: $run_id"))
+    }
+    let snap_opt = get_run_snapshot(run_id, revision)?
+    let .Some(snap) = snap_opt else {
+        return .Err(dagblood.errors.EngineError.not_found("snapshot revision $revision not found for run $run_id"))
+    }
+    let refs = sql"SELECT snapshot_id, part_name, blob_hash FROM snapshot_blob_refs WHERE snapshot_id = ${snap.id} ORDER BY part_name ASC".query_as<SnapshotBlobRefRow>()?
+    let parts: Vec<BlobPart> = []
+    if load_parts {
+        for r in refs {
+            let meta_opt = sql"SELECT hash, size_bytes, content_type, rel_path, created_at_ms FROM blobs WHERE hash = ${r.blob_hash}".query_opt<BlobMeta>()?
+            let ctype = match meta_opt {
+                .Some(m) => m.content_type
+                .None => "application/octet-stream"
+            }
+            let bytes = match get_blob(data_dir, r.blob_hash)? {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            parts.push(BlobPart { name: r.part_name.clone(), content_type: ctype, data: move bytes })
+        }
+    }
+    let step_states_restored = apply_snapshot_state(run_id, snap)?
+    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
+    let ev_payload = "{\"snapshot_id\":${snap.id},\"revision\":${snap.revision},\"kind\":${dagblood.json.quote(snap.kind)},\"parts_loaded\":${parts.len()},\"step_states_restored\":$step_states_restored}"
+    dagblood.store.append_event(run_id, snap.step_id, "snapshot.restored", 0, 0, ev_payload, ts)?
+    .Ok(RestoredSnapshot { snapshot: snap, parts: move parts, step_states_restored })
+}
+
+/// Return true if a run status is terminal and eligible for retention pruning.
+pub fn is_terminal_status(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled" || status == "timed_out"
+}
+
+priv fn build_terminal_snapshot_json(
+    run_id: str,
+    status: str,
+    output_json: str,
+) -> str needs { sql.Db } fails { sql.Error } {
+    let steps = sql"SELECT step_id, status, checkpoint_data, output_json FROM step_states WHERE run_id = $run_id ORDER BY step_id ASC".query_as<StepSnapshotRow>()?
+    let items: Vec<str> = []
+    for s in steps {
+        items.push("{\"step_id\":${dagblood.json.quote(s.step_id)},\"status\":${dagblood.json.quote(s.status)},\"checkpoint_data\":${dagblood.json.quote(s.checkpoint_data)},\"output_json\":${dagblood.json.quote(s.output_json)}}")
+    }
+    let out_field = if output_json.trim().is_empty() { "{}" } else { output_json.clone() }
+    let raw = "{\"run_id\":${dagblood.json.quote(run_id)},\"status\":${dagblood.json.quote(status)},\"output\":${dagblood.json.quote(out_field)},\"step_states\":${dagblood.json.raw_array_json(items)}}"
+    dagblood.store.redact_text(raw)?
+}
+
+priv fn ensure_terminal_snapshot(
+    run_id: str,
+    status: str,
+    output_json: str,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let existing = sql"SELECT count(*) FROM run_snapshots WHERE run_id = $run_id AND kind = ${"terminal"}".scalar<i64>()?
+    if existing > 0 {
+        return false
+    }
+    let state_json = build_terminal_snapshot_json(run_id, status, output_json)?
+    let rev = next_snapshot_revision(run_id)?
+    let _ = sql"INSERT INTO run_snapshots (run_id, step_id, revision, kind, state_json, parts_json, created_at_ms) VALUES ($run_id, ${""}, $rev, ${"terminal"}, $state_json, ${"[]"}, $now_ms)".exec()?
+    true
+}
+
+priv fn prune_run_events(
+    run_id: str,
+    keep_events: i64,
+) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    if keep_events == 0 {
+        let max_seq = sql"SELECT coalesce(max(seq), 0) FROM events WHERE run_id = $run_id".scalar<i64>()?
+        let deleted = sql"DELETE FROM events WHERE run_id = $run_id".exec()?
+        let wm = if deleted > 0 { max_seq + 1 } else { 0 }
+        return (deleted, wm)
+    }
+    let min_kept = sql"SELECT min(seq) FROM (SELECT seq FROM events WHERE run_id = $run_id ORDER BY seq DESC LIMIT $keep_events)".scalar<i64>()?
+    let deleted = sql"DELETE FROM events WHERE run_id = $run_id AND seq < $min_kept".exec()?
+    let wm = if deleted > 0 { min_kept } else { 0 }
+    (deleted, wm)
+}
+
+priv fn prune_run_task_logs(
+    run_id: str,
+    keep_events: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    if keep_events == 0 {
+        return sql"DELETE FROM task_logs WHERE run_id = $run_id".exec()?
+    }
+    let min_kept = sql"SELECT min(id) FROM (SELECT id FROM task_logs WHERE run_id = $run_id ORDER BY id DESC LIMIT $keep_events)".scalar<i64>()?
+    sql"DELETE FROM task_logs WHERE run_id = $run_id AND id < $min_kept".exec()?
+}
+
+/// Prune one terminal run's `events` and `task_logs` down to the last `keep_events` rows (SQLite-only).
+/// Preserves a `kind = 'terminal'` snapshot first, updates `retained_min_seq`, increments
+/// `app_settings("retention_pruned_events_total")`, and never touches `audit_log` or `step_states`.
+pub fn prune_terminal_run(
+    run_id: str,
+    keep_events: i64,
+    now_ms: i64 = 0,
+) -> Result<PruneRunResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if keep_events < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("keep_events must be >= 0"))
+    }
+    let row_opt = sql"SELECT status, output_json FROM runs WHERE id = $run_id".query_opt<RunStatusOutputRow>()?
+    let .Some(row) = row_opt else {
+        return .Err(dagblood.errors.EngineError.not_found("run not found: $run_id"))
+    }
+    if !is_terminal_status(row.status) {
+        return .Ok(PruneRunResult {
+            run_id: run_id.clone(),
+            pruned_events: 0,
+            pruned_task_logs: 0,
+            retained_min_seq: 0,
+            snapshot_preserved: false,
+            total_pruned_events: total_pruned_events()?,
+        })
+    }
+    let ev_count = sql"SELECT count(*) FROM events WHERE run_id = $run_id".scalar<i64>()?
+    let log_count = sql"SELECT count(*) FROM task_logs WHERE run_id = $run_id".scalar<i64>()?
+    let need_ev = ev_count > keep_events
+    let need_log = log_count > keep_events
+    let snapshot_preserved = if need_ev || need_log {
+        ensure_terminal_snapshot(run_id, row.status, row.output_json, now_ms)?
+    } else {
+        false
+    }
+    let (pruned_ev, new_wm): (i64, i64) = if need_ev {
+        prune_run_events(run_id, keep_events)?
+    } else {
+        (0, 0)
+    }
+    if pruned_ev > 0 && new_wm > 0 {
+        let cur_wm = sql"SELECT retained_min_seq FROM runs WHERE id = $run_id".scalar<i64>()?
+        let eff_wm = if new_wm > cur_wm { new_wm } else { cur_wm }
+        let _ = dagblood.streams.set_run_retained_watermark(run_id, eff_wm)?
+    }
+    let pruned_logs = if need_log {
+        prune_run_task_logs(run_id, keep_events)?
+    } else {
+        0
+    }
+    let total_after = add_pruned_events_total(pruned_ev)?
+    let final_wm = sql"SELECT retained_min_seq FROM runs WHERE id = $run_id".scalar<i64>()?
+    .Ok(PruneRunResult {
+        run_id: run_id.clone(),
+        pruned_events: pruned_ev,
+        pruned_task_logs: pruned_logs,
+        retained_min_seq: final_wm,
+        snapshot_preserved,
+        total_pruned_events: total_after,
+    })
+}
+
+/// Prune all terminal runs down to the last `keep_events` events and task logs (SQLite-only).
+pub fn prune_terminal_runs(
+    keep_events: i64,
+    now_ms: i64 = 0,
+) -> Result<PruneAllResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if keep_events < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("keep_events must be >= 0"))
+    }
+    let ids = sql"SELECT id FROM runs WHERE status IN (${"completed"}, ${"failed"}, ${"cancelled"}, ${"timed_out"}) ORDER BY completed_at_ms ASC, id ASC".query_as<RunIdOnly>()?
+    let runs_scanned: i64 = 0
+    let pruned_events: i64 = 0
+    let pruned_task_logs: i64 = 0
+    let snapshots_preserved: i64 = 0
+    for row in ids {
+        runs_scanned += 1
+        let res = match prune_terminal_run(row.id, keep_events, now_ms)? {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        pruned_events += res.pruned_events
+        pruned_task_logs += res.pruned_task_logs
+        if res.snapshot_preserved {
+            snapshots_preserved += 1
+        }
+    }
+    .Ok(PruneAllResult {
+        runs_scanned,
+        pruned_events,
+        pruned_task_logs,
+        total_pruned_events: total_pruned_events()?,
+        snapshots_preserved,
+    })
+}
+
+/// Serialize one `BlobMeta` row as JSON.
+pub fn blob_meta_to_json(m: BlobMeta) -> str {
+    "{\"hash\":${dagblood.json.quote(m.hash)},\"size_bytes\":${m.size_bytes},\"content_type\":${dagblood.json.quote(m.content_type)},\"rel_path\":${dagblood.json.quote(m.rel_path)},\"created_at_ms\":${m.created_at_ms}}"
+}
+
+/// Serialize one `RunSnapshot` row as JSON with redacted state and multipart metadata.
+pub fn run_snapshot_to_json(s: RunSnapshot) -> str needs { sql.Db } fails { sql.Error } {
+    let safe_state = dagblood.store.redact_text(s.state_json)?
+    let state_out = if safe_state.trim().is_empty() { "{}" } else { safe_state }
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(state_out)
+    let state_json_field = match parsed_opt {
+        .Some(_) => state_out
+        .None => dagblood.json.quote(state_out)
+    }
+    let parts_out = if s.parts_json.trim().is_empty() { "[]" } else { s.parts_json }
+    "{\"id\":${s.id},\"run_id\":${dagblood.json.quote(s.run_id)},\"step_id\":${dagblood.json.quote(s.step_id)},\"revision\":${s.revision},\"kind\":${dagblood.json.quote(s.kind)},\"state\":$state_json_field,\"parts\":$parts_out,\"created_at_ms\":${s.created_at_ms}}"
+}
+
+/// Serialize `PruneAllResult` as JSON.
+pub fn prune_all_to_json(r: PruneAllResult) -> str {
+    "{\"runs_scanned\":${r.runs_scanned},\"pruned_events\":${r.pruned_events},\"pruned_task_logs\":${r.pruned_task_logs},\"total_pruned_events\":${r.total_pruned_events},\"snapshots_preserved\":${r.snapshots_preserved}}"
+}

@@ -1,0 +1,379 @@
+namespace dagblood.tests
+
+layer PolicyLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+layer PolicyReadOnlyCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            readonly: true,
+        }
+    }
+}
+
+layer PolicyNonLoopbackNoAuthCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn pol_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+@derive(sql.Row)
+priv struct PolTokenRow {
+    approval_token: str,
+}
+
+@derive(sql.Row)
+priv struct PolEventPayloadRow {
+    event_type: str,
+    payload_json: str,
+}
+
+priv fn assert_no_approval_tokens_in_text(text: str) needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT approval_token FROM policy_approvals".query_as<PolTokenRow>()?
+    for r in rows {
+        if !r.approval_token.is_empty() {
+            assert !text.contains(r.approval_token)
+        }
+    }
+}
+
+priv fn test_fail_fast_validation() needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // Env middleware validation
+    assert dagblood.policy.parse_and_validate_env_middleware("") is .Ok("[]")
+    assert dagblood.policy.parse_and_validate_env_middleware("   ") is .Ok("[]")
+    assert dagblood.policy.parse_and_validate_env_middleware("{not-json") is .Err(_)
+    assert dagblood.policy.parse_and_validate_env_middleware("{\"name\":\"redaction\"}") is .Err(_)
+    assert dagblood.policy.parse_and_validate_env_middleware("[{\"name\":\"bogus\"}]") is .Err(_)
+    assert dagblood.policy.parse_and_validate_env_middleware("[{\"name\":\"rate_limit\",\"config\":{\"limit\":-1}}]") is .Err(_)
+    assert dagblood.policy.parse_and_validate_env_middleware("[{\"name\":\"budget\",\"config\":{\"max_tokens\":-5}}]") is .Err(_)
+    assert dagblood.policy.parse_and_validate_env_middleware("[{\"name\":\"budget\",\"config\":{\"max_cost\":-0.5}}]") is .Err(_)
+    assert dagblood.policy.parse_and_validate_env_middleware("[{\"name\":\"redaction\",\"secret_scopes\":[\"../bad\"]}]") is .Err(_)
+    assert dagblood.policy.parse_and_validate_env_middleware("[{\"name\":\"redaction\",\"secret_scopes\":[\"bad scope\"]}]") is .Err(_)
+    assert dagblood.policy.parse_and_validate_env_middleware("[{\"name\":\"redaction\",\"secret_scopes\":[\"\"]}]") is .Err(_)
+    assert dagblood.policy.parse_and_validate_env_middleware("[{\"name\":\"redaction\",\"secret_scopes\":[\"prod/*\"]}]") is .Ok(_)
+
+    // Workflow middleware fail-fast (zero persisted rows)
+    let bad_wf = "{\"name\":\"wf-bad-mw\",\"middleware\":[{\"name\":\"unknown_mw\"}],\"steps\":[{\"id\":\"s1\",\"task\":\"t1\"}]}"
+    assert dagblood.engine.register_workflow(bad_wf, "tester", 100)? is .Err(_)
+    assert sql"SELECT count(*) FROM workflow_defs WHERE name = ${"wf-bad-mw"}".scalar<i64>()? == 0
+
+    let bad_scope_wf = "{\"name\":\"wf-bad-scope\",\"middleware\":[{\"name\":\"redaction\",\"secret_scopes\":[\"a/../b\"]}],\"steps\":[{\"id\":\"s1\",\"task\":\"t1\"}]}"
+    assert dagblood.engine.register_workflow(bad_scope_wf, "tester", 100)? is .Err(_)
+    assert sql"SELECT count(*) FROM workflow_defs WHERE name = ${"wf-bad-scope"}".scalar<i64>()? == 0
+
+    // Tool middleware fail-fast (400, zero persisted rows)
+    let bad_tool_req = dagblood.tools.RegisterToolRequest {
+        name: "bad.mw.tool",
+        version: "1.0.0",
+        transport_kind: "http",
+        commands_json: "{\"url\":\"http://127.0.0.1:9000/ok\"}",
+        middleware_json: "[{\"name\":\"not_real\"}]",
+    }
+    let bad_tool_res = dagblood.tools.register_tool(bad_tool_req, 100)?
+    assert bad_tool_res is .Err(e) && e.status == 400
+    assert sql"SELECT count(*) FROM tools_revisions WHERE name = ${"bad.mw.tool"}".scalar<i64>()? == 0
+
+    let bad_tool_scope = dagblood.tools.RegisterToolRequest {
+        name: "bad.scope.tool",
+        version: "1.0.0",
+        transport_kind: "http",
+        commands_json: "{\"url\":\"http://127.0.0.1:9000/ok\"}",
+        middleware_json: "[{\"name\":\"redaction\",\"secret_scopes\":[\"prod/../x\"]}]",
+    }
+    let bad_scope_res = dagblood.tools.register_tool(bad_tool_scope, 100)?
+    assert bad_scope_res is .Err(e) && e.status == 400
+    assert sql"SELECT count(*) FROM tools_revisions WHERE name = ${"bad.scope.tool"}".scalar<i64>()? == 0
+}
+
+priv fn test_path_containment_and_metering() needs { sql.Db } fails { sql.Error } {
+    assert dagblood.policy.validate_path_containment("/var/run/ws", "reports/out.json") is .Ok("/var/run/ws/reports/out.json")
+    assert dagblood.policy.validate_path_containment("/var/run/ws", "../etc/passwd") is .Err(_)
+    assert dagblood.policy.validate_path_containment("/var/run/ws", "a/../../b") is .Err(_)
+    assert dagblood.policy.validate_path_containment("/var/run/ws", "/etc/passwd") is .Err(_)
+    assert dagblood.policy.validate_path_containment("/var/run/ws", "a\\b") is .Err(_)
+    assert dagblood.policy.validate_path_containment("/var/run/ws", "a\0b") is .Err(_)
+    assert dagblood.policy.check_path_policy_config("{\"root_dir\":\"/ws\",\"allowed_prefixes\":[\"out/\"],\"denied_extensions\":[\".exe\"]}", "{\"path\":\"out/data.txt\"}") is .Ok(())
+    assert dagblood.policy.check_path_policy_config("{\"root_dir\":\"/ws\",\"allowed_prefixes\":[\"out/\"],\"denied_extensions\":[\".exe\"]}", "{\"path\":\"src/data.txt\"}") is .Err(_)
+    assert dagblood.policy.check_path_policy_config("{\"root_dir\":\"/ws\",\"allowed_prefixes\":[\"out/\"],\"denied_extensions\":[\".exe\"]}", "{\"path\":\"out/run.exe\"}") is .Err(_)
+
+    // Shared metering core
+    let rid = "run-m1"
+    dagblood.metering.record_usage(rid, "wf-m", "s1", 0, 120, 0.25, 512, 1, "test", 1000)?
+    let tot = dagblood.metering.run_usage_totals(rid)?
+    assert tot.tokens == 120
+    assert tot.bytes == 512
+    assert tot.calls == 1
+    assert dagblood.metering.check_budget("run-m1", 200, 1.0, 1024, 2)? is .Ok(_)
+    let over_tok = dagblood.metering.check_budget("run-m1", 100, 0.0, 0, 0)?
+    assert over_tok is .Err(e) && e.status == 429 && e.code == "budget_exceeded"
+    let over_calls = dagblood.metering.check_budget("run-m1", 0, 0.0, 0, 1)?
+    assert over_calls is .Err(e) && e.status == 429 && e.code == "budget_exceeded"
+}
+
+priv fn collect_mw_stages(run_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT event_type, payload_json FROM events WHERE run_id = $run_id AND event_type IN (${"policy.middleware.allow"}, ${"policy.middleware.deny"}, ${"policy.middleware.pending"}) ORDER BY seq ASC".query_as<PolEventPayloadRow>()?
+    let out: Vec<str> = []
+    for r in rows {
+        let p = try { dagblood.json.parse(r.payload_json)? } catch { _ => continue }
+        let st = p.str_or("stage", "")
+        let mw = p.str_or("middleware", "")
+        out.push("$st:$mw")
+    }
+    move out
+}
+
+priv fn test_order_effects_and_replay() needs { sql.Db, std.sys.Random, http.Client, http.ClientStubCtrl } fails { sql.Error } {
+    // Seed secret for redaction + secret_scopes test
+    let canary = "CANARY_POL_SECRET_4422"
+    let _ = dagblood.secrets.create_secret("prod/pol-key", canary, "admin", 2000)?
+
+    // Configure env middleware (stage 1: redaction)
+    dagblood.store.app_setting_put("dagblood_middleware", "[{\"name\":\"redaction\"}]")?
+
+    // Register a tool with stage 3 middleware: budget + rate_limit
+    let _ = dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+        name: "pol.echo",
+        version: "1.0.0",
+        transport_kind: "http",
+        commands_json: "{\"url\":\"http://127.0.0.1:9099/echo\",\"method\":\"POST\"}",
+        middleware_json: "[{\"name\":\"rate_limit\",\"config\":{\"limit\":1,\"window_ms\":60000,\"key\":\"pol-tool-key\"}},{\"name\":\"budget\",\"config\":{\"max_calls\":2}}]",
+    }, 2000)?
+
+    // Register workflow with stage 2 middleware: path_policy + pinned tool
+    let wf_json = "{\"name\":\"wf-pol-order\",\"middleware\":[{\"name\":\"path_policy\",\"config\":{\"root_dir\":\"/ws\",\"allowed_prefixes\":[\"ok/\"]}}],\"steps\":[{\"id\":\"call\",\"tool\":{\"name\":\"pol.echo\",\"version\":\"1.0.0\"}}]}"
+    assert dagblood.engine.register_workflow(wf_json, "tester", 2000)? is .Ok(_)
+
+    // Stub outbound HTTP response
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/echo", 200, "{\"echo\":\"ok\"}")
+
+    // 1. Task dispatch executes env:redaction -> workflow:path_policy -> tool:rate_limit -> tool:budget
+    let run_res = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+        workflow_name: "wf-pol-order",
+        input_json: "{\"path\":\"ok/file.txt\",\"secret\":\"$canary\"}",
+    }, 2000)?
+    let .Ok(run) = run_res else {
+        assert false
+        return
+    }
+    let stages = collect_mw_stages(run.id)?
+    assert stages.len() == 4
+    assert stages[0] == "env:redaction"
+    assert stages[1] == "workflow:path_policy"
+    assert stages[2] == "tool:rate_limit"
+    assert stages[3] == "tool:budget"
+
+    // Verify redaction scrubbed canary from queued task payload
+    let q_payload = sql"SELECT payload_json FROM task_queue WHERE run_id = ${run.id} LIMIT 1".scalar<str>()?
+    assert !q_payload.contains(canary)
+    assert q_payload.contains("[REDACTED]")
+
+    // Verify replay hits on drain_host_tool_tasks (rate_limit_hits count stays 1, does NOT 429!)
+    let rl_before = sql"SELECT count(*) FROM rate_limit_hits".scalar<i64>()?
+    assert rl_before == 1
+    let drained = dagblood.engine.drain_host_tool_tasks(2100)?
+    assert drained == 1
+    let rl_after = sql"SELECT count(*) FROM rate_limit_hits".scalar<i64>()?
+    assert rl_after == 1
+
+    // Verify metering hook recorded calls=1 and response bytes in usage_ledger
+    let tot = dagblood.metering.run_usage_totals(run.id)?
+    assert tot.calls == 1
+    assert tot.bytes > 0
+
+    // Direct invoke_tool with same run/step/iter/seq=1 also replays deterministically without adding rate_limit_hits
+    let inv_replay = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+        name: "pol.echo",
+        version: "1.0.0",
+        args_json: "{\"path\":\"ok/file.txt\"}",
+        workflow_name: "wf-pol-order",
+        run_id: run.id.clone(),
+        step_id: "call",
+        iteration: 0,
+        seq: 1,
+        workflow_middleware_json: "[{\"name\":\"path_policy\",\"config\":{\"root_dir\":\"/ws\",\"allowed_prefixes\":[\"ok/\"]}}]",
+    }, 2200)?
+    assert inv_replay is .Ok(_)
+    assert sql"SELECT count(*) FROM rate_limit_hits".scalar<i64>()? == 1
+
+    // Different seq with same rate_limit bucket hits 429 rate_limited
+    let inv_rl = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+        name: "pol.echo",
+        version: "1.0.0",
+        args_json: "{\"path\":\"ok/file.txt\"}",
+        workflow_name: "wf-pol-order",
+        run_id: run.id.clone(),
+        step_id: "call",
+        iteration: 0,
+        seq: 9,
+        workflow_middleware_json: "[{\"name\":\"path_policy\",\"config\":{\"root_dir\":\"/ws\",\"allowed_prefixes\":[\"ok/\"]}}]",
+    }, 2200)?
+    assert inv_rl is .Err(e) && e.status == 429 && e.code == "rate_limited"
+
+    // Secret scopes allow/deny via T2 authority kernel
+    let _ = dagblood.authority.create_card("secret(ops) @ alice : read : prod/pol-key", "", "admin", 2300)?
+    let denied_scope = dagblood.policy.evaluate_chain(dagblood.policy.PolicyContext {
+        run_id: "run-scope-deny",
+        step_id: "s1",
+        actor: "mallory",
+        owner: "ops",
+        env_middleware_json: "[]",
+        workflow_middleware_json: "[{\"name\":\"redaction\",\"secret_scopes\":[\"prod/pol-key\"]}]",
+    }, 2300)?
+    assert denied_scope is .Err(e) && e.status == 403
+
+    let allowed_scope = dagblood.policy.evaluate_chain(dagblood.policy.PolicyContext {
+        run_id: "run-scope-allow",
+        step_id: "s1",
+        actor: "alice",
+        owner: "ops",
+        env_middleware_json: "[]",
+        workflow_middleware_json: "[{\"name\":\"redaction\",\"secret_scopes\":[\"prod/pol-key\"]}]",
+    }, 2300)?
+    assert allowed_scope is .Ok(sc_out) && sc_out.executed_stages.len() == 1 && sc_out.executed_stages[0] == "workflow:redaction"
+}
+
+priv fn test_approval_rest_and_console() needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, http.HostLookup, http.Client } fails { sql.Error, datastar.DatastarError } {
+    dagblood.store.app_setting_put("dagblood_middleware", "[]")?
+
+    // Trigger approval middleware -> pending row + 409 approval_pending
+    let apr_ctx = dagblood.policy.PolicyContext {
+        run_id: "run-apr-1",
+        step_id: "s-apr",
+        iteration: 0,
+        seq: 1,
+        actor: "agent-1",
+        env_middleware_json: "[]",
+        workflow_middleware_json: "[{\"name\":\"approval\",\"config\":{\"reason\":\"human check\"}}]",
+    }
+    let first = dagblood.policy.evaluate_chain(apr_ctx, 3000)?
+    assert first is .Err(e) && e.status == 409 && e.code == "approval_pending"
+    assert sql"SELECT count(*) FROM policy_approvals".scalar<i64>()? == 1
+
+    // Replay while pending -> still 409, NO second policy_approvals row
+    let second = dagblood.policy.evaluate_chain(apr_ctx, 3001)?
+    assert second is .Err(e) && e.status == 409
+    assert sql"SELECT count(*) FROM policy_approvals".scalar<i64>()? == 1
+
+    let apr_id = sql"SELECT id FROM policy_approvals LIMIT 1".scalar<str>()?
+    let apr_tok = sql"SELECT approval_token FROM policy_approvals WHERE id = $apr_id".scalar<str>()?
+    assert apr_tok.len() == 64
+
+    let lint_cfg = datastar.lint.LintConfig {
+        allowed_data_attrs: ["data-rid", "data-sid", "data-tid", "data-en", "data-dag-json", "data-step-states"],
+    }
+
+    // REST API checks (GET /v1/policies, GET /v1/policies/decisions, POST /v1/policies/approvals/{id}/resolve)
+    provide { PolicyLoopbackCfg, dagblood.api.DagBloodApp } {
+        let r_pol = http.call(.Get, "/v1/policies")
+        assert r_pol.status == 200
+        let pol_body = pol_body_str(r_pol)
+        assert pol_body.contains("\"order\":[\"env\",\"workflow\",\"tool\"]")
+        assert pol_body.contains(apr_id)
+        assert_no_approval_tokens_in_text(pol_body)?
+
+        let r_dec = http.call(.Get, "/v1/policies/decisions")
+        assert r_dec.status == 200
+        let dec_body = pol_body_str(r_dec)
+        assert dec_body.contains("policy.middleware.pending")
+        assert_no_approval_tokens_in_text(dec_body)?
+
+        // Console /console/policies HTML markers + datastar.lint + zero approval_token
+        let r_con = http.call(.Get, "/console/policies")
+        assert r_con.status == 200
+        let html = pol_body_str(r_con)
+        assert html.contains("Policies")
+        assert html.contains("/console/policies")
+        assert html.contains("env &rarr; workflow/tool &rarr; tool")
+        assert html.contains("Approve")
+        assert html.contains("Reject")
+        assert html.contains("tbl-scroll")
+        assert html.contains("focus-visible")
+        assert html.contains("data-nonce=")
+        assert_no_approval_tokens_in_text(html)?
+        datastar.lint.assert_no_errors(datastar.lint.lint_html(html, lint_cfg))?
+
+        // Datastar partial SSE exchange check
+        let dash_html = pol_body_str(http.call(.Get, "/console/"))
+        let ds_pol = http.call(.Get, "/console/policies", "Datastar-Request: true\r\n", "")
+        assert ds_pol.status == 200
+        let ds_body = pol_body_str(ds_pol)
+        assert !ds_body.contains("<!DOCTYPE html>")
+        assert ds_body.contains("Policies")
+        assert_no_approval_tokens_in_text(ds_body)?
+        datastar.lint.assert_no_errors(datastar.lint.lint_exchange(dash_html, ds_body, lint_cfg))?
+
+        // First resolve succeeds (200), second resolve fails with single-use CAS 409
+        let r_res1 = http.call(.Post, "/v1/policies/approvals/$apr_id/resolve", "", "{\"approved\":true,\"actor\":\"ops\",\"reason\":\"lgtm\"}")
+        assert r_res1.status == 200
+        let b1 = pol_body_str(r_res1)
+        assert b1.contains("\"approved\":true")
+        assert_no_approval_tokens_in_text(b1)?
+
+        let r_res2 = http.call(.Post, "/v1/policies/approvals/$apr_id/resolve", "", "{\"approved\":false,\"actor\":\"ops\",\"reason\":\"double\"}")
+        assert r_res2.status == 409
+    }
+
+    // Replaying after approval passes WITHOUT adding a policy_approvals row or mutating approval_token
+    let third = dagblood.policy.evaluate_chain(apr_ctx, 3050)?
+    assert third is .Ok(out) && out.replayed_count == 1
+    assert sql"SELECT count(*) FROM policy_approvals".scalar<i64>()? == 1
+    let apr_tok_after = sql"SELECT approval_token FROM policy_approvals WHERE id = $apr_id".scalar<str>()?
+    assert apr_tok_after == apr_tok
+
+    // Console readonly -> 403 on POST
+    provide { PolicyReadOnlyCfg, dagblood.api.DagBloodApp } {
+        let r_ro_get = http.call(.Get, "/console/policies")
+        assert r_ro_get.status == 200
+        assert pol_body_str(r_ro_get).contains("disabled")
+        let r_ro_post = http.call(.Post, "/console/actions/policies/resolve", "", "approval_id=$apr_id&action=approve")
+        assert r_ro_post.status == 403
+    }
+
+    // Console non-loopback no-auth -> 503
+    provide { PolicyNonLoopbackNoAuthCfg, dagblood.api.DagBloodApp } {
+        let r_503 = http.call(.Get, "/console/policies")
+        assert r_503.status == 503
+    }
+}
+
+test "middleware_order_and_effects_table" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        dagblood.store.migrate()?
+        test_fail_fast_validation()?
+        test_path_containment_and_metering()?
+        test_order_effects_and_replay()?
+        test_approval_rest_and_console()?
+    }
+}

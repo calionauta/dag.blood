@@ -24,8 +24,52 @@ pub fn EngineError.conflict(msg: str) -> EngineError {
     EngineError { status: 409, code: "conflict", message: msg.clone() }
 }
 
+pub fn EngineError.gone(code: str, msg: str) -> EngineError {
+    EngineError { status: 410, code: code.clone(), message: msg.clone() }
+}
+
 pub fn EngineError.unprocessable(msg: str) -> EngineError {
     EngineError { status: 422, code: "unprocessable", message: msg.clone() }
+}
+
+pub fn EngineError.approval_pending(msg: str) -> EngineError {
+    EngineError { status: 409, code: "approval_pending", message: msg.clone() }
+}
+
+pub fn EngineError.too_many_requests(msg: str) -> EngineError {
+    EngineError { status: 429, code: "rate_limited", message: msg.clone() }
+}
+
+pub fn EngineError.budget_exceeded(msg: str) -> EngineError {
+    EngineError { status: 429, code: "budget_exceeded", message: msg.clone() }
+}
+
+pub fn EngineError.budget_force_stopped(msg: str) -> EngineError {
+    EngineError { status: 429, code: "budget_force_stopped", message: msg.clone() }
+}
+
+pub fn EngineError.quota_exceeded(msg: str) -> EngineError {
+    EngineError { status: 429, code: "quota_exceeded", message: msg.clone() }
+}
+
+pub fn EngineError.forbidden_code(code: str, msg: str) -> EngineError {
+    EngineError { status: 403, code: code.clone(), message: msg.clone() }
+}
+
+pub fn EngineError.conflict_code(code: str, msg: str) -> EngineError {
+    EngineError { status: 409, code: code.clone(), message: msg.clone() }
+}
+
+pub fn EngineError.payload_too_large(code: str, msg: str) -> EngineError {
+    EngineError { status: 413, code: code.clone(), message: msg.clone() }
+}
+
+pub fn EngineError.gateway_timeout(code: str, msg: str) -> EngineError {
+    EngineError { status: 504, code: code.clone(), message: msg.clone() }
+}
+
+pub fn EngineError.internal(code: str, msg: str) -> EngineError {
+    EngineError { status: 500, code: code.clone(), message: msg.clone() }
 }
 
 pub fn EngineError.to_json(e: EngineError) -> str {

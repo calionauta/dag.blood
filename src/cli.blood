@@ -55,7 +55,7 @@ pub fn positional_args(raw: Vec<str>) -> Vec<str> {
     let i: u64 = 0
     while i < raw.len() {
         let a = raw[i]
-        if a == "--server" || a == "--addr" || a == "--db" || a == "--cron" || a == "--webhook" || a == "--subject" || a == "--http-path" || a == "--http-method" || a == "--on-run-terminal" || a == "--tz" || a == "--count" || a == "--workflow" || a == "--state" || a == "--run" || a == "--limit" || a == "--type" || a == "--step" {
+        if a == "--server" || a == "--addr" || a == "--db" || a == "--cron" || a == "--webhook" || a == "--subject" || a == "--http-path" || a == "--http-method" || a == "--on-run-terminal" || a == "--tz" || a == "--count" || a == "--workflow" || a == "--state" || a == "--run" || a == "--limit" || a == "--type" || a == "--step" || a == "--version" || a == "--actor" || a == "--recipient" || a == "--owner" {
             i += 2
             continue
         }
@@ -94,12 +94,16 @@ USAGE:
   dagblood run start <wf> [input-json] | status <id> | inspect <id> | list [--workflow=X] [--state=S]
   dagblood run events <id> [--type=T] [--step=S] | output <id> | cancel <id> | signal <id> <name> <data>
   dagblood run approve <id> <step> <token> | reject <id> <step> <token>
+  dagblood run migrate <id> <def_hash> | pause <id> | resume <id> | revert <id> <revision>
+  dagblood simulate-crash <id> <epoch> <nonce>
+  dagblood tool invoke <name> [--version=<v>] [args-json]
   dagblood trigger create <wf> (--cron=... | --webhook=... | --subject=... | --http-path=... [--http-method=POST] | --on-run-terminal=...)
   dagblood trigger list | enable <id> | disable <id> | test <cron-expr> [--tz=UTC] [--count=5] | delete <id>
   dagblood dlq list [--run=<id>] | replay <seq|--run=<id>> | discard <seq>
 
 FLAGS:
   --server URL   Target dagblood server (env: DAGBLOOD_SERVER, default: http://127.0.0.1:8080)
+  --db PATH      SQLite database path for local commands (env: DAGBLOOD_DB, default: ./dagblood.db)
   --json         Print raw JSON output
 ")?
 }
@@ -147,6 +151,24 @@ pub fn run_remote(
             http_call(.Get, "$base/runs/${pos[2]}/events?type=${dagblood.html.url_encode(ty)}&step=${dagblood.html.url_encode(sp)}", "")?
         }
         ("run", "cancel") if pos.len() > 2 => http_call(.Post, "$base/runs/${pos[2]}/cancel", "{}")?
+        ("run", "migrate") if pos.len() > 3 => {
+            http_call(.Post, "$base/runs/${pos[2]}/migrate", "{\"def_hash\":${dagblood.json.quote(pos[3])}}")?
+        }
+        ("run", "pause") if pos.len() > 2 => http_call(.Post, "$base/runs/${pos[2]}/pause", "{}")?
+        ("run", "resume") if pos.len() > 2 => http_call(.Post, "$base/runs/${pos[2]}/resume", "{}")?
+        ("run", "revert") if pos.len() > 3 => {
+            let rev = try { std.num.parse_i64(pos[3])? } catch {
+                _ => { std.sys.Stdio.eprintln("run revert requires integer <revision>"); return 1 }
+            }
+            http_call(.Post, "$base/runs/${pos[2]}/revert", "{\"revision\":$rev}")?
+        }
+        ("simulate-crash", _) if pos.len() > 3 => {
+            let epoch = try { std.num.parse_i64(pos[2])? } catch {
+                _ => { std.sys.Stdio.eprintln("simulate-crash requires integer <epoch>"); return 1 }
+            }
+            let step = flag_value(args, "--step") ?? ""
+            http_call(.Post, "$base/runs/${pos[1]}/simulate-crash", "{\"claim_epoch\":$epoch,\"dispatch_nonce\":${dagblood.json.quote(pos[3])},\"step_id\":${dagblood.json.quote(step)}}")?
+        }
         ("run", "signal") if pos.len() > 3 => {
             let data = if pos.len() > 4 { pos[4] } else { "{}" }
             http_call(.Post, "$base/runs/${pos[2]}/signal/${pos[3]}", data)?
@@ -201,6 +223,13 @@ pub fn run_remote(
             }
         }
         ("dlq", "discard") if pos.len() > 2 => http_call(.Post, "$base/dlq/${pos[2]}/discard?hard=true", "{}")?
+        ("tool", "invoke") if pos.len() > 2 => {
+            let ver = flag_value(args, "--version") ?? ""
+            let raw_args = if pos.len() > 3 { pos[3] } else { "{}" }
+            let actor = flag_value(args, "--actor") ?? "cli"
+            let payload = "{\"version\":${dagblood.json.quote(ver)},\"args\":$raw_args,\"actor\":${dagblood.json.quote(actor)}}"
+            http_call(.Post, "$base/v1/tools/${dagblood.html.url_encode(pos[2])}/invoke", payload)?
+        }
         _ => {
             print_help()?
             return 1
@@ -209,6 +238,63 @@ pub fn run_remote(
     let _ = status
     std.sys.Stdio.write_out("$body\n")?
     if status >= 400 { 1 } else { 0 }
+}
+
+/// True when `flag` appears either as `--flag` or `--flag=...`.
+pub fn has_explicit_flag(args: Vec<str>, flag: str) -> bool {
+    let prefix = "${flag}="
+    for a in args {
+        if a == flag || a.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Execute `dagblood tool invoke <name> [--version=<v>] <args_json>` directly via `dagblood.tools.invoke_tool`.
+pub fn run_tool_invoke(
+    args: Vec<str>,
+    pos: Vec<str>,
+    env: str,
+    now_ms: i64,
+) -> i32 needs { sql.Db, std.sys.Stdio, std.sys.Random, http.Client } fails { std.sys.IoError, sql.Error } {
+    if pos.len() < 3 {
+        std.sys.Stdio.eprintln("usage: dagblood tool invoke <name> [--version=<v>] [args-json]")
+        return 1
+    }
+    let name = pos[2].clone()
+    let version = flag_value(args, "--version") ?? ""
+    let args_json = if pos.len() > 3 { pos[3].clone() } else { "{}" }
+    let actor = flag_value(args, "--actor") ?? "cli"
+    let recipient = flag_value(args, "--recipient") ?? ""
+    let owner = flag_value(args, "--owner") ?? ""
+    let wf_name = flag_value(args, "--workflow") ?? ""
+    let run_id = flag_value(args, "--run") ?? ""
+    let step_id = flag_value(args, "--step") ?? ""
+    let worker_grants = dagblood.authority.parse_stored_grants_json(dagblood.store.worker_grants_json(actor)?)
+    let req = dagblood.tools.InvokeToolRequest {
+        name,
+        version,
+        args_json,
+        actor,
+        recipient,
+        owner,
+        env: env.clone(),
+        workflow_name: wf_name,
+        run_id,
+        step_id,
+        worker_grants: move worker_grants,
+    }
+    match dagblood.tools.invoke_tool(req, now_ms)? {
+        .Ok(res) => {
+            std.sys.Stdio.write_out("${res.body_json}\n")?
+            if res.status >= 400 { 1 } else { 0 }
+        }
+        .Err(e) => {
+            std.sys.Stdio.write_out("${e.to_json()}\n")?
+            1
+        }
+    }
 }
 
 /// Scaffold a starter workflow project (`dagblood init <name>`).

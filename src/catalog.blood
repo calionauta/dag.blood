@@ -1,0 +1,220 @@
+namespace dagblood.catalog
+
+/// Full catalog view of a registered immutable tool revision (including MCP-imported tools).
+pub struct CatalogToolEntry {
+    pub name: str,
+    pub version: str,
+    pub revision_hash: str,
+    pub transport_kind: str,
+    pub description: str,
+    pub commands_json: str,
+    pub positional_args_json: str,
+    pub options_json: str,
+    pub constraints_json: str,
+    pub result_schema_json: str,
+    pub error_cases_json: str,
+    pub middleware_json: str,
+}
+
+/// Catalog view of a registered workflow (and callable sub-workflow target).
+pub struct CatalogWorkflowEntry {
+    pub name: str,
+    pub version: str,
+    pub def_hash: str,
+    pub input_schema_json: str,
+    pub steps_json: str,
+    pub step_count: i64,
+    pub referenced_as_sub_workflow: bool,
+}
+
+/// Summary counts for the runtime discovery catalog.
+pub struct CatalogCounts {
+    pub tools: i64,
+    pub mcp_tools: i64,
+    pub workflows: i64,
+    pub sub_workflows: i64,
+}
+
+priv fn raw_obj_or(val: dagblood.json.JsonVal, key: str, fallback: str) -> str {
+    match val.get(key) {
+        .Some(.Null) | .None => fallback.clone()
+        .Some(v) => v.to_json()
+    }
+}
+
+priv fn extract_steps_summary_json(def_val: dagblood.json.JsonVal) -> (str, i64, Vec<str>) {
+    let items: Vec<str> = []
+    let sub_targets: Vec<str> = []
+    let count: i64 = 0
+    if def_val.get("steps") is .Some(.Arr(steps)) {
+        for s in steps {
+            count += 1
+            let sid = s.str_or("id", "")
+            let stype = s.str_or("type", "normal")
+            let task = s.str_or("task", "")
+            let tool_raw = raw_obj_or(s, "tool", "null")
+            if stype == "sub_workflow" {
+                if s.get("config") is .Some(cfg) {
+                    let tgt = cfg.str_or("workflow", "")
+                    if !tgt.is_empty() {
+                        sub_targets.push(tgt)
+                    }
+                }
+            }
+            items.push("{\"id\":${dagblood.json.quote(sid)},\"type\":${dagblood.json.quote(stype)},\"task\":${dagblood.json.quote(task)},\"tool\":$tool_raw}")
+        }
+    }
+    (dagblood.json.raw_array_json(items), count, move sub_targets)
+}
+
+priv fn str_in_vec(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+/// List all immutable tool revisions from `tools_revisions` (including MCP-imported tools).
+pub fn list_catalog_tools() -> Vec<CatalogToolEntry> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms FROM tools_revisions ORDER BY name ASC, version DESC".query_as<dagblood.store.ToolRevisionRow>()?
+    let out: Vec<CatalogToolEntry> = []
+    for r in rows {
+        let safe_cmds = dagblood.store.redact_text(r.commands_json)?
+        out.push(CatalogToolEntry {
+            name: r.name.clone(),
+            version: r.version.clone(),
+            revision_hash: r.revision_hash.clone(),
+            transport_kind: r.transport_kind.clone(),
+            description: r.description.clone(),
+            commands_json: safe_cmds,
+            positional_args_json: r.positional_args_json.clone(),
+            options_json: r.options_json.clone(),
+            constraints_json: r.constraints_json.clone(),
+            result_schema_json: r.result_schema_json.clone(),
+            error_cases_json: r.error_cases_json.clone(),
+            middleware_json: r.middleware_json.clone(),
+        })
+    }
+    move out
+}
+
+/// List all registered workflows enriched with schema and step metadata from `workflow_defs` and `workflow_def_revisions`.
+pub fn list_catalog_workflows() -> Vec<CatalogWorkflowEntry> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs ORDER BY name ASC".query_as<dagblood.store.WorkflowRow>()?
+    let raw_entries: Vec<CatalogWorkflowEntry> = []
+    let sub_refs: Vec<str> = []
+
+    for w in rows {
+        let def_src = match sql"SELECT def_json FROM workflow_def_revisions WHERE def_hash = ${w.def_hash} LIMIT 1".scalar_opt<str>()? {
+            .Some(rev_json) if !rev_json.trim().is_empty() => rev_json
+            _ => w.def_json.clone()
+        }
+        let parsed = try { dagblood.json.parse(def_src)? } catch { _ => dagblood.json.JsonVal.Null }
+        let input_schema = raw_obj_or(parsed, "input_schema", "{}")
+        let safe_schema = dagblood.store.redact_text(input_schema)?
+        let (steps_json, step_count, targets) = extract_steps_summary_json(parsed)
+        for t in targets {
+            if !str_in_vec(sub_refs, t) {
+                sub_refs.push(t.clone())
+            }
+        }
+        raw_entries.push(CatalogWorkflowEntry {
+            name: w.name.clone(),
+            version: w.version.clone(),
+            def_hash: w.def_hash.clone(),
+            input_schema_json: safe_schema,
+            steps_json,
+            step_count,
+            referenced_as_sub_workflow: false,
+        })
+    }
+
+    let out: Vec<CatalogWorkflowEntry> = []
+    for e in raw_entries {
+        out.push(CatalogWorkflowEntry {
+            name: e.name.clone(),
+            version: e.version.clone(),
+            def_hash: e.def_hash.clone(),
+            input_schema_json: e.input_schema_json.clone(),
+            steps_json: e.steps_json.clone(),
+            step_count: e.step_count,
+            referenced_as_sub_workflow: str_in_vec(sub_refs, e.name),
+        })
+    }
+    move out
+}
+
+/// Compute aggregate counts for the discovery catalog.
+pub fn catalog_counts() -> CatalogCounts needs { sql.Db } fails { sql.Error } {
+    let tools = sql"SELECT count(*) FROM tools_revisions".scalar<i64>()?
+    let mcp_tools = sql"SELECT count(*) FROM tools_revisions WHERE transport_kind = ${"mcp"}".scalar<i64>()?
+    let workflows = sql"SELECT count(*) FROM workflow_defs".scalar<i64>()?
+    CatalogCounts {
+        tools,
+        mcp_tools,
+        workflows,
+        sub_workflows: workflows,
+    }
+}
+
+/// Serialize a single catalog tool entry to full JSON.
+pub fn tool_entry_to_json(t: CatalogToolEntry) -> str {
+    "{\"name\":${dagblood.json.quote(t.name)},\"version\":${dagblood.json.quote(t.version)},\"revision_hash\":${dagblood.json.quote(t.revision_hash)},\"transport_kind\":${dagblood.json.quote(t.transport_kind)},\"description\":${dagblood.json.quote(t.description)},\"commands\":${t.commands_json},\"positional_args\":${t.positional_args_json},\"options\":${t.options_json},\"constraints\":${t.constraints_json},\"result_schema\":${t.result_schema_json},\"error_cases\":${t.error_cases_json},\"middleware\":${t.middleware_json}}"
+}
+
+/// Serialize a compact catalog tool entry suitable for worker/planner task context payloads.
+pub fn tool_entry_compact_json(t: CatalogToolEntry) -> str {
+    "{\"name\":${dagblood.json.quote(t.name)},\"version\":${dagblood.json.quote(t.version)},\"transport_kind\":${dagblood.json.quote(t.transport_kind)},\"description\":${dagblood.json.quote(t.description)},\"positional_args\":${t.positional_args_json},\"options\":${t.options_json},\"result_schema\":${t.result_schema_json}}"
+}
+
+/// Serialize a workflow entry to JSON.
+pub fn workflow_entry_to_json(w: CatalogWorkflowEntry) -> str {
+    "{\"name\":${dagblood.json.quote(w.name)},\"version\":${dagblood.json.quote(w.version)},\"def_hash\":${dagblood.json.quote(w.def_hash)},\"input_schema\":${w.input_schema_json},\"steps\":${w.steps_json},\"step_count\":${w.step_count},\"referenced_as_sub_workflow\":${w.referenced_as_sub_workflow}}"
+}
+
+/// Serialize a sub-workflow target entry to JSON.
+pub fn sub_workflow_entry_to_json(w: CatalogWorkflowEntry) -> str {
+    "{\"name\":${dagblood.json.quote(w.name)},\"version\":${dagblood.json.quote(w.version)},\"def_hash\":${dagblood.json.quote(w.def_hash)},\"input_schema\":${w.input_schema_json},\"referenced_as_sub_workflow\":${w.referenced_as_sub_workflow}}"
+}
+
+/// Build the full runtime discovery catalog JSON (`tools`, `workflows`, `sub_workflows`, `counts`).
+pub fn build_catalog_json() -> str needs { sql.Db } fails { sql.Error } {
+    let tools = list_catalog_tools()?
+    let workflows = list_catalog_workflows()?
+    let mcp_n: i64 = 0
+    let tool_items: Vec<str> = []
+    for t in tools {
+        if t.transport_kind == "mcp" {
+            mcp_n += 1
+        }
+        tool_items.push(tool_entry_to_json(t))
+    }
+    let wf_items: Vec<str> = []
+    let sub_items: Vec<str> = []
+    for w in workflows {
+        wf_items.push(workflow_entry_to_json(w.clone()))
+        sub_items.push(sub_workflow_entry_to_json(w))
+    }
+    let counts_json = "{\"tools\":${tool_items.len()},\"mcp_tools\":$mcp_n,\"workflows\":${wf_items.len()},\"sub_workflows\":${sub_items.len()}}"
+    "{\"tools\":${dagblood.json.raw_array_json(tool_items)},\"workflows\":${dagblood.json.raw_array_json(wf_items)},\"sub_workflows\":${dagblood.json.raw_array_json(sub_items)},\"counts\":$counts_json}"
+}
+
+/// Build a compact SQLite-only catalog JSON payload injected into queued worker/planner task contexts.
+pub fn build_compact_catalog_json() -> str needs { sql.Db } fails { sql.Error } {
+    let tools = list_catalog_tools()?
+    let workflows = list_catalog_workflows()?
+    let tool_items: Vec<str> = []
+    for t in tools {
+        tool_items.push(tool_entry_compact_json(t))
+    }
+    let wf_items: Vec<str> = []
+    let sub_items: Vec<str> = []
+    for w in workflows {
+        wf_items.push("{\"name\":${dagblood.json.quote(w.name)},\"version\":${dagblood.json.quote(w.version)},\"def_hash\":${dagblood.json.quote(w.def_hash)},\"input_schema\":${w.input_schema_json},\"steps\":${w.steps_json}}")
+        sub_items.push("{\"name\":${dagblood.json.quote(w.name)},\"version\":${dagblood.json.quote(w.version)},\"def_hash\":${dagblood.json.quote(w.def_hash)},\"input_schema\":${w.input_schema_json}}")
+    }
+    let raw = "{\"tools\":${dagblood.json.raw_array_json(tool_items)},\"workflows\":${dagblood.json.raw_array_json(wf_items)},\"sub_workflows\":${dagblood.json.raw_array_json(sub_items)}}"
+    dagblood.store.redact_text(raw)?
+}

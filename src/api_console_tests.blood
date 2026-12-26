@@ -339,3 +339,620 @@ test "console html and datastar sse pass datastar.lint with zero errors" {
     }
 }
 
+test "authority_routes_and_console" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+
+        // OpenAPI lists authority routes
+        let spec_body = resp_body_str(http.call(.Get, "/openapi.json"))
+        assert spec_body.contains("/v1/authority/cards")
+        assert spec_body.contains("/v1/authority/cards/{id}/revoke")
+        assert spec_body.contains("/v1/authority/decisions")
+
+        // Fail-fast on malformed card creation (4xx, zero rows)
+        let bad_card = http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"bogus(ops) @ * : read : *\"}")
+        assert bad_card.status >= 400 && bad_card.status < 500
+        assert dagblood.store.count_table("authority_cards")? == 0
+
+        // Create root card + derived narrow card
+        let root_r = http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"network(ops) @ * : http.* : https://api.example.com/*\"}")
+        assert root_r.status == 201
+        let root_val = dagblood.json.parse(resp_body_str(root_r))?
+        let root_id = root_val.str_or("id", "")
+        assert !root_id.is_empty()
+        assert root_val.str_or("resource_type", "") == "network"
+        assert !root_val.bool_or("revoked", true)
+
+        let child_r = http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"network(ops) @ w1 : http.get : https://api.example.com/v1/*\",\"parent_id\":\"$root_id\"}")
+        assert child_r.status == 201
+        let child_id = dagblood.json.parse(resp_body_str(child_r))?.str_or("id", "")
+        assert !child_id.is_empty()
+
+        // Widening derivation rejected (4xx, no new row)
+        let cards_n = dagblood.store.count_table("authority_cards")?
+        let wide_r = http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"network(ops) @ * : http.get : https://other.example.com/*\",\"parent_id\":\"$root_id\"}")
+        assert wide_r.status >= 400 && wide_r.status < 500
+        assert dagblood.store.count_table("authority_cards")? == cards_n
+
+        // List cards
+        let list_r = http.call(.Get, "/v1/authority/cards")
+        assert list_r.status == 200
+        let list_body = resp_body_str(list_r)
+        assert list_body.contains(root_id)
+        assert list_body.contains(child_id)
+
+        // Worker registration validates grants fail-fast (400 no row on malformed, 200 on valid)
+        let workers_before = dagblood.store.count_table("workers")?
+        let bad_wk = http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w-bad-g\",\"grants\":[\"not-a-grant\"]}")
+        assert bad_wk.status == 400
+        assert dagblood.store.count_table("workers")? == workers_before
+        let good_wk = http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w-good-g\",\"grants\":[\"network(ops) @ w-good-g : http.get : https://api.example.com/v1/*\"]}")
+        assert good_wk.status == 200
+        assert dagblood.store.count_table("workers")? == workers_before + 1
+
+        // Trigger a policy decision and verify GET /v1/authority/decisions
+        let _ = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+            actor: "w1",
+            resource_type: "secret",
+            operation: "reveal",
+            target: "prod/key",
+        }, 1_000)?
+        let dec_r = http.call(.Get, "/v1/authority/decisions")
+        assert dec_r.status == 200
+        let dec_body = resp_body_str(dec_r)
+        assert dec_body.contains("policy.deny")
+
+        // Cascade revoke root -> revokes both root and child
+        let rev_r = http.call(.Post, "/v1/authority/cards/$root_id/revoke", "", "{\"reason\":\"rotate\"}")
+        assert rev_r.status == 200
+        let rev_val = dagblood.json.parse(resp_body_str(rev_r))?
+        assert rev_val.bool_or("revoked", false)
+        assert rev_val.i64_or("revoked_count", 0) == 2
+
+        // Console /console/authority SSR HTML markers, labels, overflow wrappers, focus-visible, datastar.lint
+        let page_r = http.call(.Get, "/console/authority")
+        assert page_r.status == 200
+        let html = resp_body_str(page_r)
+        assert html.contains("Authority Cards")
+        assert html.contains("Revocations")
+        assert html.contains("Recent Policy Decisions")
+        assert html.contains("for=\"auth-grant\"")
+        assert html.contains("for=\"auth-parent\"")
+        assert html.contains("aria-label=\"Grant expression\"")
+        assert html.contains("focus-visible")
+        assert html.contains("tbl-scroll")
+        assert html.contains("data-nonce=")
+        assert html.contains(root_id)
+        assert html.contains("policy.deny")
+        assert !html.contains("dispatch_nonce")
+        assert !html.contains("approval_token")
+
+        let lint_cfg = datastar.lint.LintConfig {
+            allowed_data_attrs: ["data-rid", "data-sid", "data-tid", "data-en", "data-dag-json", "data-step-states"],
+        }
+        datastar.lint.assert_no_errors(datastar.lint.lint_html(html, lint_cfg))?
+
+        // Datastar partial nav to /console/authority
+        let dash_html = resp_body_str(http.call(.Get, "/console/"))
+        let ds_auth = http.call(.Get, "/console/authority", "Datastar-Request: true\r\n", "")
+        assert ds_auth.status == 200
+        let ds_body = resp_body_str(ds_auth)
+        assert !ds_body.contains("<!DOCTYPE html>")
+        assert ds_body.contains("Authority Cards")
+        datastar.lint.assert_no_errors(datastar.lint.lint_exchange(dash_html, ds_body, lint_cfg))?
+    }
+
+    // Readonly console disables UI controls and rejects POST mutations with 403
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, ReadOnlyCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let ro_page = http.call(.Get, "/console/authority")
+        assert ro_page.status == 200
+        let ro_html = resp_body_str(ro_page)
+        assert ro_html.contains("READ-ONLY MODE")
+        assert ro_html.contains("disabled")
+        assert http.call(.Post, "/console/actions/authority/create", "", "grant=network(ops)%20@%20*%20:%20http.get%20:%20*").status == 403
+        assert http.call(.Post, "/console/actions/authority/revoke", "", "card_id=card_1").status == 403
+    }
+
+    // Non-loopback without auth returns 503 for /console/authority
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, NonLoopbackNoAuthCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Get, "/console/authority").status == 503
+    }
+}
+
+layer GovConsoleReadOnlyCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            readonly: true,
+        }
+    }
+}
+
+layer GovConsoleAllowCrashCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            allow_simulate_crash: true,
+        }
+    }
+}
+
+priv fn console_gov_lint_cfg() -> datastar.lint.LintConfig {
+    datastar.lint.LintConfig {
+        allowed_data_attrs: [
+            "data-rid",
+            "data-sid",
+            "data-tid",
+            "data-en",
+            "data-dag-json",
+            "data-step-states",
+            "data-stream-resume-seq",
+        ],
+    }
+}
+
+priv fn assert_gov_html_lint_clean(html: str) {
+    let fs = datastar.lint.lint_html(html, console_gov_lint_cfg())
+    for f in fs {
+        assert !(f.severity is .Error)
+        assert f.code != "UNKNOWN_ATTR"
+    }
+}
+
+priv fn gov_console_parse_json(raw: str) -> dagblood.json.JsonVal {
+    let opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(raw)
+    match opt {
+        .Some(v) => v
+        .None => {
+            assert false
+            .Null
+        }
+    }
+}
+
+test "run_detail_governance_actions_and_lineage" {
+    // Default config: simulate-crash disabled/hidden, governance forms labelled, lineage visible, datastar.lint clean.
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let wf = http.call(.Post, "/workflows", "", "{\"name\":\"cgovwf\",\"steps\":[{\"id\":\"s1\",\"task\":\"cgov.s1\"}]}")
+        assert wf.status == 201
+        let run_resp = http.call(.Post, "/runs", "", "{\"workflow\":\"cgovwf\",\"input\":{}}")
+        assert run_resp.status == 201
+        let rj = gov_console_parse_json(resp_body_str(run_resp))
+        let run_id = rj.str_or("id", "")
+        let poll = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w1\",\"protocol_version\":\"v2\",\"tasks\":[\"cgov.s1\"],\"groups\":[]}")
+        assert poll.status == 200
+        let pj = gov_console_parse_json(resp_body_str(poll))
+        let secret_nonce = (pj.get("task") ?? .Null).str_or("dispatch_nonce", "")
+        assert !secret_nonce.is_empty()
+
+        let page = http.call(.Get, "/console/runs/$run_id")
+        assert page.status == 200
+        let html = resp_body_str(page)
+        assert html.contains("<h2>Governance</h2>")
+        assert html.contains("for=\"gov-migrate-hash\"")
+        assert html.contains("for=\"gov-revert-rev\"")
+        assert html.contains("Simulate Crash is disabled")
+        assert !html.contains("action=\"/console/actions/run/simulate-crash\"")
+        assert !html.contains(secret_nonce)
+        assert html.contains("tbl-scroll")
+        assert html.contains("initial")
+        assert_gov_html_lint_clean(html)
+    }
+
+    // Enabled simulate-crash config: renders form with empty password nonce input, NEVER exposes DB nonce!
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleAllowCrashCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"cgov2\",\"steps\":[{\"id\":\"s1\",\"task\":\"cgov2.s1\"}]}").status == 201
+        let rr = http.call(.Post, "/runs", "", "{\"workflow\":\"cgov2\",\"input\":{}}")
+        let rj = gov_console_parse_json(resp_body_str(rr))
+        let run_id = rj.str_or("id", "")
+        let poll = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w1\",\"protocol_version\":\"v2\",\"tasks\":[\"cgov2.s1\"],\"groups\":[]}")
+        let pj = gov_console_parse_json(resp_body_str(poll))
+        let db_nonce = (pj.get("task") ?? .Null).str_or("dispatch_nonce", "")
+        assert !db_nonce.is_empty()
+
+        let page = http.call(.Get, "/console/runs/$run_id")
+        assert page.status == 200
+        let html = resp_body_str(page)
+        assert html.contains("for=\"gov-crash-epoch\"")
+        assert html.contains("for=\"gov-crash-nonce\"")
+        assert html.contains("name=\"dispatch_nonce\" type=\"password\" value=\"\"")
+        assert !html.contains(db_nonce)
+        assert_gov_html_lint_clean(html)
+    }
+
+    // Readonly mode: disables governance controls and rejects all 5 governance POST actions with 403!
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"cgovro\",\"steps\":[{\"id\":\"s1\",\"task\":\"cgovro.s1\"}]}").status == 201
+        let rr = http.call(.Post, "/runs", "", "{\"workflow\":\"cgovro\",\"input\":{}}")
+        let rj = gov_console_parse_json(resp_body_str(rr))
+        let run_id = rj.str_or("id", "")
+
+        let ro_page = http.call(.Get, "/console/runs/$run_id")
+        assert ro_page.status == 200
+        let ro_html = resp_body_str(ro_page)
+        assert ro_html.contains("READ-ONLY MODE")
+        assert ro_html.contains("Read-only mode: run governance actions are disabled.")
+        assert ro_html.contains("disabled")
+
+        assert http.call(.Post, "/console/actions/run/migrate", "", "run_id=$run_id&def_hash=abc").status == 403
+        assert http.call(.Post, "/console/actions/run/pause", "", "run_id=$run_id").status == 403
+        assert http.call(.Post, "/console/actions/run/resume", "", "run_id=$run_id").status == 403
+        assert http.call(.Post, "/console/actions/run/revert", "", "run_id=$run_id&revision=0").status == 403
+        assert http.call(.Post, "/console/actions/run/simulate-crash", "", "run_id=$run_id&claim_epoch=1&dispatch_nonce=x").status == 403
+        assert http.call(.Post, "/runs/$run_id/pause", "", "{}").status == 403
+        assert http.call(.Post, "/runs/$run_id/resume", "", "{}").status == 403
+        assert http.call(.Post, "/runs/$run_id/migrate", "", "{\"def_hash\":\"abc\"}").status == 403
+        assert http.call(.Post, "/runs/$run_id/revert", "", "{\"revision\":0}").status == 403
+        assert http.call(.Post, "/runs/$run_id/simulate-crash", "", "{\"claim_epoch\":1,\"dispatch_nonce\":\"x\"}").status == 403
+    }
+}
+
+layer GovBasicAuthCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+            password: "secret",
+        }
+    }
+}
+
+layer GovForwardAuthCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+            trust_forwarded_auth: true,
+        }
+    }
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    while pos + nlen <= hlen {
+        let slice = haystack[pos..hlen].clone()
+        let found: Option<u64> = try slice.find(needle)
+        let .Some(rel) = found else { break }
+        count += 1
+        pos += rel + nlen
+    }
+    count
+}
+
+priv fn norm_openapi_route(path: str) -> str {
+    let star_opt: Option<u64> = try path.find("*")
+    let .Some(idx) = star_opt else { return path.clone() }
+    let prefix = path[0..idx].clone()
+    let rest = path[idx + 1..path.len()].clone()
+    let slash_opt: Option<u64> = try rest.find("/")
+    match slash_opt {
+        .Some(si) => "${prefix}{${rest[0..si]}}${rest[si..rest.len()]}"
+        .None => "${prefix}{${rest}}"
+    }
+}
+
+priv fn is_non_api_allowlisted(path: str) -> bool {
+    path == "/docs"
+        || path == "/openapi.json"
+        || path == "/console"
+        || path == "/console/api/live"
+        || path.starts_with("/console/assets/")
+        || path.starts_with("/console/ds/")
+        || path == "/console/*path"
+}
+
+priv fn extract_b_add_routes(src: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let pos: u64 = 0
+    let slen = src.len()
+    while pos < slen {
+        let tail = src[pos..slen].clone()
+        let hit: Option<u64> = try tail.find("b.add(.")
+        let .Some(rel) = hit else { break }
+        let m_start = pos + rel + 7
+        let m_tail = src[m_start..slen].clone()
+        let comma_opt: Option<u64> = try m_tail.find(",")
+        let .Some(ci) = comma_opt else { break }
+        let method_raw = m_tail[0..ci].trim().clone()
+        let method = match method_raw {
+            "Get" => "get"
+            "Post" => "post"
+            "Put" => "put"
+            "Delete" => "delete"
+            "Patch" => "patch"
+            other => other.clone()
+        }
+        let q1_tail = src[m_start + ci + 1..slen].clone()
+        let q1_opt: Option<u64> = try q1_tail.find("\"")
+        let .Some(q1) = q1_opt else { break }
+        let p_start = m_start + ci + 1 + q1 + 1
+        let q2_tail = src[p_start..slen].clone()
+        let q2_opt: Option<u64> = try q2_tail.find("\"")
+        let .Some(q2) = q2_opt else { break }
+        let route_path = src[p_start..p_start + q2].clone()
+        out.push((method, route_path))
+        pos = p_start + q2 + 1
+    }
+    move out
+}
+
+priv fn gov_surface_pages(run_id: str) -> Vec<str> {
+    [
+        "/console/authority",
+        "/console/secrets",
+        "/console/tools",
+        "/console/policies",
+        "/console/usage",
+        "/console/catalog",
+        "/console/storage",
+        "/console/workers",
+        "/console/runs/$run_id",
+    ]
+}
+
+test "openapi_lists_all_new_routes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let api_src = std.sys.Fs.read_text("src/api.blood")?
+        let routes = extract_b_add_routes(api_src)
+        assert routes.len() >= 90
+
+        let spec_resp = http.call(.Get, "/openapi.json")
+        assert spec_resp.status == 200
+        let spec_val = gov_console_parse_json(resp_body_str(spec_resp))
+        let paths = spec_val.get("paths") ?? .Null
+        assert !(paths is .Null)
+
+        // 100% public router -> OpenAPI path + HTTP method parity (excluding exact documented non-API allowlist).
+        let checked: u64 = 0
+        for pair in routes {
+            let method = pair.0
+            let raw_path = pair.1
+            if is_non_api_allowlisted(raw_path) {
+                continue
+            }
+            let norm_path = norm_openapi_route(raw_path)
+            let path_obj = paths.get(norm_path) ?? .Null
+            assert !(path_obj is .Null)
+            let op_obj = path_obj.get(method) ?? .Null
+            assert !(op_obj is .Null)
+            checked += 1
+        }
+        assert checked >= 80
+
+        // Explicitly confirm every named new governance route group is present (and /console/ stays documented).
+        let required_groups = [
+            "/console/",
+            "/v1/authority/cards",
+            "/v1/authority/cards/{id}/revoke",
+            "/v1/authority/decisions",
+            "/v1/secrets",
+            "/v1/secrets/{name}",
+            "/v1/secrets/{name}/revisions",
+            "/v1/secrets/{name}/reveal",
+            "/v1/secrets/{path}",
+            "/v1/tools",
+            "/v1/tools/{name}",
+            "/v1/tools/{name}/versions/{version}",
+            "/v1/tools/{name}/invoke",
+            "/v1/policies",
+            "/v1/policies/decisions",
+            "/v1/policies/approvals/{id}/resolve",
+            "/usage",
+            "/v1/tasks/{id}/usage",
+            "/v1/tasks/{id}/effects/{effect_key}",
+            "/runs/{id}/effects",
+            "/runs/{id}/futures",
+            "/runs/{id}/stream",
+            "/runs/{id}/stream/append",
+            "/v1/tasks/{id}/stream/append",
+            "/runs/{id}/workspace",
+            "/runs/{id}/workspace/{path}",
+            "/runs/{id}/artifacts/{path}",
+            "/v1/tasks/{id}/workspace/{path}",
+            "/runs/{id}/snapshots",
+            "/v1/storage/blobs",
+            "/v1/storage/prune",
+            "/runs/{id}/migrate",
+            "/runs/{id}/pause",
+            "/runs/{id}/resume",
+            "/runs/{id}/revert",
+            "/runs/{id}/simulate-crash",
+            "/v1/catalog",
+            "/v1/catalog/invoke",
+            "/mcp",
+        ]
+        for rp in required_groups {
+            let p_obj = paths.get(rp) ?? .Null
+            assert !(p_obj is .Null)
+        }
+    }
+}
+
+priv fn seed_console_gov_fixture() -> (str, str, str) needs { sql.Db, std.sys.Random, http.Client, http.App } fails { sql.Error } {
+    let canary = "SUPER_SECRET_CANARY_T14_9911"
+    assert http.call(.Post, "/v1/secrets", "", "{\"name\":\"prod/canary\",\"value\":\"$canary\",\"description\":\"t14\"}").status == 201
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"t14wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"t14.work\"}]}").status == 201
+    let run_r = http.call(.Post, "/runs", "", "{\"workflow\":\"t14wf\",\"input\":{\"note\":\"$canary\"}}")
+    assert run_r.status == 201
+    let run_id = gov_console_parse_json(resp_body_str(run_r)).str_or("id", "")
+    let poll_r = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-t14\",\"protocol_version\":\"v2\",\"tasks\":[\"t14.work\"],\"groups\":[]}")
+    assert poll_r.status == 200
+    let nonce = (gov_console_parse_json(resp_body_str(poll_r)).get("task") ?? .Null).str_or("dispatch_nonce", "")
+    assert !nonce.is_empty()
+    (run_id, canary.clone(), nonce)
+}
+
+test "console_governance_pages_modes_table" {
+    // Mode 1: loopback (200 SSR + partial SSE, 18 sidebar links, 5 run-detail tabs, CSP nonce, datastar.lint, zero leaks)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let (run_id, canary, nonce) = seed_console_gov_fixture()?
+        let dash_html = resp_body_str(http.call(.Get, "/console/"))
+        assert count_occurrences(dash_html, "data-class:act=\"$$page === ") == 18
+
+        let pages = gov_surface_pages(run_id.clone())
+        let lint_cfg = console_gov_lint_cfg()
+        for path in pages {
+            let r = http.call(.Get, path)
+            assert r.status == 200
+            let html = resp_body_str(r)
+            assert count_occurrences(html, "data-class:act=\"$$page === ") == 18
+            assert html.contains("data-nonce=")
+            assert !html.contains(canary)
+            assert !html.contains(nonce)
+            assert_gov_html_lint_clean(html)
+            if path == "/console/runs/$run_id" {
+                assert html.contains("role=\"tablist\"")
+                assert html.contains("href=\"#tab-stream\"")
+                assert html.contains("href=\"#tab-effects\"")
+                assert html.contains("href=\"#tab-futures\"")
+                assert html.contains("href=\"#tab-workspace\"")
+                assert html.contains("href=\"#tab-governance\"")
+            }
+            let ds_r = http.call(.Get, path, "Datastar-Request: true\r\n", "")
+            assert ds_r.status == 200
+            let ds_body = resp_body_str(ds_r)
+            assert !ds_body.contains("<!DOCTYPE html>")
+            assert !ds_body.contains(canary)
+            assert !ds_body.contains(nonce)
+            datastar.lint.assert_no_errors(datastar.lint.lint_exchange(dash_html, ds_body, lint_cfg))?
+        }
+    }
+
+    // Mode 2: readonly (200 GETs with banner + disabled controls, 403 POST mutations)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let (run_id, canary, nonce) = seed_console_gov_fixture()?
+        for path in gov_surface_pages(run_id.clone()) {
+            let r = http.call(.Get, path)
+            assert r.status == 200
+            let html = resp_body_str(r)
+            assert html.contains("READ-ONLY MODE")
+            assert count_occurrences(html, "data-class:act=\"$$page === ") == 18
+            assert !html.contains(canary)
+            assert !html.contains(nonce)
+        }
+        assert http.call(.Post, "/console/actions/authority/create", "", "grant=network(ops)%20@%20*%20:%20http.get%20:%20*").status == 403
+        assert http.call(.Post, "/console/actions/secrets/create", "", "name=x&value=y").status == 403
+        assert http.call(.Post, "/console/actions/tools/invoke", "", "name=x").status == 403
+        assert http.call(.Post, "/console/actions/catalog/invoke", "", "kind=tool&name=x").status == 403
+        assert http.call(.Post, "/console/actions/storage/prune", "", "keep_events=10").status == 403
+        assert http.call(.Post, "/console/actions/policies/resolve", "", "approval_id=p1&action=approve").status == 403
+        assert http.call(.Post, "/console/actions/run/pause", "", "run_id=$run_id").status == 403
+    }
+
+    // Mode 3: basic auth (401 unauth, 200 with valid Basic credentials)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovBasicAuthCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let (run_id, canary, nonce) = seed_console_gov_fixture()?
+        for path in gov_surface_pages(run_id.clone()) {
+            assert http.call(.Get, path).status == 401
+            let ok_r = http.call(.Get, path, "Authorization: Basic b3A6c2VjcmV0\r\n", "")
+            assert ok_r.status == 200
+            let html = resp_body_str(ok_r)
+            assert !html.contains(canary)
+            assert !html.contains(nonce)
+        }
+    }
+
+    // Mode 4: forward auth (401 missing header, 200 with X-Forwarded-User)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovForwardAuthCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let (run_id, canary, nonce) = seed_console_gov_fixture()?
+        for path in gov_surface_pages(run_id.clone()) {
+            assert http.call(.Get, path).status == 401
+            let ok_r = http.call(.Get, path, "X-Forwarded-User: alice\r\n", "")
+            assert ok_r.status == 200
+            let html = resp_body_str(ok_r)
+            assert !html.contains(canary)
+            assert !html.contains(nonce)
+        }
+    }
+
+    // Mode 5: disabled non-loopback (503 on every governance console surface)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, NonLoopbackNoAuthCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let (run_id, _, _) = seed_console_gov_fixture()?
+        for path in gov_surface_pages(run_id.clone()) {
+            assert http.call(.Get, path).status == 503
+        }
+    }
+}
+
+test "console_governance_accessibility_and_states_table" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"a11ywf\",\"steps\":[{\"id\":\"s1\",\"task\":\"a11y.s1\"}]}").status == 201
+        let rr = http.call(.Post, "/runs", "", "{\"workflow\":\"a11ywf\",\"input\":{}}")
+        let run_id = gov_console_parse_json(resp_body_str(rr)).str_or("id", "")
+
+        // Global CSS has explicit :focus-visible outline using theme token --run
+        let css = resp_body_str(http.call(.Get, "/console/assets/console.css"))
+        assert css.contains(":focus-visible{outline:2px solid var(--run);outline-offset:2px}")
+        assert css.contains(".run-tabs")
+        assert !css.contains("var(--sched)")
+
+        // Empty-state & accessibility checks across all 9 governance surfaces
+        let pages = gov_surface_pages(run_id.clone())
+        for path in pages {
+            let r = http.call(.Get, path)
+            assert r.status == 200
+            let html = resp_body_str(r)
+            assert html.contains("focus-visible")
+            assert html.contains("tbl-scroll")
+            assert html.contains("role=\"status\"")
+            assert html.contains("id=\"live-pill\"")
+            assert !html.contains("var(--sched)")
+        }
+
+        // Explicit label/aria-label checks per form-bearing page
+        let auth_html = resp_body_str(http.call(.Get, "/console/authority"))
+        assert auth_html.contains("for=\"auth-grant\"") && auth_html.contains("aria-label=\"Grant expression\"")
+        let sec_html = resp_body_str(http.call(.Get, "/console/secrets"))
+        assert sec_html.contains("for=\"sec-name\"") && sec_html.contains("for=\"sec-value\"")
+        let tools_html = resp_body_str(http.call(.Get, "/console/tools"))
+        assert tools_html.contains("for=\"tool-invoke-name\"") && tools_html.contains("for=\"tool-reg-name\"")
+        let cat_html = resp_body_str(http.call(.Get, "/console/catalog"))
+        assert cat_html.contains("for=\"catalog-invoke-name\"") && cat_html.contains("aria-label=\"Catalog target kind\"")
+        let stor_html = resp_body_str(http.call(.Get, "/console/storage"))
+        assert stor_html.contains("for=\"prune-keep-events\"") && stor_html.contains("aria-label=\"Prune terminal runs\"")
+        let run_html = resp_body_str(http.call(.Get, "/console/runs/$run_id"))
+        assert run_html.contains("for=\"gov-migrate-hash\"") && run_html.contains("for=\"gov-revert-rev\"")
+        assert run_html.contains("id=\"tab-stream\"") && run_html.contains("id=\"tab-effects\"")
+        assert run_html.contains("id=\"tab-futures\"") && run_html.contains("id=\"tab-workspace\"")
+        assert run_html.contains("id=\"tab-governance\"")
+    }
+
+    // Readonly disables controls on form-bearing governance pages
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"a11yro\",\"steps\":[{\"id\":\"s1\",\"task\":\"a11y.s1\"}]}").status == 201
+        let rr = http.call(.Post, "/runs", "", "{\"workflow\":\"a11yro\",\"input\":{}}")
+        let run_id = gov_console_parse_json(resp_body_str(rr)).str_or("id", "")
+        let ro_pages = [
+            "/console/authority",
+            "/console/secrets",
+            "/console/tools",
+            "/console/catalog",
+            "/console/storage",
+            "/console/runs/$run_id",
+        ]
+        for path in ro_pages {
+            let html = resp_body_str(http.call(.Get, path))
+            assert html.contains("disabled")
+            assert html.contains("Read-only mode:")
+        }
+    }
+}

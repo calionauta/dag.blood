@@ -1,0 +1,452 @@
+namespace dagblood.tests
+
+priv fn assert_valid_grants_parse() {
+    let cases = [
+        ("network(ops) @ ?agent : http.get : https://api.example.com/*", "network", "ops", "?agent", "http.get", "https://api.example.com/*"),
+        ("filesystem(ci) @ worker-1 : read : /workspace/?workflow/*", "filesystem", "ci", "worker-1", "read", "/workspace/?workflow/*"),
+        ("tool(sec) @ * : invoke : search.*", "tool", "sec", "*", "invoke", "search.*"),
+        ("path(ops) @ ?agent : write : /tmp/?env/out/*", "path", "ops", "?agent", "write", "/tmp/?env/out/*"),
+        ("secret(vault) @ ?agent : reveal : ?env/stripe_key", "secret", "vault", "?agent", "reveal", "?env/stripe_key"),
+    ]
+    for c in cases {
+        let res = dagblood.authority.parse_grant(c.0)
+        assert res is .Ok(_)
+        if res is .Ok(g) {
+            assert g.resource_type == c.1
+            assert g.owner == c.2
+            assert g.recipient == c.3
+            assert g.operation == c.4
+            assert g.target == c.5
+            assert g.to_expr() == c.0
+        }
+    }
+}
+
+priv fn assert_invalid_grants_rejected() {
+    let bad = [
+        "",
+        "network",
+        "unknown(ops) @ * : read : *",
+        "*(ops) @ * : read : *",
+        "network() @ * : read : *",
+        "network(ops) * : read : *",
+        "network(ops) @ * : read",
+        "network(ops) @ * : : https://a.com",
+        "network(ops) @ * : http.get : ",
+        "network(ops) @ a*b : http.get : https://a.com/*",
+        "network(ops) @ ?unknown : http.get : https://a.com/*",
+        "network(ops) @ ? : http.get : https://a.com/*",
+        "filesystem(ops) @ * : read : /workspace/../etc/passwd",
+        "path(ops) @ * : write : ../escape",
+    ]
+    for expr in bad {
+        assert dagblood.authority.parse_grant(expr) is .Err(_)
+    }
+    assert dagblood.authority.validate_capability_decl("control-plane") is .Ok(())
+    assert dagblood.authority.validate_capability_decl("unknown-legacy-cap") is .Err(_)
+}
+
+priv fn assert_placeholders_and_fail_closed() needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Ok(g) = dagblood.authority.parse_grant("network(ops) @ ?agent : http.get : https://?env.api.example.com/?workflow/*") else {
+        assert false
+        return
+    }
+    // Configured bindings resolve cleanly
+    let ok_res = dagblood.authority.resolve_grant(g.dup(), dagblood.authority.PlaceholderBindings {
+        agent: "w1",
+        workflow: "billing",
+        env: "staging",
+    })
+    assert ok_res is .Ok(_)
+    if ok_res is .Ok(rg) {
+        assert rg.recipient == "w1"
+        assert rg.target == "https://staging.api.example.com/billing/*"
+    }
+
+    // Unset/empty ?env, ?agent, or ?workflow MUST fail closed
+    assert dagblood.authority.resolve_grant(g.dup(), dagblood.authority.PlaceholderBindings { agent: "w1", workflow: "billing", env: "" }) is .Err(_)
+    assert dagblood.authority.resolve_grant(g.dup(), dagblood.authority.PlaceholderBindings { agent: "", workflow: "billing", env: "staging" }) is .Err(_)
+    assert dagblood.authority.resolve_grant(g.dup(), dagblood.authority.PlaceholderBindings { agent: "w1", workflow: "", env: "staging" }) is .Err(_)
+
+    // seed_app_settings() with unset/empty DAGBLOOD_ENV stores "" so ?env fails closed
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        dagblood.seed_app_settings()?
+        assert dagblood.store.app_setting_get("env", "fallback")? == ""
+        let env_card = dagblood.authority.create_card("network(ops) @ ?agent : http.get : https://?env.example.com/*", "", "op", 1_000)?
+        assert env_card is .Ok(_)
+        let deny_unset = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+            actor: "w1",
+            workflow_name: "billing",
+            resource_type: "network",
+            operation: "http.get",
+            target: "https://staging.example.com/v1",
+        }, 1_010)?
+        assert !deny_unset.allowed
+
+        std.sim.EnvCtrl.set("DAGBLOOD_ENV", "")
+        dagblood.seed_app_settings()?
+        assert dagblood.store.app_setting_get("env", "fallback")? == ""
+        let deny_empty = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+            actor: "w1",
+            workflow_name: "billing",
+            resource_type: "network",
+            operation: "http.get",
+            target: "https://staging.example.com/v1",
+        }, 1_015)?
+        assert !deny_empty.allowed
+
+        std.sim.EnvCtrl.set("DAGBLOOD_ENV", "staging")
+        dagblood.seed_app_settings()?
+        assert dagblood.store.app_setting_get("env", "")? == "staging"
+        let allow_set = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+            actor: "w1",
+            workflow_name: "billing",
+            resource_type: "network",
+            operation: "http.get",
+            target: "https://staging.example.com/v1",
+        }, 1_020)?
+        assert allow_set.allowed
+        if env_card is .Ok(ec) {
+            // Cannot strip ?env placeholder during derivation (prevents bypassing fail-closed DAGBLOOD_ENV)
+            assert dagblood.authority.create_card("network(ops) @ ?agent : http.get : https://staging.example.com/*", ec.id, "op", 1_025)? is .Err(_)
+            assert dagblood.authority.create_card("network(ops) @ ?agent : http.get : https://?env.example.com/v1/*", ec.id, "op", 1_026)? is .Ok(_)
+        }
+    }
+}
+
+priv fn assert_derive_narrowing_and_cascade_revoke() needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Ok(root) = dagblood.authority.create_card("tool(ops) @ * : * : repo/*", "", "op", 2_000)? else {
+        assert false
+        return
+    }
+    let .Ok(child) = dagblood.authority.create_card("tool(ops) @ ?agent : invoke : repo/sub/*", root.id, "op", 2_010)? else {
+        assert false
+        return
+    }
+    let .Ok(grand) = dagblood.authority.create_card("tool(ops) @ ?agent : invoke : repo/sub/lint", child.id, "op", 2_020)? else {
+        assert false
+        return
+    }
+
+    // Widening and placeholder-stripping attempts MUST fail fast with zero persisted rows
+    let cards_before = dagblood.store.count_table("authority_cards")?
+    assert dagblood.authority.create_card("network(ops) @ ?agent : invoke : repo/sub/lint", child.id, "op", 2_025)? is .Err(_)
+    assert dagblood.authority.create_card("tool(*) @ ?agent : invoke : repo/sub/lint", child.id, "op", 2_025)? is .Err(_)
+    assert dagblood.authority.create_card("tool(ops) @ * : invoke : repo/sub/lint", child.id, "op", 2_025)? is .Err(_)
+    assert dagblood.authority.create_card("tool(ops) @ w1 : invoke : repo/sub/lint", child.id, "op", 2_025)? is .Err(_)
+    assert dagblood.authority.create_card("tool(ops) @ ?agent : * : repo/sub/lint", child.id, "op", 2_025)? is .Err(_)
+    assert dagblood.authority.create_card("tool(ops) @ ?agent : invoke : repo/*", child.id, "op", 2_025)? is .Err(_)
+    assert dagblood.authority.create_card("tool(ops) @ ?agent : invoke : repo/sub/lint", "card_missing", "op", 2_025)? is .Err(_)
+    assert dagblood.store.count_table("authority_cards")? == cards_before
+
+    // Active grandchild matches when owner is omitted ("") or exact ("ops"),
+    // and rejects explicit mismatched owner ("team-b") or explicit wildcard owner ("*")
+    let ok_before = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "tool",
+        operation: "invoke",
+        target: "repo/sub/lint",
+    }, 2_030)?
+    assert ok_before.allowed
+    assert dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "tool",
+        owner: "ops",
+        operation: "invoke",
+        target: "repo/sub/lint",
+    }, 2_031)?.allowed
+    assert !dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "tool",
+        owner: "team-b",
+        operation: "invoke",
+        target: "repo/sub/lint",
+    }, 2_032)?.allowed
+    assert !dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "tool",
+        owner: "*",
+        operation: "invoke",
+        target: "repo/sub/lint",
+    }, 2_033)?.allowed
+
+    // Revoking root cascades to child and grandchild
+    let .Ok(rev) = dagblood.authority.revoke_card(root.id, "op", "compromised", 2_040)? else {
+        assert false
+        return
+    }
+    assert rev.revoked_ids.len() == 3
+    let active_left = dagblood.authority.list_cards(true, "tool")?
+    assert active_left.is_empty()
+    assert dagblood.store.count_table("authority_revocations")? >= 3
+
+    // Cannot derive from revoked card
+    assert dagblood.authority.create_card("tool(ops) @ ?agent : invoke : repo/sub/lint", grand.id, "op", 2_045)? is .Err(_)
+
+    // Previously allowed request is now denied (cards exist for resource_type="tool", so active match is required)
+    let deny_after = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "tool",
+        operation: "invoke",
+        target: "repo/sub/lint",
+    }, 2_050)?
+    assert !deny_after.allowed
+
+    // Unrelated resource types with zero cards (e.g. "path") remain unaffected by "tool" cards
+    let path_ok = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "path",
+        operation: "read",
+        target: "/workspace/file.txt",
+    }, 2_055)?
+    assert path_ok.allowed
+}
+
+priv fn assert_intersection_legacy_and_secret_reveal() needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // 1. Workflow / step / worker intersection (filesystem has zero cards -> absent = unrestricted)
+    let allow_unrestricted = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        workflow_name: "wf-a",
+        resource_type: "filesystem",
+        operation: "read",
+        target: "/workspace/wf-a/file.txt",
+    }, 3_000)?
+    assert allow_unrestricted.allowed
+
+    let wf_g: Option<Vec<str>> = .Some(["filesystem(ops) @ * : read : /workspace/?workflow/*"])
+    let st_g: Option<Vec<str>> = .Some(["filesystem(ops) @ ?agent : read : /workspace/?workflow/src/*"])
+    let wk_g: Option<Vec<str>> = .Some(["filesystem(ops) @ w1 : read : /workspace/wf-a/src/a.txt"])
+
+    let inter_ok = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        workflow_name: "wf-a",
+        resource_type: "filesystem",
+        operation: "read",
+        target: "/workspace/wf-a/src/a.txt",
+        workflow_grants: wf_g.clone(),
+        step_grants: st_g.clone(),
+        worker_grants: wk_g.clone(),
+    }, 3_010)?
+    assert inter_ok.allowed
+
+    let inter_deny_worker = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        workflow_name: "wf-a",
+        resource_type: "filesystem",
+        operation: "read",
+        target: "/workspace/wf-a/src/b.txt",
+        workflow_grants: wf_g.clone(),
+        step_grants: st_g.clone(),
+        worker_grants: wk_g.clone(),
+    }, 3_015)?
+    assert !inter_deny_worker.allowed
+
+    // 2. Legacy alias polarity (control-plane): declared allowed without card, undeclared denied
+    let cp_deny = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "agent:r1:s1",
+        resource_type: "control-plane",
+        operation: "spawn_run",
+        target: "child",
+        step_required_capabilities: [],
+    }, 3_020)?
+    assert !cp_deny.allowed
+    let cp_allow = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "agent:r1:s1",
+        resource_type: "control-plane",
+        operation: "spawn_run",
+        target: "child",
+        step_required_capabilities: ["control-plane"],
+    }, 3_025)?
+    assert cp_allow.allowed
+
+    // 3. secret non-reveal absent-declaration default vs secret.reveal deny-by-default
+    let sec_use_ok = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "secret",
+        operation: "use",
+        target: "prod/stripe",
+    }, 3_030)?
+    assert sec_use_ok.allowed
+
+    // Zero cards -> secret.reveal DENIED (403)
+    let rev_deny0 = dagblood.authority.enforce(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "secret",
+        operation: "reveal",
+        target: "prod/stripe",
+    }, 3_035)?
+    assert rev_deny0 is .Err(_)
+
+    // Wildcard non-reveal secret card does NOT grant secret.reveal and CANNOT derive reveal
+    let .Ok(sec_wild) = dagblood.authority.create_card("secret(vault) @ * : * : prod/*", "", "op", 3_040)? else {
+        assert false
+        return
+    }
+    assert dagblood.authority.create_card("secret(vault) @ w1 : reveal : prod/stripe", sec_wild.id, "op", 3_042)? is .Err(_)
+    let rev_deny_wild = dagblood.authority.enforce(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "secret",
+        operation: "reveal",
+        target: "prod/stripe",
+    }, 3_045)?
+    assert rev_deny_wild is .Err(_)
+
+    // Explicit secret reveal card allows secret.reveal
+    let .Ok(sec_rev) = dagblood.authority.create_card("secret(vault) @ ?agent : reveal : prod/stripe", "", "op", 3_050)? else {
+        assert false
+        return
+    }
+    let rev_allow = dagblood.authority.enforce(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "secret",
+        operation: "reveal",
+        target: "prod/stripe",
+    }, 3_055)?
+    assert rev_allow is .Ok(_)
+
+    // Revoking reveal card denies secret.reveal again
+    assert dagblood.authority.revoke_card(sec_rev.id, "op", "done", 3_060)? is .Ok(_)
+    assert dagblood.authority.enforce(dagblood.authority.AuthRequest {
+        actor: "w1",
+        resource_type: "secret",
+        operation: "reveal",
+        target: "prod/stripe",
+    }, 3_065)? is .Err(_)
+}
+
+priv fn assert_fail_fast_declarations_no_rows() needs { sql.Db, std.sys.Random } fails { sql.Error, dagblood.json.JsonError } {
+    let wf_before = dagblood.store.count_table("workflow_defs")?
+    let bad_wf_grant = "{\"name\":\"bad1\",\"grants\":[\"bogus(ops) @ * : read : *\"],\"steps\":[{\"id\":\"s1\",\"task\":\"t.a\"}]}"
+    assert dagblood.engine.register_workflow(bad_wf_grant, "test", 4_000)? is .Err(_)
+
+    let bad_step_cap = "{\"name\":\"bad2\",\"steps\":[{\"id\":\"s1\",\"task\":\"t.a\",\"required_capabilities\":[\"unknown-cap\"]}]}"
+    assert dagblood.engine.register_workflow(bad_step_cap, "test", 4_005)? is .Err(_)
+
+    let bad_step_grant = "{\"name\":\"bad3\",\"steps\":[{\"id\":\"s1\",\"task\":\"t.a\",\"grants\":[\"network(ops) missing-at\"]}]}"
+    assert dagblood.engine.register_workflow(bad_step_grant, "test", 4_010)? is .Err(_)
+    assert dagblood.store.count_table("workflow_defs")? == wf_before
+
+    // WorkerConfig fail-fast validation
+    let bad_wcfg = dagblood.worker.WorkerConfig {
+        worker_id: "w-bad",
+        grants: .Some(["gpu(ops) @ * : exec : *"]),
+    }
+    assert dagblood.worker.validate_worker_config(bad_wcfg) is .Err(_)
+
+    // WorkflowDef grants round-trip through parse, dup(), and to_json()
+    let good_json = "{\"name\":\"good-g\",\"grants\":[\"network(ops) @ ?agent : http.get : https://api.example.com/*\"],\"steps\":[{\"id\":\"s1\",\"task\":\"t.a\",\"grants\":[\"network(ops) @ ?agent : http.get : https://api.example.com/v1/*\"],\"required_capabilities\":[\"control-plane\"]}]}"
+    let parsed = dagblood.dag.parse_workflow_json(good_json)?
+    let duped = parsed.dup()
+    assert duped.has_grants
+    assert duped.grants.len() == 1
+    assert duped.steps[0].has_grants
+    assert duped.steps[0].required_capabilities.len() == 1
+    let rt_json = duped.to_json()
+    let reparsed = dagblood.dag.parse_workflow_json(rt_json)?
+    assert reparsed.has_grants
+    assert reparsed.grants[0] == "network(ops) @ ?agent : http.get : https://api.example.com/*"
+    assert reparsed.steps[0].has_grants
+    assert reparsed.steps[0].required_capabilities[0] == "control-plane"
+}
+
+test "authority_grammar_table" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        dagblood.store.migrate()?
+        assert_valid_grants_parse()
+        assert_invalid_grants_rejected()
+        assert_placeholders_and_fail_closed()?
+        assert_derive_narrowing_and_cascade_revoke()?
+        assert_intersection_legacy_and_secret_reveal()?
+        assert_fail_fast_declarations_no_rows()?
+    }
+}
+
+test "authority_dispatch_and_approval_use_kernel" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        dagblood.store.migrate()?
+
+        // 1. Dispatch deny when step required_capabilities exceed workflow grants
+        let deny_wf = "{\"name\":\"disp-deny\",\"grants\":[\"network(ops) @ * : http.get : https://allowed.example.com/*\"],\"steps\":[{\"id\":\"s1\",\"task\":\"net.get\",\"required_capabilities\":[\"network(ops) @ * : http.get : https://blocked.example.com/data\"]}]}"
+        assert dagblood.engine.register_workflow(deny_wf, "test", 1_000)? is .Ok(_)
+        let .Ok(r_deny) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "disp-deny" }, 1_000)? else {
+            assert false
+            return
+        }
+        assert r_deny.status == "failed"
+        assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${r_deny.id}".scalar<i64>()? == 0
+        let deny_evs = dagblood.authority.list_decisions(r_deny.id, "deny", 20)?
+        assert !deny_evs.is_empty()
+
+        // 2. Dispatch allow when step required_capabilities narrow workflow grants
+        let allow_wf = "{\"name\":\"disp-ok\",\"grants\":[\"network(ops) @ * : http.get : https://allowed.example.com/*\"],\"steps\":[{\"id\":\"s1\",\"task\":\"net.get\",\"required_capabilities\":[\"network(ops) @ * : http.get : https://allowed.example.com/v1/items\"]}]}"
+        assert dagblood.engine.register_workflow(allow_wf, "test", 1_100)? is .Ok(_)
+        let .Ok(r_ok) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "disp-ok" }, 1_100)? else {
+            assert false
+            return
+        }
+        assert r_ok.status == "running"
+        assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${r_ok.id}".scalar<i64>()? == 1
+        let allow_evs = dagblood.authority.list_decisions(r_ok.id, "allow", 20)?
+        assert !allow_evs.is_empty()
+
+        // 3. secret.reveal at dispatch: denied with zero cards, allowed after explicit reveal card
+        let rev_wf = "{\"name\":\"rev-wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"sec.read\",\"required_capabilities\":[\"secret(vault) @ * : reveal : prod/key\"]}]}"
+        assert dagblood.engine.register_workflow(rev_wf, "test", 1_200)? is .Ok(_)
+        let .Ok(r_rev_deny) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "rev-wf" }, 1_200)? else {
+            assert false
+            return
+        }
+        assert r_rev_deny.status == "failed"
+
+        assert dagblood.authority.create_card("secret(vault) @ * : reveal : prod/*", "", "op", 1_210)? is .Ok(_)
+        let .Ok(r_rev_ok) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "rev-wf" }, 1_220)? else {
+            assert false
+            return
+        }
+        assert r_rev_ok.status == "running"
+
+        // 4. ControlPlane polarity through kernel (declared allowed without card, undeclared denied)
+        let cp_wf = "{\"name\":\"cp-kernel\",\"steps\":[{\"id\":\"no_cp\",\"task\":\"a.no\"},{\"id\":\"yes_cp\",\"task\":\"a.yes\",\"depends_on\":[\"no_cp\"],\"required_capabilities\":[\"control-plane\"]}]}"
+        assert dagblood.engine.register_workflow(cp_wf, "test", 2_000)? is .Ok(_)
+        let .Ok(r_cp) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "cp-kernel" }, 2_000)? else {
+            assert false
+            return
+        }
+        let .Some(t_no) = dagblood.store.claim_next_task("w1", ["a.no"], [], 5_000, 2_000)? else { assert false; return }
+        assert dagblood.engine.controlplane_spawn_run(r_cp.id, "no_cp", t_no.dispatch_nonce, "disp-ok", "{}", 2_010)? is .Err(_)
+        assert !dagblood.authority.list_decisions(r_cp.id, "deny", 20)?.is_empty()
+        assert dagblood.engine.complete_step(r_cp.id, "no_cp", t_no.dispatch_nonce, "{}", 2_020)? is .Ok(())
+        let .Some(t_yes) = dagblood.store.claim_next_task("w1", ["a.yes"], [], 5_000, 2_030)? else { assert false; return }
+        assert dagblood.engine.controlplane_spawn_run(r_cp.id, "yes_cp", t_yes.dispatch_nonce, "disp-ok", "{}", 2_040)? is .Ok(_)
+        assert !dagblood.authority.list_decisions(r_cp.id, "allow", 20)?.is_empty()
+
+        // 5. Zero-card operator approval routed through the authority kernel
+        let appr_wf = "{\"name\":\"appr-wf\",\"steps\":[{\"id\":\"gate\",\"type\":\"approval\",\"config\":{\"subject\":\"Ship?\"}}]}"
+        assert dagblood.engine.register_workflow(appr_wf, "test", 3_000)? is .Ok(_)
+        let .Ok(r_ap) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "appr-wf" }, 3_000)? else {
+            assert false
+            return
+        }
+        let tok = sql"SELECT approval_token FROM step_states WHERE run_id = ${r_ap.id} AND step_id = ${"gate"}".scalar<str>()?
+        assert dagblood.engine.resolve_approval(r_ap.id, "gate", "approve", "bad-tok", "loopback-operator", 3_010)? is .Err(_)
+        assert !dagblood.authority.list_decisions(r_ap.id, "deny", 20)?.is_empty()
+        assert dagblood.engine.resolve_approval(r_ap.id, "gate", "approve", tok, "loopback-operator", 3_020)? is .Ok(())
+        assert !dagblood.authority.list_decisions(r_ap.id, "allow", 20)?.is_empty()
+        assert sql"SELECT status FROM runs WHERE id = ${r_ap.id}".scalar<str>()? == "completed"
+
+        // 6. High-level run/step/worker operation check (T3/T4/T5/T12 seam)
+        dagblood.store.upsert_worker("w-scoped", "[]", "[]", 0, 3_050, "v2", .Some("[\"network(ops) @ w-scoped : http.get : https://allowed.example.com/v1/items\"]"))?
+        assert dagblood.engine.authorize_run_operation(r_ok.id, "s1", "w-scoped", "network", "", "http.get", "https://allowed.example.com/v1/items", 3_060)? is .Ok(_)
+        assert dagblood.engine.authorize_run_operation(r_ok.id, "s1", "w-scoped", "network", "ops", "http.get", "https://allowed.example.com/v1/items", 3_061)? is .Ok(_)
+        assert dagblood.engine.authorize_run_operation(r_ok.id, "s1", "w-scoped", "network", "team-b", "http.get", "https://allowed.example.com/v1/items", 3_062)? is .Err(_)
+        assert dagblood.engine.authorize_run_operation(r_ok.id, "s1", "w-scoped", "network", "*", "http.get", "https://allowed.example.com/v1/items", 3_063)? is .Err(_)
+        assert dagblood.engine.authorize_run_operation(r_ok.id, "s1", "w-scoped", "network", "", "http.get", "https://allowed.example.com/v1/other", 3_065)? is .Err(_)
+
+        // 7. Structural invariant: unified events log (no second decision/audit table)
+        assert !dagblood.store.table_exists("authority_decisions")?
+        assert !dagblood.store.table_exists("policy_decisions")?
+        assert !dagblood.store.table_exists("authority_audit")?
+        let total_policy_evs = sql"SELECT count(*) FROM events WHERE event_type IN (${"policy.allow"}, ${"policy.deny"})".scalar<i64>()?
+        assert total_policy_evs >= 6
+    }
+}

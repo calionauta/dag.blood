@@ -1,0 +1,328 @@
+namespace dagblood.tests
+
+layer EffectsLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn eff_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn eff_poll_task(poll_body: str) -> (i64, i64, str) {
+    let parsed = try { dagblood.json.parse(poll_body)? } catch { _ => .Null }
+    let task_val = parsed.get("task") ?? .Null
+    let qid = parsed.i64_or("queue_id", 0)
+    let nonce = task_val.str_or("dispatch_nonce", "")
+    let epoch = task_val.i64_or("claim_epoch", 0)
+    (qid, epoch, nonce)
+}
+
+priv fn count_stub_requests_for(path_substr: str) -> i64 needs { http.ClientStubCtrl } {
+    let reqs = http.ClientStubCtrl.requests()
+    let c: i64 = 0
+    for req in reqs {
+        if req.url.contains(path_substr) {
+            c += 1
+        }
+    }
+    c
+}
+
+priv fn count_effect_events(run_id: str, event_type: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = $event_type".scalar<i64>()?
+}
+
+priv fn assert_classification_matrix() {
+    // Transient cases
+    assert dagblood.effects.classify_outcome(500, "", "", false) == "transient"
+    assert dagblood.effects.classify_outcome(502, "", "", false) == "transient"
+    assert dagblood.effects.classify_outcome(503, "", "", false) == "transient"
+    assert dagblood.effects.classify_outcome(504, "", "", false) == "transient"
+    assert dagblood.effects.classify_outcome(408, "", "", false) == "transient"
+    assert dagblood.effects.classify_outcome(429, "", "", false) == "transient"
+    assert dagblood.effects.classify_outcome(0, "timeout", "", false) == "transient"
+    assert dagblood.effects.classify_outcome(0, "", "network reset by peer", false) == "transient"
+    assert dagblood.effects.classify_outcome(0, "", "lease abandoned during step", false) == "transient"
+    assert dagblood.effects.classify_outcome(0, "worker_loss", "", false) == "transient"
+    // Permanent cases
+    assert dagblood.effects.classify_outcome(400, "", "", false) == "permanent"
+    assert dagblood.effects.classify_outcome(401, "", "", false) == "permanent"
+    assert dagblood.effects.classify_outcome(403, "", "", false) == "permanent"
+    assert dagblood.effects.classify_outcome(404, "", "", false) == "permanent"
+    assert dagblood.effects.classify_outcome(422, "", "", false) == "permanent"
+    assert dagblood.effects.classify_outcome(0, "validation_error", "", false) == "permanent"
+    assert dagblood.effects.classify_outcome(0, "", "unauthorized token", false) == "permanent"
+    assert dagblood.effects.classify_outcome(503, "timeout", "transient", true) == "permanent"
+}
+
+priv fn test_surface1_worker_effect_replay(canary: str) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.HostLookup, http.Client, http.ClientStubCtrl } fails { sql.Error, dagblood.json.JsonError } {
+    provide { EffectsLoopbackCfg, dagblood.api.DagBloodApp } {
+    let wf_json = "{\"name\":\"eff-worker-wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"eff.work\"}]}"
+    assert http.call(.Post, "/workflows", "", wf_json).status == 201
+    let r_start = http.call(.Post, "/runs", "", "{\"workflow\":\"eff-worker-wf\",\"input\":{\"id\":1}}")
+    assert r_start.status == 201
+    let run_id = dagblood.json.parse(eff_body_str(r_start))?.str_or("id", "")
+
+    let p1 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-eff-1\",\"tasks\":[\"eff.work\"],\"protocol_version\":\"v2\"}")
+    assert p1.status == 200
+    let (qid1, ep1, nonce1) = eff_poll_task(eff_body_str(p1))
+
+    // v2-only check: absent, v1, and unknown protocol_version rejected with typed 400.
+    let no_pv = http.call(.Post, "/v1/tasks/${run_id}.s1/effects/charge", "", "{\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"result\":{\"amount\":42}}")
+    assert no_pv.status == 400
+    let v1_pv = http.call(.Post, "/v1/tasks/${run_id}.s1/effects/charge", "", "{\"protocol_version\":\"v1\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"result\":{\"amount\":42}}")
+    assert v1_pv.status == 400
+    assert dagblood.store.count_table("step_effects")? == 0
+
+    // First write records seq=1 with secret redacted.
+    let rec1 = http.call(.Post, "/v1/tasks/${run_id}.s1/effects/charge", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"result\":{\"amount\":42,\"tok\":\"$canary\"}}")
+    assert rec1.status == 201
+    let rec1_body = eff_body_str(rec1)
+    assert !rec1_body.contains(canary)
+    let j1 = dagblood.json.parse(rec1_body)?
+    assert j1.i64_or("seq", 0) == 1
+    assert j1.str_or("surface", "") == "worker"
+    assert j1.str_or("status", "") == "recorded"
+    assert !j1.bool_or("replayed", true)
+
+    // Second distinct key gets host-allocated seq=2.
+    let rec2 = http.call(.Post, "/v1/tasks/${run_id}.s1/effects/notify", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"result\":{\"sent\":true}}")
+    assert rec2.status == 201
+    assert dagblood.json.parse(eff_body_str(rec2))?.i64_or("seq", 0) == 2
+
+    // Simulate lease abandon + reclaim mid-iteration.
+    let _ = sql"UPDATE task_queue SET lease_expires_ms = 1 WHERE id = $qid1".exec()?
+    assert dagblood.engine.tick_once(dagblood.store.now_ms() + 100)? >= 1
+    let p2 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-eff-2\",\"tasks\":[\"eff.work\"],\"protocol_version\":\"v2\"}")
+    assert p2.status == 200
+    let (_qid2, ep2, nonce2) = eff_poll_task(eff_body_str(p2))
+    assert ep2 > ep1 && nonce2 != nonce1
+
+    // Re-calling with rotated fence replays first write without duplicate row!
+    let rep = http.call(.Post, "/v1/tasks/${run_id}.s1/effects/charge", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\",\"result\":{\"amount\":999}}")
+    assert rep.status == 200
+    let j_rep = dagblood.json.parse(eff_body_str(rep))?
+    assert j_rep.bool_or("replayed", false)
+    assert j_rep.i64_or("seq", 0) == 1
+    assert (j_rep.get("result") ?? .Null).i64_or("amount", 0) == 42
+    assert sql"SELECT count(*) FROM step_effects WHERE run_id = $run_id AND effect_key = ${"charge"}".scalar<i64>()? == 1
+    assert count_effect_events(run_id, "effect.recorded")? == 2
+    assert count_effect_events(run_id, "effect.replayed")? == 1
+
+    // REST GET /runs/{id}/effects + 404 for unknown run + Console /console/runs/{id}.
+    assert http.call(.Get, "/runs/missing-run-id/effects").status == 404
+    let get_eff = http.call(.Get, "/runs/$run_id/effects")
+    assert get_eff.status == 200
+    let get_eff_body = eff_body_str(get_eff)
+    assert get_eff_body.contains("\"effect_key\":\"charge\"")
+    assert get_eff_body.contains("\"effect_key\":\"notify\"")
+    assert get_eff_body.contains("[REDACTED]")
+    assert !get_eff_body.contains(canary)
+
+    let console_r = http.call(.Get, "/console/runs/$run_id")
+    assert console_r.status == 200
+    let html = eff_body_str(console_r)
+    assert html.contains("<h2>Effects</h2>")
+    assert html.contains("charge")
+    assert html.contains("notify")
+    assert html.contains("tbl-scroll")
+    assert html.contains("data-nonce=")
+    assert !html.contains(canary)
+    let lint_cfg = datastar.lint.LintConfig {
+        allowed_data_attrs: ["data-rid", "data-sid", "data-tid", "data-en", "data-dag-json", "data-step-states"],
+    }
+    try { datastar.lint.assert_no_errors(datastar.lint.lint_html(html, lint_cfg))? } catch { _ => assert false }
+    }
+}
+
+priv fn test_surface2_http_tool_replay(canary: str) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.HostLookup, http.Client, http.ClientStubCtrl } fails { sql.Error, dagblood.json.JsonError } {
+    provide { EffectsLoopbackCfg, dagblood.api.DagBloodApp } {
+    assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"secret(*) @ * : reveal : eff/api-key\",\"actor\":\"admin\"}").status == 201
+    let reg = "{\"name\":\"pay\",\"version\":\"1.0.0\",\"transport_kind\":\"http\",\"commands\":{\"url\":\"http://mock.local/tool/pay\",\"method\":\"POST\",\"headers\":{\"Authorization\":\"Bearer secret://eff/api-key@1\"}}}"
+    assert http.call(.Post, "/v1/tools", "", reg).status == 201
+    let wf_json = "{\"name\":\"eff-tool-wf\",\"steps\":[{\"id\":\"pay_step\",\"tool\":{\"name\":\"pay\",\"version\":\"1.0.0\"}}]}"
+    assert http.call(.Post, "/workflows", "", wf_json).status == 201
+
+    let r_start = http.call(.Post, "/runs", "", "{\"workflow\":\"eff-tool-wf\",\"input\":{\"cents\":500}}")
+    assert r_start.status == 201
+    let run_id = dagblood.json.parse(eff_body_str(r_start))?.str_or("id", "")
+    assert count_stub_requests_for("/tool/pay") == 1
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"secret.revealed"}".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM step_effects WHERE run_id = $run_id AND effect_key = ${"http:pay@1.0.0"} AND surface = ${"http_tool"} AND status = ${"recorded"}".scalar<i64>()? == 1
+
+    // Replay invoke_tool directly for same (run_id, step_id, iteration=0): zero second HTTP call & zero second secret reveal!
+    let replay_res = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+        name: "pay",
+        version: "1.0.0",
+        args_json: "{\"cents\":500}",
+        actor: "workflow:eff-tool-wf",
+        workflow_name: "eff-tool-wf",
+        run_id: run_id.clone(),
+        step_id: "pay_step",
+        iteration: 0,
+        seq: 1,
+    }, 5000)?
+    assert replay_res is .Ok(r) && r.replayed && r.body_json.contains("tx-1") && !r.body_json.contains(canary)
+    assert count_stub_requests_for("/tool/pay") == 1
+    assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"secret.revealed"}".scalar<i64>()? == 1
+    assert count_effect_events(run_id, "effect.replayed")? == 1
+    }
+}
+
+priv fn test_surface3_model_and_retry_scope() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.HostLookup, http.Client, http.ClientStubCtrl } fails { sql.Error, dagblood.json.JsonError } {
+    provide { EffectsLoopbackCfg, dagblood.api.DagBloodApp } {
+    let wf_json = "{\"name\":\"eff-model-wf\",\"steps\":[{\"id\":\"loop\",\"type\":\"agent_loop\",\"task\":\"eff.agent\",\"config\":{\"max_iterations\":3,\"max_retries\":2}}]}"
+    assert http.call(.Post, "/workflows", "", wf_json).status == 201
+    let r_start = http.call(.Post, "/runs", "", "{\"workflow\":\"eff-model-wf\",\"input\":{\"prompt\":\"hi\"}}")
+    assert r_start.status == 201
+    let run_id = dagblood.json.parse(eff_body_str(r_start))?.str_or("id", "")
+
+    let p1 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-m1\",\"tasks\":[\"eff.agent\"],\"protocol_version\":\"v2\"}")
+    assert p1.status == 200
+    let (qid1, ep1, nonce1) = eff_poll_task(eff_body_str(p1))
+
+    // First model dispatch hits stub once and records surface="model".
+    let m_body1 = "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$nonce1\",\"dispatch\":{\"url\":\"http://mock.local/model/chat\",\"method\":\"POST\",\"body\":{\"msg\":\"hi\"}}}"
+    let m1 = http.call(.Post, "/v1/tasks/${run_id}.loop/effects/model", "", m_body1)
+    assert m1.status == 201
+    let jm1 = dagblood.json.parse(eff_body_str(m1))?
+    assert jm1.str_or("surface", "") == "model"
+    assert jm1.str_or("effect_key", "") == "model"
+    assert !jm1.bool_or("replayed", true)
+    assert count_stub_requests_for("/model/chat") == 1
+
+    // Lease abandon + reclaim mid-iteration -> re-calling /effects/model replays without second model call!
+    let _ = sql"UPDATE task_queue SET lease_expires_ms = 1 WHERE id = $qid1".exec()?
+    assert dagblood.engine.tick_once(dagblood.store.now_ms() + 100)? >= 1
+    let p2 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-m2\",\"tasks\":[\"eff.agent\"],\"protocol_version\":\"v2\"}")
+    assert p2.status == 200
+    let (_qid2, ep2, nonce2) = eff_poll_task(eff_body_str(p2))
+    assert ep2 > ep1 && nonce2 != nonce1
+
+    let m_body2 = "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\",\"dispatch\":{\"url\":\"http://mock.local/model/chat\",\"method\":\"POST\",\"body\":{\"msg\":\"hi\"}}}"
+    let m2 = http.call(.Post, "/v1/tasks/${run_id}.loop/effects/model", "", m_body2)
+    assert m2.status == 200
+    let jm2 = dagblood.json.parse(eff_body_str(m2))?
+    assert jm2.bool_or("replayed", false)
+    assert jm2.str_or("surface", "") == "model"
+    assert (jm2.get("result") ?? .Null).str_or("reply", "") == "model-ok"
+    assert count_stub_requests_for("/model/chat") == 1
+    assert count_effect_events(run_id, "effect.replayed")? == 1
+
+    // Transient per-iteration retry budget (max_retries=2) on iteration 0.
+    let t1 = http.call(.Post, "/v1/tasks/${run_id}.loop/effects/flaky", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\",\"status_code\":503,\"error\":\"upstream unavailable\"}")
+    assert t1.status == 200
+    let jt1 = dagblood.json.parse(eff_body_str(t1))?
+    assert jt1.str_or("error_kind", "") == "transient"
+    assert jt1.i64_or("retry_count", 0) == 1
+    assert jt1.bool_or("retryable", false)
+
+    let t2 = http.call(.Post, "/v1/tasks/${run_id}.loop/effects/flaky", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\",\"status_code\":429,\"error\":\"rate limited\"}")
+    assert t2.status == 200
+    let jt2 = dagblood.json.parse(eff_body_str(t2))?
+    assert jt2.i64_or("retry_count", 0) == 2
+    assert !jt2.bool_or("retryable", true)
+
+    let t3 = http.call(.Post, "/v1/tasks/${run_id}.loop/effects/flaky", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\",\"status_code\":408,\"error\":\"timeout\"}")
+    assert t3.status == 200
+    let jt3 = dagblood.json.parse(eff_body_str(t3))?
+    assert jt3.i64_or("retry_count", 0) == 2
+    assert !jt3.bool_or("retryable", true)
+
+    // Advance agent_loop to iteration 1 -> fresh per-iteration retry budget!
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/resolve", "", "{\"action\":\"continue\",\"claim_epoch\":$ep2,\"dispatch_nonce\":\"$nonce2\",\"output\":{\"step\":0}}").status == 200
+    let p3 = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-m3\",\"tasks\":[\"eff.agent\"],\"protocol_version\":\"v2\"}")
+    assert p3.status == 200
+    let (_qid3, ep3, nonce3) = eff_poll_task(eff_body_str(p3))
+
+    let t_iter1 = http.call(.Post, "/v1/tasks/${run_id}.loop/effects/flaky", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep3,\"dispatch_nonce\":\"$nonce3\",\"status_code\":503,\"error\":\"upstream unavailable\"}")
+    assert t_iter1.status == 200
+    let jt_iter1 = dagblood.json.parse(eff_body_str(t_iter1))?
+    assert jt_iter1.i64_or("iteration", -1) == 1
+    assert jt_iter1.i64_or("retry_count", 0) == 1
+    assert jt_iter1.bool_or("retryable", false)
+
+    // Permanent failure stops immediately with zero retries (and fail_step skips retry timer!).
+    let perm = http.call(.Post, "/v1/tasks/${run_id}.loop/effects/bad", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep3,\"dispatch_nonce\":\"$nonce3\",\"status_code\":400,\"error\":\"invalid payload\"}")
+    assert perm.status == 200
+    let jp = dagblood.json.parse(eff_body_str(perm))?
+    assert jp.str_or("status", "") == "permanent_error"
+    assert jp.str_or("error_kind", "") == "permanent"
+    assert jp.i64_or("retry_count", -1) == 0
+    assert !jp.bool_or("retryable", true)
+
+    assert http.call(.Post, "/v1/tasks/${run_id}.loop/resolve", "", "{\"action\":\"fail\",\"claim_epoch\":$ep3,\"dispatch_nonce\":\"$nonce3\",\"error\":\"permanent failure\"}").status == 200
+    assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"loop"}".scalar<str>()? == "failed"
+    assert sql"SELECT count(*) FROM timers WHERE run_id = $run_id AND kind = ${"retry"} AND fired = 0".scalar<i64>()? == 0
+
+    // Host-side invoke_tool transient (503) retries up to max_retries=2 then stops; permanent (400) runs once.
+    assert http.call(.Post, "/v1/tools", "", "{\"name\":\"flaky_tool\",\"version\":\"1.0.0\",\"transport_kind\":\"http\",\"commands\":{\"url\":\"http://mock.local/tool/flaky\",\"method\":\"POST\"}}").status == 201
+    let fl_res = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+        name: "flaky_tool",
+        version: "1.0.0",
+        run_id: run_id.clone(),
+        step_id: "loop",
+        iteration: 1,
+        max_retries: 2,
+    }, 6000)?
+    assert fl_res is .Ok(r) && r.status == 503
+    assert count_stub_requests_for("/tool/flaky") == 2
+
+    assert http.call(.Post, "/v1/tools", "", "{\"name\":\"perm_tool\",\"version\":\"1.0.0\",\"transport_kind\":\"http\",\"commands\":{\"url\":\"http://mock.local/tool/perm\",\"method\":\"POST\"}}").status == 201
+    let pm_res = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+        name: "perm_tool",
+        version: "1.0.0",
+        run_id: run_id.clone(),
+        step_id: "loop",
+        iteration: 1,
+        max_retries: 3,
+    }, 6000)?
+    assert pm_res is .Ok(r) && r.status == 400
+    assert count_stub_requests_for("/tool/perm") == 1
+    }
+}
+
+test "effects_crash_replay_no_second_call_and_retry_scope" {
+    assert_classification_matrix()
+    let canary = "CANARY_EFFECT_SECRET_7788"
+
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        EffectsLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        http.ClientStubCtrl.on_post("/tool/pay", 200, "{\"charged\":true,\"tx\":\"tx-1\",\"echo\":\"$canary\"}")
+        http.ClientStubCtrl.on_post("/model/chat", 200, "{\"reply\":\"model-ok\"}")
+        http.ClientStubCtrl.on_post("/tool/flaky", 503, "{\"error\":\"down\"}")
+        http.ClientStubCtrl.on_post("/tool/perm", 400, "{\"error\":\"bad\"}")
+
+        let _ = http.call(.Post, "/v1/secrets", "", "{\"name\":\"eff/api-key\",\"value\":\"$canary\",\"actor\":\"admin\"}")
+
+        test_surface1_worker_effect_replay(canary)?
+        test_surface2_http_tool_replay(canary)?
+        test_surface3_model_and_retry_scope()?
+    }
+}

@@ -1,0 +1,96 @@
+namespace dagblood.tests
+
+priv fn metrics_resp_body(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn seed_event_n(event_type: str, count: i64) needs { sql.Db } fails { sql.Error } {
+    let i: i64 = 0
+    while i < count {
+        sql"INSERT INTO events (run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms) VALUES (${"r-met"}, ${"s1"}, $event_type, 1, 1, ${"{}"}, ${""}, 1000)".exec()?
+        i += 1
+    }
+}
+
+test "metrics_exposes_governance_counters" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+
+        // 1. Verify defaults before seeding (0 for retention_pruned_events_total, etc.)
+        let r0 = http.call(.Get, "/metrics")
+        assert r0.status == 200
+        let b0 = metrics_resp_body(r0)
+        assert b0.contains("dagblood_retention_pruned_events_total 0")
+        assert b0.contains("dagblood_usage_total 0")
+
+        // 2. Seed distinct values for all 12 governance metrics
+        // 1) dagblood_policy_decisions_total = 3 (2 allow + 1 deny)
+        seed_event_n("policy.allow", 2)?
+        seed_event_n("policy.deny", 1)?
+        // 2) dagblood_tool_invocations_total = 4
+        seed_event_n("tool.invoked", 4)?
+        // 3) dagblood_secret_reveals_total = 2
+        seed_event_n("secret.revealed", 2)?
+        // 4) dagblood_effect_replays_total = 5
+        seed_event_n("effect.replayed", 5)?
+        // 5) dagblood_stream_expired_total = 6
+        seed_event_n("stream.cursor_expired", 6)?
+        // 6) dagblood_blobs_total = 2
+        sql"INSERT INTO blobs (hash, size_bytes, content_type, rel_path, created_at_ms) VALUES (${"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, 10, ${"application/octet-stream"}, ${"blobs/aa/aa"}, 1000)".exec()?
+        sql"INSERT INTO blobs (hash, size_bytes, content_type, rel_path, created_at_ms) VALUES (${"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, 20, ${"application/octet-stream"}, ${"blobs/bb/bb"}, 1000)".exec()?
+        // 7) dagblood_retention_pruned_events_total = 17
+        dagblood.store.app_setting_put("retention_pruned_events_total", "17")?
+        // 8) dagblood_workspace_quota_rejections_total = 3
+        seed_event_n("workspace.quota_rejected", 3)?
+        // 9) dagblood_governance_actions_total = 2 (non-governance audit row excluded)
+        sql"INSERT INTO audit_log (actor, action, target_type, target_id, details_json, created_at_ms) VALUES (${"op"}, ${"governance.pause"}, ${"run"}, ${"r-met"}, ${"{}"}, 1000)".exec()?
+        sql"INSERT INTO audit_log (actor, action, target_type, target_id, details_json, created_at_ms) VALUES (${"op"}, ${"governance.resume"}, ${"run"}, ${"r-met"}, ${"{}"}, 1000)".exec()?
+        sql"INSERT INTO audit_log (actor, action, target_type, target_id, details_json, created_at_ms) VALUES (${"op"}, ${"workflow.register"}, ${"workflow"}, ${"wf"}, ${"{}"}, 1000)".exec()?
+        // 10) dagblood_usage_total = 9 (SUM of calls: 4 + 5)
+        sql"INSERT INTO usage_ledger (run_id, workflow_name, step_id, iteration, tokens, cost, bytes, calls, source, created_at_ms) VALUES (${"r-met"}, ${"wf"}, ${"s1"}, 1, 100, 0.1, 50, 4, ${"worker"}, 1000)".exec()?
+        sql"INSERT INTO usage_ledger (run_id, workflow_name, step_id, iteration, tokens, cost, bytes, calls, source, created_at_ms) VALUES (${"r-met"}, ${"wf"}, ${"s2"}, 1, 50, 0.05, 25, 5, ${"tool:t@1"}, 1000)".exec()?
+        // 11) dagblood_mcp_calls_total = 7
+        seed_event_n("mcp.call", 7)?
+        // 12) dagblood_futures_total = 3
+        sql"INSERT INTO step_futures (run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms) VALUES (${"r-met"}, ${"w1"}, ${"a"}, ${"signal"}, ${"all"}, ${""}, ${"pending"}, ${""}, 1000, 0)".exec()?
+        sql"INSERT INTO step_futures (run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms) VALUES (${"r-met"}, ${"w1"}, ${"b"}, ${"signal"}, ${"all"}, ${""}, ${"resolved"}, ${"{}"}, 1000, 1001)".exec()?
+        sql"INSERT INTO step_futures (run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms) VALUES (${"r-met"}, ${"w2"}, ${"c"}, ${"sub_workflow"}, ${"any"}, ${"child1"}, ${"pending"}, ${""}, 1000, 0)".exec()?
+
+        let resp = http.call(.Get, "/metrics")
+        assert resp.status == 200
+        let body = metrics_resp_body(resp)
+
+        assert body.contains("# TYPE dagblood_policy_decisions_total counter")
+        assert body.contains("dagblood_policy_decisions_total 3")
+        assert body.contains("# TYPE dagblood_tool_invocations_total counter")
+        assert body.contains("dagblood_tool_invocations_total 4")
+        assert body.contains("# TYPE dagblood_secret_reveals_total counter")
+        assert body.contains("dagblood_secret_reveals_total 2")
+        assert body.contains("# TYPE dagblood_effect_replays_total counter")
+        assert body.contains("dagblood_effect_replays_total 5")
+        assert body.contains("# TYPE dagblood_stream_expired_total counter")
+        assert body.contains("dagblood_stream_expired_total 6")
+        assert body.contains("# TYPE dagblood_blobs_total gauge")
+        assert body.contains("dagblood_blobs_total 2")
+        assert body.contains("# TYPE dagblood_retention_pruned_events_total counter")
+        assert body.contains("dagblood_retention_pruned_events_total 17")
+        assert body.contains("# TYPE dagblood_workspace_quota_rejections_total counter")
+        assert body.contains("dagblood_workspace_quota_rejections_total 3")
+        assert body.contains("# TYPE dagblood_governance_actions_total counter")
+        assert body.contains("dagblood_governance_actions_total 2")
+        assert body.contains("# TYPE dagblood_usage_total counter")
+        assert body.contains("dagblood_usage_total 9")
+        assert body.contains("# TYPE dagblood_mcp_calls_total counter")
+        assert body.contains("dagblood_mcp_calls_total 7")
+        assert body.contains("# TYPE dagblood_futures_total gauge")
+        assert body.contains("dagblood_futures_total 3")
+    }
+}

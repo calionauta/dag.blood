@@ -14,6 +14,7 @@ pub struct TaskContext {
     pub checkpoint_data: str,
     pub agent_loop: bool,
     pub state_max_bytes: u64,
+    pub catalog_json: str = "{}",
 }
 
 /// Outcome returned by a worker task handler.
@@ -40,6 +41,27 @@ pub struct WorkerConfig {
     pub task_names: Vec<str> = [],
     pub worker_groups: Vec<str> = [],
     pub lease_ms: i64 = 30_000,
+    pub grants: Option<Vec<str>> = .None,
+}
+
+/// Validate a worker configuration (rejects malformed or unknown grant declarations fail-fast).
+pub fn validate_worker_config(cfg: WorkerConfig) -> Result<Option<str>, dagblood.errors.EngineError> {
+    if cfg.worker_id.trim().is_empty() {
+        return .Err(dagblood.errors.EngineError.bad_request("worker_id must not be empty"))
+    }
+    match cfg.grants {
+        .None => .Ok(.None)
+        .Some(gs) => {
+            let canonical: Vec<str> = []
+            for expr in gs {
+                match dagblood.authority.parse_grant(expr) {
+                    .Ok(g) => canonical.push(g.to_expr())
+                    .Err(e) => return .Err(dagblood.errors.EngineError.bad_request("invalid worker grant '$expr': $e"))
+                }
+            }
+            .Ok(.Some(dagblood.json.str_array_json(canonical)))
+        }
+    }
 }
 
 /// Parse a `TaskContext` from a queued `TaskRow`.
@@ -51,6 +73,10 @@ pub fn task_context_from_row(row: dagblood.store.TaskRow) -> TaskContext {
         .None => "{}"
     }
     let metadata_json = match parsed.get("metadata") {
+        .Some(v) => v.to_json()
+        .None => "{}"
+    }
+    let catalog_json = match parsed.get("catalog") {
         .Some(v) => v.to_json()
         .None => "{}"
     }
@@ -70,6 +96,7 @@ pub fn task_context_from_row(row: dagblood.store.TaskRow) -> TaskContext {
         checkpoint_data,
         agent_loop,
         state_max_bytes,
+        catalog_json,
     }
 }
 
@@ -79,9 +106,21 @@ pub fn poll_once(
     cfg: WorkerConfig,
     now_ms: i64,
 ) -> bool needs { sql.Db, std.sys.Random, TaskHandler } fails { sql.Error } {
+    let grants_json_opt = match validate_worker_config(cfg) {
+        .Ok(opt) => opt
+        .Err(_) => {
+            let _ = dagblood.authority.authorize(dagblood.authority.AuthRequest {
+                actor: cfg.worker_id.clone(),
+                resource_type: "invalid_worker_grants",
+                operation: "worker.register",
+                target: cfg.worker_id.clone(),
+            }, now_ms)?
+            return false
+        }
+    }
     let groups_json = dagblood.json.str_array_json(cfg.worker_groups)
     let tasks_json = dagblood.json.str_array_json(cfg.task_names)
-    dagblood.store.upsert_worker(cfg.worker_id, groups_json, tasks_json, 0, now_ms)?
+    dagblood.store.upsert_worker(cfg.worker_id, groups_json, tasks_json, 0, now_ms, "v1", grants_json_opt)?
     let claimed_opt = dagblood.store.claim_next_task(cfg.worker_id, cfg.task_names, cfg.worker_groups, cfg.lease_ms, now_ms)?
     let .Some(row) = claimed_opt else { return false }
 
