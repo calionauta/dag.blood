@@ -1,0 +1,519 @@
+namespace stategraph
+
+/// Branch marker recorded on checkpoints created by non-destructive revert helpers.
+pub const REVERT_BRANCH: str = "revert"
+
+/// Upper bound on cross-run ancestry depth when walking fork/revert lineage.
+pub const MAX_LINEAGE_DEPTH: i64 = 64
+
+/// Upper bound on causal checkpoint chain length returned by `trace_revision_chain`.
+pub const MAX_CHAIN_LENGTH: i64 = 1024
+
+/// Policy controlling which checkpoints and run heads are accepted as revert/migration boundaries.
+@derive(Copy, Eq, Show)
+pub struct BoundaryPolicy {
+    pub allow_paused_run: bool,
+    pub allow_paused_target: bool,
+    pub allow_same_as_head: bool,
+}
+
+/// Strict boundary policy: requires a non-paused run, a non-paused target snapshot,
+/// and a target strictly earlier than the active head revision.
+pub fn BoundaryPolicy.strict() -> BoundaryPolicy {
+    BoundaryPolicy {
+        allow_paused_run: false,
+        allow_paused_target: false,
+        allow_same_as_head: false,
+    }
+}
+
+/// Migration/fork boundary policy: requires a non-paused run and target snapshot,
+/// while allowing the current head revision itself as the boundary.
+pub fn BoundaryPolicy.migration() -> BoundaryPolicy {
+    BoundaryPolicy {
+        allow_paused_run: false,
+        allow_paused_target: false,
+        allow_same_as_head: true,
+    }
+}
+
+/// Permissive boundary policy: allows targeting paused runs or paused snapshots
+/// (for explicit fork-based recovery).
+pub fn BoundaryPolicy.allow_paused() -> BoundaryPolicy {
+    BoundaryPolicy {
+        allow_paused_run: true,
+        allow_paused_target: true,
+        allow_same_as_head: true,
+    }
+}
+
+/// Validated run head, latest checkpoint, and target snapshot for revert/migration.
+@derive(Eq, Show)
+pub struct BoundaryCheck {
+    pub run: RunRecord,
+    pub latest: CheckpointRecord,
+    pub target: CheckpointRecord,
+}
+
+/// Result of a store-level non-destructive revert (same-run pointer swap or fork branch).
+@derive(Eq, Show)
+pub struct RevertResult {
+    pub active_run_id: str,
+    pub active_revision: i64,
+    pub source_run_id: str,
+    pub previous_head_revision: i64,
+    pub reverted_from_revision: i64,
+    pub forked: bool,
+    pub checkpoint: CheckpointRecord,
+}
+
+/// Typed result of a non-destructive revert carrying the decoded `Checkpoint<S>`.
+@derive(Eq, Show)
+pub struct TypedRevertResult<S> {
+    pub active_run_id: str,
+    pub active_revision: i64,
+    pub source_run_id: str,
+    pub previous_head_revision: i64,
+    pub reverted_from_revision: i64,
+    pub forked: bool,
+    pub checkpoint: Checkpoint<S>,
+}
+
+/// One checkpoint revision entry in a run's governance revision chain.
+@derive(std.Json, Eq, Show)
+pub struct RevisionNode {
+    pub run_id: str,
+    pub revision: i64,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub node_id: str,
+    pub next_node_id: str,
+    pub branch: str,
+    pub status: str,
+    pub step_key: str,
+    pub is_revert: bool,
+    pub reverted_from_revision: i64,
+    pub created_at_ms: i64,
+}
+
+/// One hop in the cross-run fork/revert ancestry chain (from target run back to root ancestor).
+@derive(std.Json, Eq, Show)
+pub struct ForkAncestryHop {
+    pub run_id: str,
+    pub graph_name: str,
+    pub status: str,
+    pub current_revision: i64,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub is_revert_fork: bool,
+    pub checkpoint_count: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Complete governance lineage report for a run: full revision history and parent fork ancestry.
+@derive(std.Json, Eq, Show)
+pub struct RunLineage {
+    pub run_id: str,
+    pub graph_name: str,
+    pub status: str,
+    pub current_revision: i64,
+    pub current_node: str,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub root_run_id: str,
+    pub fork_depth: i64,
+    pub revert_count: i64,
+    pub revisions: Vec<RevisionNode>,
+    pub ancestry: Vec<ForkAncestryHop>,
+}
+
+/// Deterministic idempotency key for a revert checkpoint revision.
+pub fn make_revert_step_key(run_id: str, revision: i64, reverted_from_revision: i64) -> str {
+    "${run_id}:rev${revision}:revert_from:${reverted_from_revision}"
+}
+
+priv fn is_revert_checkpoint(ck: CheckpointRecord) -> bool {
+    if ck.branch == REVERT_BRANCH {
+        return true
+    }
+    ck.parent_run_id == ck.run_id && ck.parent_revision >= 0 && ck.parent_revision != ck.revision - 1
+}
+
+/// Convert a raw `CheckpointRecord` into a JSON-serializable `RevisionNode` with revert metadata.
+pub fn checkpoint_to_revision_node(ck: CheckpointRecord) -> RevisionNode {
+    let reverted = is_revert_checkpoint(ck)
+    let from_rev = if reverted { ck.parent_revision } else { -1 }
+    RevisionNode {
+        run_id: ck.run_id.clone(),
+        revision: ck.revision,
+        parent_run_id: ck.parent_run_id.clone(),
+        parent_revision: ck.parent_revision,
+        node_id: ck.node_id.clone(),
+        next_node_id: ck.next_node_id.clone(),
+        branch: ck.branch.clone(),
+        status: ck.status.clone(),
+        step_key: ck.step_key.clone(),
+        is_revert: reverted,
+        reverted_from_revision: from_rev,
+        created_at_ms: ck.created_at_ms,
+    }
+}
+
+/// Validate that `(run_id, target_revision)` exists and satisfies `policy` for revert or migration.
+pub fn validate_boundary(
+    run_id: str,
+    target_revision: i64,
+    policy: BoundaryPolicy,
+) -> BoundaryCheck needs { Store } fails { GraphError } {
+    if run_id.trim().is_empty() {
+        fail GraphError { kind: .RunNotFound, message: "run id must not be empty" }
+    }
+    let .Some(run) = Store.load_run(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
+    }
+    let .Some(latest) = Store.load_latest_checkpoint(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' has no checkpoints" }
+    }
+    if target_revision < 0 {
+        fail GraphError { kind: .RevisionNotFound, message: "invalid revision $target_revision for run '$run_id'" }
+    }
+    let .Some(target) = Store.load_checkpoint(run_id, target_revision)? else {
+        fail GraphError { kind: .RevisionNotFound, message: "run '$run_id' has no revision $target_revision" }
+    }
+    if !policy.allow_paused_run && (run.status == "paused" || latest.status == "paused") {
+        fail GraphError {
+            kind: .NotPaused,
+            message: "run '$run_id' is paused at rev ${latest.revision}; resolve pause before revert or migration",
+        }
+    }
+    if !policy.allow_paused_target && target.status == "paused" {
+        fail GraphError {
+            kind: .NotPaused,
+            message: "checkpoint ($run_id, rev $target_revision) is paused and not a non-paused boundary",
+        }
+    }
+    if !policy.allow_same_as_head && target.revision == latest.revision {
+        fail GraphError {
+            kind: .Topology,
+            message: "target revision $target_revision is already the active head of run '$run_id'",
+        }
+    }
+    BoundaryCheck { run, latest, target }
+}
+
+/// Non-failing boundary predicate returning `false` on domain validation failures
+/// while still propagating `StorageError`.
+pub fn is_valid_boundary(
+    run_id: str,
+    target_revision: i64,
+    policy: BoundaryPolicy,
+) -> bool needs { Store } fails { GraphError } {
+    try {
+        let _ = validate_boundary(run_id, target_revision, policy)?
+        true
+    } catch {
+        e => {
+            if e.kind is .StorageError {
+                fail e
+            }
+            false
+        }
+    }
+}
+
+priv fn build_revert_checkpoint(
+    active_run_id: str,
+    new_revision: i64,
+    source_run_id: str,
+    target: CheckpointRecord,
+    state_json: str,
+    next_node: str,
+    next_status: str,
+    now_ms: i64,
+) -> CheckpointRecord {
+    CheckpointRecord {
+        run_id: active_run_id.clone(),
+        revision: new_revision,
+        parent_run_id: source_run_id.clone(),
+        parent_revision: target.revision,
+        node_id: target.node_id.clone(),
+        next_node_id: next_node.clone(),
+        branch: REVERT_BRANCH.clone(),
+        status: next_status.clone(),
+        step_key: make_revert_step_key(active_run_id, new_revision, target.revision),
+        state_json: state_json.clone(),
+        pause_token: "",
+        pause_reason: "",
+        pause_prompt_json: "",
+        resume_answer_json: "",
+        error_text: "",
+        created_at_ms: now_ms,
+    }
+}
+
+/// Non-destructively revert `run_id` to `target_revision` using raw JSON state over `Store`.
+///
+/// - When `new_run_id` is `.None`, appends a new head revision (`latest + 1`) on `run_id`
+///   referencing `parent_revision = target_revision` and swaps the run head pointer, leaving
+///   every prior checkpoint revision untouched.
+/// - When `new_run_id` is `.Some(fork_id)`, creates a new forked run anchored at
+///   `(parent_run_id = run_id, parent_revision = target_revision)` so the caller can swap its
+///   active run pointer while keeping `run_id` and all its checkpoints completely unchanged.
+pub fn revert_run_raw(
+    run_id: str,
+    target_revision: i64,
+    new_run_id: Option<str>,
+    override_state_json: Option<str>,
+    override_next_node: str,
+    policy: BoundaryPolicy,
+    now_ms: i64,
+) -> RevertResult needs { Store } fails { GraphError } {
+    let checked = validate_boundary(run_id, target_revision, policy)?
+    let state_json = match override_state_json {
+        .Some(raw) => raw.clone()
+        .None => checked.target.state_json.clone()
+    }
+    let trimmed_next = override_next_node.trim()
+    let next_node = if trimmed_next.is_empty() {
+        checked.target.next_node_id.clone()
+    } else {
+        trimmed_next
+    }
+    let next_status = if next_node == END || next_node.is_empty() {
+        "completed"
+    } else {
+        "running"
+    }
+
+    match new_run_id {
+        .Some(raw_fork_id) => {
+            let fork_id = raw_fork_id.trim()
+            if fork_id.is_empty() {
+                fail GraphError { kind: .Topology, message: "fork run id must not be empty" }
+            }
+            if Store.load_run(fork_id)? is .Some(_) {
+                fail GraphError { kind: .RunExists, message: "target run '$fork_id' already exists" }
+            }
+            let row = build_revert_checkpoint(
+                fork_id,
+                0,
+                run_id,
+                checked.target,
+                state_json,
+                next_node,
+                next_status,
+                now_ms,
+            )
+            Store.insert_run(RunRecord {
+                id: fork_id.clone(),
+                graph_name: checked.run.graph_name.clone(),
+                status: next_status.clone(),
+                current_revision: 0,
+                current_node: next_node.clone(),
+                parent_run_id: run_id.clone(),
+                parent_revision: target_revision,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })?
+            Store.append_checkpoint(row)?
+            RevertResult {
+                active_run_id: fork_id,
+                active_revision: 0,
+                source_run_id: run_id.clone(),
+                previous_head_revision: checked.latest.revision,
+                reverted_from_revision: target_revision,
+                forked: true,
+                checkpoint: row,
+            }
+        }
+        .None => {
+            let new_rev = checked.latest.revision + 1
+            let row = build_revert_checkpoint(
+                run_id,
+                new_rev,
+                run_id,
+                checked.target,
+                state_json,
+                next_node,
+                next_status,
+                now_ms,
+            )
+            Store.append_checkpoint(row)?
+            Store.update_run_head(run_id, next_status, new_rev, next_node, now_ms)?
+            RevertResult {
+                active_run_id: run_id.clone(),
+                active_revision: new_rev,
+                source_run_id: run_id.clone(),
+                previous_head_revision: checked.latest.revision,
+                reverted_from_revision: target_revision,
+                forked: false,
+                checkpoint: row,
+            }
+        }
+    }
+}
+
+/// Typed non-destructive revert validating state decoding as `S` before writing to `Store`.
+pub fn revert_run<S: std.Json>(
+    run_id: str,
+    target_revision: i64,
+    new_run_id: Option<str>,
+    override_state: Option<S>,
+    override_next_node: str,
+    policy: BoundaryPolicy,
+    now_ms: i64,
+) -> TypedRevertResult<S> needs { Store } fails { GraphError } {
+    let checked = validate_boundary(run_id, target_revision, policy)?
+    let override_json: Option<str> = match override_state {
+        .Some(st) => .Some(std.json.encode<S>(st))
+        .None => {
+            let _ = decode_state<S>(checked.target.state_json)?
+            .None
+        }
+    }
+    let raw = revert_run_raw(
+        run_id,
+        target_revision,
+        new_run_id,
+        override_json,
+        override_next_node,
+        policy,
+        now_ms,
+    )?
+    let typed_ck = row_to_typed<S>(raw.checkpoint)?
+    TypedRevertResult {
+        active_run_id: raw.active_run_id,
+        active_revision: raw.active_revision,
+        source_run_id: raw.source_run_id,
+        previous_head_revision: raw.previous_head_revision,
+        reverted_from_revision: raw.reverted_from_revision,
+        forked: raw.forked,
+        checkpoint: typed_ck,
+    }
+}
+
+priv fn build_ancestry_hop(run: RunRecord, ck_rows: Vec<CheckpointRecord>) -> ForkAncestryHop {
+    let revert_fork = false
+    if !ck_rows.is_empty() && ck_rows[0].branch == REVERT_BRANCH {
+        revert_fork = true
+    }
+    ForkAncestryHop {
+        run_id: run.id.clone(),
+        graph_name: run.graph_name.clone(),
+        status: run.status.clone(),
+        current_revision: run.current_revision,
+        parent_run_id: run.parent_run_id.clone(),
+        parent_revision: run.parent_revision,
+        is_revert_fork: revert_fork,
+        checkpoint_count: ck_rows.len().to_i64(),
+        created_at_ms: run.created_at_ms,
+        updated_at_ms: run.updated_at_ms,
+    }
+}
+
+/// Inspect full governance lineage for `run_id`: its complete ascending revision chain
+/// plus its cross-run fork/revert ancestry back to the root run.
+pub fn inspect_lineage(run_id: str) -> RunLineage needs { Store } fails { GraphError } {
+    if run_id.trim().is_empty() {
+        fail GraphError { kind: .RunNotFound, message: "run id must not be empty" }
+    }
+    let .Some(head_run) = Store.load_run(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
+    }
+    let head_rows = Store.list_checkpoints(run_id)?
+    let revisions: Vec<RevisionNode> = []
+    let revert_count: i64 = 0
+    for row in head_rows {
+        let node = checkpoint_to_revision_node(row)
+        if node.is_revert {
+            revert_count += 1
+        }
+        revisions.push(node)
+    }
+
+    let ancestry: Vec<ForkAncestryHop> = [build_ancestry_hop(head_run, head_rows)]
+    let seen = Set.new<str>()
+    let _ = seen.insert(head_run.id.clone())
+    let root_run_id = head_run.id.clone()
+    let next_parent = head_run.parent_run_id.clone()
+    let depth: i64 = 0
+
+    while !next_parent.is_empty() && depth < MAX_LINEAGE_DEPTH {
+        if !seen.insert(next_parent.clone()) {
+            break
+        }
+        let .Some(parent_run) = Store.load_run(next_parent)? else {
+            break
+        }
+        let parent_rows = Store.list_checkpoints(parent_run.id)?
+        ancestry.push(build_ancestry_hop(parent_run, parent_rows))
+        root_run_id = parent_run.id.clone()
+        next_parent = parent_run.parent_run_id.clone()
+        depth += 1
+    }
+
+    RunLineage {
+        run_id: head_run.id.clone(),
+        graph_name: head_run.graph_name.clone(),
+        status: head_run.status.clone(),
+        current_revision: head_run.current_revision,
+        current_node: head_run.current_node.clone(),
+        parent_run_id: head_run.parent_run_id.clone(),
+        parent_revision: head_run.parent_revision,
+        root_run_id,
+        fork_depth: depth,
+        revert_count,
+        revisions,
+        ancestry,
+    }
+}
+
+/// Trace the active causal checkpoint chain leading to `(run_id, from_revision)` across
+/// same-run reverts and cross-run forks, returned in root-to-tip order.
+pub fn trace_revision_chain(
+    run_id: str,
+    from_revision: i64,
+) -> Vec<RevisionNode> needs { Store } fails { GraphError } {
+    if run_id.trim().is_empty() {
+        fail GraphError { kind: .RunNotFound, message: "run id must not be empty" }
+    }
+    if Store.load_run(run_id)? is .None {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
+    }
+    if from_revision < 0 {
+        fail GraphError { kind: .RevisionNotFound, message: "invalid revision $from_revision for run '$run_id'" }
+    }
+    let .Some(start_ck) = Store.load_checkpoint(run_id, from_revision)? else {
+        fail GraphError { kind: .RevisionNotFound, message: "run '$run_id' has no revision $from_revision" }
+    }
+
+    let reversed: Vec<RevisionNode> = []
+    let seen = Set.new<str>()
+    let cur = start_ck
+    let steps: i64 = 0
+
+    loop {
+        let key = "${cur.run_id}:${cur.revision}"
+        if !seen.insert(key) {
+            break
+        }
+        reversed.push(checkpoint_to_revision_node(cur))
+        steps += 1
+        if steps >= MAX_CHAIN_LENGTH || cur.parent_run_id.is_empty() || cur.parent_revision < 0 {
+            break
+        }
+        let .Some(parent_ck) = Store.load_checkpoint(cur.parent_run_id, cur.parent_revision)? else {
+            break
+        }
+        cur = parent_ck
+    }
+
+    let out: Vec<RevisionNode> = []
+    let i = reversed.len()
+    while i > 0 {
+        i -= 1
+        out.push(reversed[i].clone())
+    }
+    out
+}
