@@ -2,7 +2,7 @@ namespace dagblood.datastar
 
 // Thin `http.Response` / `http.Request` adapter delegating all Datastar v1
 // protocol formatting, signal reading, and embedded JS serving to the standalone
-// `github.com/calionauta/datastar.blood` (`v0.1.0`) package.
+// `github.com/calionauta/datastar.blood` (`v0.7.0`) package.
 
 pub fn datastar_js() -> str {
     datastar.datastar_js()
@@ -14,7 +14,7 @@ pub struct SseWriter {
 }
 
 pub fn SseWriter.new() -> SseWriter {
-    SseWriter { inner: datastar.SseWriter.new() }
+    SseWriter { inner: datastar.SseWriter.new_text() }
 }
 
 pub fn SseWriter.retry_ms(mut w: SseWriter, ms: i64) {
