@@ -40,7 +40,7 @@ Instead of embedding a NATS server with 9 JetStream streams and 9 KV buckets, **
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.2.0", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.3.0", path: "pkg/stategraph" }
     caps: [.Clock, .Fs, .Random, .Stdio]
 }
 ```
