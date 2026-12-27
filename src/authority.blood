@@ -635,27 +635,42 @@ priv fn find_matching_active_card(
     .None
 }
 
-priv fn check_declared_layers(
+/// Structured trace returned by dry-run `simulate_authorize` (zero DB writes / zero events).
+pub struct SimulateAuthResult {
+    pub allowed: bool,
+    pub reason: str,
+    pub matched_card_id: str,
+    pub blocking_layer: str,
+    pub evaluated_request_json: str,
+    pub suggested_grant: str,
+    pub active_card_count: i64,
+}
+
+pub fn SimulateAuthResult.to_json(r: SimulateAuthResult) -> str {
+    "{\"allowed\":${r.allowed},\"reason\":${dagblood.json.quote(r.reason)},\"matched_card_id\":${dagblood.json.quote(r.matched_card_id)},\"blocking_layer\":${dagblood.json.quote(r.blocking_layer)},\"evaluated_request\":${r.evaluated_request_json},\"suggested_grant\":${dagblood.json.quote(r.suggested_grant)},\"active_card_count\":${r.active_card_count}}"
+}
+
+priv fn check_declared_layers_traced(
     req: AuthRequest,
     bindings: PlaceholderBindings,
     req_grant: Grant,
-) -> Result<(), str> {
+) -> (bool, str, str) {
     if req.workflow_grants is .Some(wg) {
         if !grants_list_satisfies(wg, bindings, req_grant) {
-            return .Err("denied by workflow grants")
+            return (false, "denied by workflow grants", "workflow_grants")
         }
     }
     if req.step_grants is .Some(sg) {
         if !grants_list_satisfies(sg, bindings, req_grant) {
-            return .Err("denied by step grants")
+            return (false, "denied by step grants", "step_grants")
         }
     }
     if req.worker_grants is .Some(wk) {
         if !grants_list_satisfies(wk, bindings, req_grant) {
-            return .Err("denied by worker grants")
+            return (false, "denied by worker grants", "worker_grants")
         }
     }
-    .Ok(())
+    (true, "", "")
 }
 
 priv fn resolve_req_grant(req: AuthRequest, bindings: PlaceholderBindings, recipient: str) -> Result<Grant, str> {
@@ -678,33 +693,35 @@ priv fn resolve_req_grant(req: AuthRequest, bindings: PlaceholderBindings, recip
     })
 }
 
-priv fn eval_card_op(
+priv fn eval_card_op_traced(
     req: AuthRequest,
     bindings: PlaceholderBindings,
     recipient: str,
-) -> (bool, str, str) needs { sql.Db } fails { sql.Error } {
+) -> (bool, str, str, str) needs { sql.Db } fails { sql.Error } {
     if !is_valid_resource_type(req.resource_type) {
-        return (false, "unknown resource type '${req.resource_type}'", "")
+        return (false, "unknown resource type '${req.resource_type}'", "", "validation")
     }
     let req_grant = match resolve_req_grant(req, bindings, recipient) {
         .Ok(g) => g
-        .Err(e) => return (false, e, "")
+        .Err(e) => return (false, e, "", "validation")
     }
 
     // Distinct deny-by-default path for secret.reveal
     if req.resource_type == "secret" && req.operation == "reveal" {
         let .Some(cid) = find_matching_active_card("secret", true, bindings, req_grant)? else {
-            return (false, "secret.reveal requires an explicit active secret reveal card", "")
+            return (false, "secret.reveal requires an explicit active secret reveal card", "", "secret_reveal")
         }
-        match check_declared_layers(req, bindings, req_grant) {
-            .Ok(()) => return (true, "secret.reveal allowed by card $cid", cid)
-            .Err(e) => return (false, "secret.reveal $e", "")
+        let (ok, reason, layer) = check_declared_layers_traced(req, bindings, req_grant)
+        if ok {
+            return (true, "secret.reveal allowed by card $cid", cid, "")
         }
+        return (false, "secret.reveal $reason", "", layer)
     }
 
     // Intersection of declared workflow, step, and worker grants (absent = unrestricted for non-reveal card ops)
-    if check_declared_layers(req, bindings, req_grant) is .Err(e) {
-        return (false, e, "")
+    let (layers_ok, layers_reason, blocking_layer) = check_declared_layers_traced(req, bindings, req_grant)
+    if !layers_ok {
+        return (false, layers_reason, "", blocking_layer)
     }
 
     // Authority cards layer: if any cards exist for this resource scope (active or revoked), require an active match
@@ -715,31 +732,31 @@ priv fn eval_card_op(
     }
     if card_total > 0 {
         match find_matching_active_card(req.resource_type, false, bindings, req_grant)? {
-            .Some(cid) => return (true, "allowed by authority card $cid", cid)
-            .None => return (false, "denied: no active authority card matches ${req.resource_type}:${req.operation}:${req_grant.target}", "")
+            .Some(cid) => return (true, "allowed by authority card $cid", cid, "")
+            .None => return (false, "denied: no active authority card matches ${req.resource_type}:${req.operation}:${req_grant.target}", "", "authority_cards")
         }
     }
-    (true, "allowed by effective capabilities", "")
+    (true, "allowed by effective capabilities", "", "")
 }
 
-priv fn eval_request(
+priv fn eval_request_traced(
     req: AuthRequest,
     bindings: PlaceholderBindings,
     recipient: str,
-) -> (bool, str, str) needs { sql.Db } fails { sql.Error } {
+) -> (bool, str, str, str) needs { sql.Db } fails { sql.Error } {
     if req.resource_type == "control-plane" {
         if str_in_list(req.step_required_capabilities, "control-plane") {
-            return (true, "legacy capability 'control-plane' declared on step", "")
+            return (true, "legacy capability 'control-plane' declared on step", "", "")
         }
-        return (false, "control-plane capability not granted for step '${req.step_id}'", "")
+        return (false, "control-plane capability not granted for step '${req.step_id}'", "", "control_plane")
     }
     if req.resource_type == "approval" {
         if req.is_operator && !req.actor.trim().is_empty() {
-            return (true, "operator approval authorized", "")
+            return (true, "operator approval authorized", "", "")
         }
-        return (false, "approval denied: unauthorized actor or invalid approval token", "")
+        return (false, "approval denied: unauthorized actor or invalid approval token", "", "approval")
     }
-    eval_card_op(req, bindings, recipient)?
+    eval_card_op_traced(req, bindings, recipient)?
 }
 
 priv fn build_decision_payload(req: AuthRequest, allowed: bool, reason: str, card_id: str) -> str {
@@ -755,8 +772,7 @@ priv fn build_decision_payload(req: AuthRequest, allowed: bool, reason: str, car
     b.finish()
 }
 
-/// Single authority kernel entrypoint. Evaluates the request and records `policy.allow` or `policy.deny` in `events`.
-pub fn authorize(req: AuthRequest, now_ms: i64) -> AuthDecision needs { sql.Db } fails { sql.Error } {
+priv fn resolve_eval_bindings(req: AuthRequest) -> (PlaceholderBindings, str) needs { sql.Db } fails { sql.Error } {
     let env_val = if !req.env.trim().is_empty() {
         req.env.trim().clone()
     } else {
@@ -774,7 +790,67 @@ pub fn authorize(req: AuthRequest, now_ms: i64) -> AuthDecision needs { sql.Db }
         workflow: req.workflow_name.trim().clone(),
         env: env_val,
     }
-    let (allowed, reason, card_id) = eval_request(req, bindings, recipient)?
+    (bindings, recipient)
+}
+
+priv fn suggest_grant_for_req(req: AuthRequest, recipient: str) -> str {
+    if !is_valid_resource_type(req.resource_type) || req.operation.trim().is_empty() || req.target.trim().is_empty() {
+        return ""
+    }
+    let own = if req.owner.trim().is_empty() { "ops" } else { req.owner.trim() }
+    let rec = if recipient.trim().is_empty() { "*" } else { recipient.trim() }
+    "${req.resource_type}($own) @ $rec : ${req.operation.trim()} : ${req.target.trim()}"
+}
+
+/// Dry-run simulator performing the exact same kernel evaluation as `authorize` with ZERO side effects
+/// (writes no `events` rows and mutates no database state).
+pub fn simulate_authorize(
+    req: AuthRequest,
+    workflow_grants: Vec<str> = [],
+    step_grants: Vec<str> = [],
+    worker_grants: Vec<str> = [],
+) -> SimulateAuthResult needs { sql.Db } fails { sql.Error } {
+    let eff_wf: Option<Vec<str>> = if !workflow_grants.is_empty() { .Some(workflow_grants.clone()) } else { req.workflow_grants.clone() }
+    let eff_st: Option<Vec<str>> = if !step_grants.is_empty() { .Some(step_grants.clone()) } else { req.step_grants.clone() }
+    let eff_wk: Option<Vec<str>> = if !worker_grants.is_empty() { .Some(worker_grants.clone()) } else { req.worker_grants.clone() }
+    let eval_req = AuthRequest {
+        // bandage-ignore-next-line code-duplication -- mirrors AuthRequest field forwarding without coupling authority to tools
+        run_id: req.run_id.clone(),
+        step_id: req.step_id.clone(),
+        workflow_name: req.workflow_name.clone(),
+        actor: req.actor.clone(),
+        env: req.env.clone(),
+        resource_type: req.resource_type.clone(),
+        owner: req.owner.clone(),
+        recipient: req.recipient.clone(),
+        operation: req.operation.clone(),
+        target: req.target.clone(),
+        workflow_grants: eff_wf,
+        step_grants: eff_st,
+        worker_grants: eff_wk,
+        step_required_capabilities: req.step_required_capabilities.clone(),
+        is_operator: req.is_operator,
+    }
+    let (bindings, recipient) = resolve_eval_bindings(eval_req)?
+    let (allowed, reason, card_id, blocking_layer) = eval_request_traced(eval_req, bindings, recipient)?
+    let active_card_count = sql"SELECT count(*) FROM authority_cards WHERE revoked_at_ms = 0".scalar<i64>()?
+    let eval_json = "{\"resource_type\":${dagblood.json.quote(eval_req.resource_type)},\"owner\":${dagblood.json.quote(eval_req.owner)},\"recipient\":${dagblood.json.quote(recipient)},\"operation\":${dagblood.json.quote(eval_req.operation)},\"target\":${dagblood.json.quote(eval_req.target)},\"actor\":${dagblood.json.quote(eval_req.actor)},\"workflow\":${dagblood.json.quote(eval_req.workflow_name)},\"env\":${dagblood.json.quote(bindings.env)}}"
+    let suggested = if allowed { "" } else { suggest_grant_for_req(eval_req, recipient) }
+    SimulateAuthResult {
+        allowed,
+        reason,
+        matched_card_id: card_id,
+        blocking_layer,
+        evaluated_request_json: eval_json,
+        suggested_grant: suggested,
+        active_card_count,
+    }
+}
+
+/// Single authority kernel entrypoint. Evaluates the request and records `policy.allow` or `policy.deny` in `events`.
+pub fn authorize(req: AuthRequest, now_ms: i64) -> AuthDecision needs { sql.Db } fails { sql.Error } {
+    let (bindings, recipient) = resolve_eval_bindings(req)?
+    let (allowed, reason, card_id, _layer) = eval_request_traced(req, bindings, recipient)?
     let ev_type = if allowed { "policy.allow" } else { "policy.deny" }
     let payload = build_decision_payload(req, allowed, reason, card_id)
     dagblood.store.append_event(req.run_id, req.step_id, ev_type, 0, 0, payload, now_ms)?
@@ -808,12 +884,42 @@ pub struct StepDispatchContext {
     pub step_required_capabilities: Vec<str>,
 }
 
+priv fn validate_optional_grants_for_dispatch(
+    ctx: StepDispatchContext,
+    grants_opt: Option<Vec<str>>,
+    layer_label: str,
+    now_ms: i64,
+) -> Option<AuthDecision> needs { sql.Db } fails { sql.Error } {
+    let .Some(gs) = grants_opt else { return .None }
+    for g in gs {
+        if parse_grant(g) is .Err(_) {
+            let dec = authorize(AuthRequest {
+                run_id: ctx.run_id.clone(),
+                step_id: ctx.step_id.clone(),
+                workflow_name: ctx.workflow_name.clone(),
+                actor: "dispatch",
+                resource_type: "invalid",
+                operation: "dispatch:$layer_label",
+                target: g.clone(),
+            }, now_ms)?
+            return .Some(dec)
+        }
+    }
+    .None
+}
+
 /// Enforce step `required_capabilities` and effective grants at dispatch through the single authority kernel.
 pub fn authorize_step_dispatch(
     ctx: StepDispatchContext,
     now_ms: i64,
 ) -> AuthDecision needs { sql.Db } fails { sql.Error } {
     if ctx.step_required_capabilities.is_empty() {
+        if validate_optional_grants_for_dispatch(ctx, ctx.workflow_grants.clone(), "workflow_grants", now_ms)? is .Some(d) {
+            return d
+        }
+        if validate_optional_grants_for_dispatch(ctx, ctx.step_grants.clone(), "step_grants", now_ms)? is .Some(d) {
+            return d
+        }
         return AuthDecision {
             allowed: true,
             reason: "no dispatch capabilities required",

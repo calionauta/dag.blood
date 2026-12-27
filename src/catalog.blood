@@ -42,6 +42,32 @@ priv fn raw_obj_or(val: dagblood.json.JsonVal, key: str, fallback: str) -> str {
     }
 }
 
+priv fn push_workflow_target_val(wv: dagblood.json.JsonVal, mut sub_targets: Vec<str>) {
+    match wv {
+        .Str(name) if !name.trim().is_empty() => sub_targets.push(name.trim().clone())
+        .Obj(_) => {
+            let name = wv.str_or("workflow", wv.str_or("name", ""))
+            if !name.trim().is_empty() {
+                sub_targets.push(name.trim().clone())
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_sub_workflow_targets(step_val: dagblood.json.JsonVal, mut sub_targets: Vec<str>) {
+    let .Some(cfg) = step_val.get("config") else { return }
+    let tgt = cfg.str_or("workflow", "")
+    if !tgt.is_empty() {
+        sub_targets.push(tgt)
+    }
+    if cfg.get("workflows") is .Some(.Arr(wfs)) {
+        for wv in wfs {
+            push_workflow_target_val(wv, mut sub_targets)
+        }
+    }
+}
+
 priv fn extract_steps_summary_json(def_val: dagblood.json.JsonVal) -> (str, i64, Vec<str>) {
     let items: Vec<str> = []
     let sub_targets: Vec<str> = []
@@ -54,12 +80,7 @@ priv fn extract_steps_summary_json(def_val: dagblood.json.JsonVal) -> (str, i64,
             let task = s.str_or("task", "")
             let tool_raw = raw_obj_or(s, "tool", "null")
             if stype == "sub_workflow" {
-                if s.get("config") is .Some(cfg) {
-                    let tgt = cfg.str_or("workflow", "")
-                    if !tgt.is_empty() {
-                        sub_targets.push(tgt)
-                    }
-                }
+                collect_sub_workflow_targets(s, mut sub_targets)
             }
             items.push("{\"id\":${dagblood.json.quote(sid)},\"type\":${dagblood.json.quote(stype)},\"task\":${dagblood.json.quote(task)},\"tool\":$tool_raw}")
         }
@@ -217,4 +238,10 @@ pub fn build_compact_catalog_json() -> str needs { sql.Db } fails { sql.Error } 
     }
     let raw = "{\"tools\":${dagblood.json.raw_array_json(tool_items)},\"workflows\":${dagblood.json.raw_array_json(wf_items)},\"sub_workflows\":${dagblood.json.raw_array_json(sub_items)}}"
     dagblood.store.redact_text(raw)?
+}
+
+/// Compute lowercase hex BLAKE3 digest of `build_catalog_json()` for `ETag` and hash-ref lookups.
+pub fn catalog_hash() -> str needs { sql.Db } fails { sql.Error } {
+    let body = build_catalog_json()?
+    dagblood.snapshots.blake3_hex(std.bytes.of_str(body).view_of())
 }

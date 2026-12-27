@@ -196,6 +196,7 @@ priv fn mt_test_attribution_tool_model_and_quota_enforce() needs { http.App, sql
         run_id: run_id.clone(),
         step_id: "work",
         iteration: 0,
+        effect_key: "mt-fetch-2",
     }, 1002)?
     assert t_over is .Err(e) && e.status == 429 && e.code == "quota_exceeded"
     assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"quota.exceeded"}".scalar<i64>()? >= 1

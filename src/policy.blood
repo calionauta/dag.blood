@@ -71,6 +71,9 @@ pub struct PolicyApprovalView {
 pub struct ResolvePolicyApprovalResult {
     pub approval: PolicyApprovalView,
     pub approved: bool,
+    pub should_advance: bool = false,
+    pub run_id: str = "",
+    pub step_id: str = "",
 }
 
 /// Supported built-in policy middleware names.
@@ -575,8 +578,13 @@ pub fn resolve_policy_approval(
     if updated == 0 {
         return .Err(dagblood.errors.EngineError.conflict("policy approval '$approval_id' was already resolved"))
     }
+    let should_advance = false
     if !row.run_id.is_empty() {
         let _ = sql"UPDATE policy_replay_decisions SET decision = $next_status, reason = $why, approval_id = $approval_id WHERE run_id = ${row.run_id} AND step_id = ${row.step_id} AND iteration = ${row.iteration} AND seq = ${row.seq} AND stage = ${row.stage} AND middleware = ${row.middleware}".exec()?
+        if approved && !row.step_id.is_empty() {
+            let unblocked = sql"UPDATE step_states SET status = ${"pending"}, error_text = ${""}, waiting_for_input = 0, dispatch_nonce = ${""}, completed_at_ms = 0 WHERE run_id = ${row.run_id} AND step_id = ${row.step_id} AND status IN (${"waiting"}, ${"paused"}, ${"failed"})".exec()?
+            should_advance = unblocked > 0
+        }
     }
     let ev_type = if approved { "policy.middleware.approved" } else { "policy.middleware.rejected" }
     let pol_ev = if approved { "policy.allow" } else { "policy.deny" }
@@ -585,7 +593,13 @@ pub fn resolve_policy_approval(
     dagblood.store.append_event(row.run_id, row.step_id, pol_ev, 0, row.iteration, payload.clone(), now_ms)?
     dagblood.store.record_audit(who, "policy.approval.resolve", "policy_approval", approval_id, payload, now_ms)?
     let fresh = sql"SELECT id, approval_token, status, run_id, step_id, iteration, seq, stage, middleware, reason, resolved_by, created_at_ms, resolved_at_ms FROM policy_approvals WHERE id = $approval_id".query_one<dagblood.store.PolicyApprovalRow>()?
-    .Ok(ResolvePolicyApprovalResult { approval: view_from_row(fresh), approved })
+    .Ok(ResolvePolicyApprovalResult {
+        approval: view_from_row(fresh),
+        approved,
+        should_advance,
+        run_id: row.run_id.clone(),
+        step_id: row.step_id.clone(),
+    })
 }
 
 priv fn emit_mw_event(
@@ -604,7 +618,11 @@ priv fn emit_mw_event(
         "pending" => "policy.middleware.pending"
         _ => "policy.middleware.deny"
     }
-    let pol_type = if decision == "allow" || decision == "approved" { "policy.allow" } else { "policy.deny" }
+    let pol_type = match decision {
+        "allow" | "approved" => "policy.allow"
+        "pending" => "policy.pending"
+        _ => "policy.deny"
+    }
     let safe_detail = if detail_json.trim().is_empty() { "{}" } else { detail_json }
     let payload = "{\"stage\":${dagblood.json.quote(stage)},\"middleware\":${dagblood.json.quote(mw_name)},\"decision\":${dagblood.json.quote(decision)},\"replayed\":$replayed,\"reason\":${dagblood.json.quote(reason)},\"approval_id\":${dagblood.json.quote(approval_id)},\"detail\":$safe_detail}"
     dagblood.store.append_event(ctx.run_id, ctx.step_id, ev_type, 0, ctx.iteration, payload.clone(), now_ms)?
@@ -648,7 +666,14 @@ priv fn enforce_secret_scopes(
         return .Ok(())
     }
     let cfg = try { dagblood.json.parse(spec.config_json)? } catch { _ => dagblood.json.JsonVal.Obj([]) }
-    let sec_op = cfg.str_or("secret_op", "read")
+    let raw_op = cfg.str_or("secret_op", "read").trim().clone()
+    let sec_op = if raw_op.is_empty() {
+        "read"
+    } else if raw_op == "reveal" || raw_op == "read" {
+        raw_op
+    } else {
+        return .Err(dagblood.errors.EngineError.bad_request("invalid secret_op '$raw_op' (allowed: 'read', 'reveal')"))
+    }
     for scope in spec.secret_scopes {
         if validate_secret_scope(scope) is .Err(msg) {
             return .Err(dagblood.errors.EngineError.bad_request("invalid secret scope '$scope': $msg"))
@@ -782,7 +807,15 @@ priv fn execute_one_middleware(
 ) -> Result<(str, bool), dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     if lookup_replay_decision(ctx, stage, spec.name)? is .Some(replayed) {
         match apply_replayed_decision(ctx, stage, spec.name, replayed, now_ms)? {
-            .Ok(()) => return .Ok((cur_payload.clone(), true)),
+            .Ok(()) => {
+                // Always re-apply redaction on replay hits so payloads are never returned unredacted.
+                let out_payload = if spec.name == "redaction" {
+                    dagblood.store.redact_text(cur_payload)?
+                } else {
+                    cur_payload.clone()
+                }
+                return .Ok((out_payload, true))
+            }
             .Err(e) => return .Err(e),
         }
     }

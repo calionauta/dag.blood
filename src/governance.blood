@@ -35,6 +35,19 @@ pub struct SimulateCrashResult {
     pub new_claim_epoch: i64,
 }
 
+/// Result returned after a deterministic time-travel fork or A/B branch run creation.
+pub struct ForkRunResult {
+    pub run_id: str,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub parent_seq: i64,
+    pub def_hash: str,
+    pub workflow_version: str,
+    pub copied_effects: i64,
+    pub shared_workspace_files: i64,
+    pub materialized_files: i64,
+}
+
 pub fn MigrateResult.to_json(r: MigrateResult) -> str {
     "{\"run_id\":${dagblood.json.quote(r.run_id)},\"previous_def_hash\":${dagblood.json.quote(r.previous_def_hash)},\"def_hash\":${dagblood.json.quote(r.def_hash)},\"workflow_version\":${dagblood.json.quote(r.workflow_version)},\"revision\":${r.revision}}"
 }
@@ -45,6 +58,10 @@ pub fn PauseResult.to_json(r: PauseResult) -> str {
 
 pub fn RevertRunResult.to_json(r: RevertRunResult) -> str {
     "{\"run_id\":${dagblood.json.quote(r.run_id)},\"previous_head_revision\":${r.previous_head_revision},\"reverted_from_revision\":${r.reverted_from_revision},\"new_revision\":${r.new_revision},\"def_hash\":${dagblood.json.quote(r.def_hash)}}"
+}
+
+pub fn ForkRunResult.to_json(r: ForkRunResult) -> str {
+    "{\"run_id\":${dagblood.json.quote(r.run_id)},\"parent_run_id\":${dagblood.json.quote(r.parent_run_id)},\"parent_revision\":${r.parent_revision},\"parent_seq\":${r.parent_seq},\"def_hash\":${dagblood.json.quote(r.def_hash)},\"workflow_version\":${dagblood.json.quote(r.workflow_version)},\"copied_effects\":${r.copied_effects},\"shared_workspace_files\":${r.shared_workspace_files},\"materialized_files\":${r.materialized_files}}"
 }
 
 pub fn SimulateCrashResult.to_json(r: SimulateCrashResult) -> str {
@@ -61,6 +78,55 @@ pub fn parse_allow_simulate_crash(raw: str) -> Result<bool, str> {
         return .Ok(true)
     }
     .Err("must be 'true' or 'false'")
+}
+
+@derive(sql.Row)
+priv struct WfRevisionMetaRow {
+    name: str,
+    version: str,
+    def_json: str,
+}
+
+@derive(sql.Row)
+priv struct GovQuotaRow {
+    quota_tokens: i64,
+    quota_cost: f64,
+    quota_calls: i64,
+    quota_bytes: i64,
+}
+
+@derive(sql.Row)
+priv struct GovSgRunRow {
+    id: str,
+    graph_name: str,
+    status: str,
+    current_revision: i64,
+    current_node: str,
+    parent_run_id: str,
+    parent_revision: i64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct GovSgCkRow {
+    // bandage-ignore-next-line code-duplication -- SQL row schema mirrors stategraph.CheckpointRecord without touching sg_bridge
+    run_id: str,
+    revision: i64,
+    parent_run_id: str,
+    parent_revision: i64,
+    node_id: str,
+    next_node_id: str,
+    branch: str,
+    status: str,
+    step_key: str,
+    state_json: str,
+    pause_token: str,
+    pause_reason: str,
+    pause_prompt_json: str,
+    resume_answer_json: str,
+    error_text: str,
+    created_at_ms: i64,
 }
 
 priv fn load_run_row(run_id: str) -> Option<dagblood.store.RunRow> needs { sql.Db } fails { sql.Error } {
@@ -86,8 +152,8 @@ priv fn ensure_baseline_checkpoint(run_id: str, now_ms: i64) needs { sql.Db } fa
 }
 
 priv fn has_active_step_or_claim(run_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let running_steps = sql"SELECT count(*) FROM step_states WHERE run_id = $run_id AND status IN (${"running"}, ${"claimed"})".scalar<i64>()?
-    if running_steps > 0 {
+    let active_steps = sql"SELECT count(*) FROM step_states WHERE run_id = $run_id AND status IN (${"running"}, ${"claimed"}, ${"waiting"}, ${"retrying"})".scalar<i64>()?
+    if active_steps > 0 {
         return true
     }
     let claimed_tasks = sql"SELECT count(*) FROM task_queue WHERE run_id = $run_id AND status = ${"claimed"}".scalar<i64>()?
@@ -119,6 +185,12 @@ priv fn validate_step_compatibility(
 ) -> Result<(), dagblood.errors.EngineError> {
     for st in steps {
         if !st.dynamic_parent_id.is_empty() {
+            if target_wf.find_step(st.dynamic_parent_id) is .None {
+                return .Err(dagblood.errors.EngineError.conflict_code(
+                    "migration_incompatible_state",
+                    "dynamic step '${st.step_id}' parent '${st.dynamic_parent_id}' does not exist in target workflow revision",
+                ))
+            }
             continue
         }
         let .Some(tdef) = target_wf.find_step(st.step_id) else {
@@ -147,6 +219,62 @@ priv fn validate_step_compatibility(
     .Ok(())
 }
 
+priv fn insert_missing_workflow_steps(
+    run_id: str,
+    target_wf: dagblood.dag.WorkflowDef,
+    existing_ids: Set<str>,
+    now_ms: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let inserted: i64 = 0
+    for sdef in target_wf.steps {
+        if existing_ids.contains(sdef.id) {
+            continue
+        }
+        let max_att = match sdef.retry {
+            .Some(rp) => rp.max_attempts + 1
+            .None => sdef.retries + 1
+        }
+        let stype = sdef.step_type.as_str()
+        let _ = sql"INSERT OR IGNORE INTO step_states (run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms) VALUES ($run_id, ${sdef.id}, $stype, ${sdef.task}, ${"pending"}, 0, 0, $max_att, ${sdef.worker_group}, ${""}, ${""}, 0, ${""}, ${""}, ${""}, ${""}, ${""}, -1, ${""}, 0, ${""}, $now_ms, 0, 0, 0)".exec()?
+        inserted += 1
+    }
+    inserted
+}
+
+priv fn tighter_i64(cur: i64, next_val: i64) -> i64 {
+    if next_val <= 0 {
+        cur
+    } else if cur <= 0 || next_val < cur {
+        next_val
+    } else {
+        cur
+    }
+}
+
+priv fn tighter_f64(cur: f64, next_val: f64) -> f64 {
+    if next_val <= 0.0 {
+        cur
+    } else if cur <= 0.0 || next_val < cur {
+        next_val
+    } else {
+        cur
+    }
+}
+
+priv fn apply_stricter_workflow_quotas(
+    run_id: str,
+    target_wf: dagblood.dag.WorkflowDef,
+) needs { sql.Db } fails { sql.Error } {
+    let .Some(q) = target_wf.quotas else { return }
+    let cur_opt = sql"SELECT quota_tokens, quota_cost, quota_calls, quota_bytes FROM runs WHERE id = $run_id".query_opt<GovQuotaRow>()?
+    let .Some(cur) = cur_opt else { return }
+    let eff_tok = tighter_i64(cur.quota_tokens, q.tokens)
+    let eff_cost = tighter_f64(cur.quota_cost, q.cost)
+    let eff_calls = tighter_i64(cur.quota_calls, q.calls)
+    let eff_bytes = tighter_i64(cur.quota_bytes, q.bytes)
+    let _ = sql"UPDATE runs SET quota_tokens = $eff_tok, quota_cost = $eff_cost, quota_calls = $eff_calls, quota_bytes = $eff_bytes WHERE id = $run_id".exec()?
+}
+
 /// Migrate a non-terminal run at a clean step boundary to a compatible pinned `target_def_hash`.
 pub fn migrate_run(
     run_id: str,
@@ -164,22 +292,28 @@ pub fn migrate_run(
     if dagblood.engine.is_run_terminal(run.status) {
         return .Err(dagblood.errors.EngineError.conflict_code("migration_terminal_run", "cannot migrate terminal run '$run_id' (${run.status})"))
     }
-    let target_def_opt = sql"SELECT def_json FROM workflow_def_revisions WHERE def_hash = $hash".scalar_opt<str>()?
-    let .Some(target_def_json) = target_def_opt else {
+    let rev_opt = sql"SELECT name, version, def_json FROM workflow_def_revisions WHERE def_hash = $hash".query_opt<WfRevisionMetaRow>()?
+    let .Some(target_rev) = rev_opt else {
         return .Err(dagblood.errors.EngineError.not_found("workflow revision '$hash' not found"))
+    }
+    if target_rev.name != run.workflow_name {
+        return .Err(dagblood.errors.EngineError.conflict_code(
+            "migration_workflow_mismatch",
+            "target revision '$hash' belongs to workflow '${target_rev.name}', not '${run.workflow_name}'",
+        ))
     }
     if has_active_step_or_claim(run_id)? {
         return .Err(dagblood.errors.EngineError.conflict_code(
             "migration_mid_step_refused",
-            "cannot migrate run '$run_id' while a step is running or claimed",
+            "cannot migrate run '$run_id' while a step is active or claimed",
         ))
     }
-    let target_wf = try { dagblood.dag.parse_workflow_json(target_def_json)? } catch {
+    let target_wf = try { dagblood.dag.parse_workflow_json(target_rev.def_json)? } catch {
         dagblood.json.JsonError { message } => {
             return .Err(dagblood.errors.EngineError.unprocessable("corrupt target workflow revision: $message"))
         }
     }
-    if validate_target_input_schema(target_def_json, run.input_json) is .Err(e) {
+    if validate_target_input_schema(target_rev.def_json, run.input_json) is .Err(e) {
         return .Err(e)
     }
     let steps = load_step_rows(run_id)?
@@ -188,10 +322,17 @@ pub fn migrate_run(
     }
 
     ensure_baseline_checkpoint(run_id, now_ms)?
+    let existing_ids = Set.new<str>()
+    for st in steps {
+        existing_ids.insert(st.step_id.clone())
+    }
+    let added_steps = insert_missing_workflow_steps(run_id, target_wf, existing_ids, now_ms)?
+    apply_stricter_workflow_quotas(run_id, target_wf)?
+
     let prev_hash = run.def_hash.clone()
     let _ = sql"UPDATE runs SET def_hash = $hash, workflow_version = ${target_wf.version} WHERE id = $run_id".exec()?
     let rev = record_run_checkpoint(run_id, hash, "migrate", now_ms)? ?? 0
-    let details = "{\"previous_def_hash\":${dagblood.json.quote(prev_hash)},\"def_hash\":${dagblood.json.quote(hash)},\"workflow_version\":${dagblood.json.quote(target_wf.version)},\"revision\":$rev}"
+    let details = "{\"previous_def_hash\":${dagblood.json.quote(prev_hash)},\"def_hash\":${dagblood.json.quote(hash)},\"workflow_version\":${dagblood.json.quote(target_wf.version)},\"added_steps\":$added_steps,\"revision\":$rev}"
     dagblood.store.append_event(run_id, "", "run.migrated", 0, 0, details, now_ms)?
     dagblood.store.record_audit(actor, "governance.migrate", "run", run_id, details, now_ms)?
     .Ok(MigrateResult {
@@ -257,47 +398,123 @@ pub fn resume_run(
     })
 }
 
+priv fn infer_snapshot_run_status(
+    parsed: dagblood.json.JsonVal,
+    any_open: bool,
+    any_failed: bool,
+    any_cancelled: bool,
+    any_compensated: bool,
+) -> str {
+    let explicit = parsed.str_or("run_status", parsed.str_or("status", ""))
+    match explicit {
+        "completed" | "failed" | "cancelled" | "compensated" | "running" => return explicit
+        _ => ()
+    }
+    if any_open {
+        "running"
+    } else if any_failed {
+        "failed"
+    } else if any_cancelled {
+        "cancelled"
+    } else if any_compensated {
+        "compensated"
+    } else {
+        "completed"
+    }
+}
+
+priv struct StepSnapshotFields {
+    step_id: str,
+    step_type: str,
+    task_name: str,
+    status: str,
+    attempt: i64,
+    iteration: i64,
+    output_json: str,
+    error_text: str,
+    checkpoint_data: str,
+}
+
+priv fn parse_step_snapshot_fields(sv: dagblood.json.JsonVal) -> StepSnapshotFields {
+    StepSnapshotFields {
+        step_id: sv.str_or("step_id", ""),
+        step_type: sv.str_or("step_type", "normal"),
+        task_name: sv.str_or("task_name", ""),
+        status: sv.str_or("status", "pending"),
+        attempt: sv.i64_or("attempt", 0),
+        iteration: sv.i64_or("iteration", 0),
+        output_json: sv.str_or("output_json", ""),
+        error_text: sv.str_or("error_text", ""),
+        checkpoint_data: sv.str_or("checkpoint_data", ""),
+    }
+}
+
 priv fn apply_reverted_snapshot(
     run_id: str,
     snapshot_json: str,
     fallback_def_hash: str,
+    now_ms: i64,
 ) -> str needs { sql.Db } fails { sql.Error } {
     let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(snapshot_json)
     let .Some(parsed) = parsed_opt else { return fallback_def_hash.clone() }
     let def_hash = parsed.str_or("def_hash", fallback_def_hash)
     let output_json = parsed.str_or("output_json", "")
     let any_open = false
+    let any_failed = false
+    let any_cancelled = false
+    let any_compensated = false
     if parsed.get("step_states") is .Some(.Arr(step_vals)) {
         for sv in step_vals {
-            let sid = sv.str_or("step_id", "")
-            if sid.is_empty() { continue }
-            let st = sv.str_or("status", "pending")
-            let att = sv.i64_or("attempt", 0)
-            let it = sv.i64_or("iteration", 0)
-            let out = sv.str_or("output_json", "")
-            let err = sv.str_or("error_text", "")
-            let ckpt = sv.str_or("checkpoint_data", "")
-            if st != "completed" && st != "skipped" {
+            let f = parse_step_snapshot_fields(sv)
+            if f.step_id.is_empty() { continue }
+            let sid = f.step_id
+            let st = f.status
+            let att = f.attempt
+            let it = f.iteration
+            let out = f.output_json
+            let err = f.error_text
+            let ckpt = f.checkpoint_data
+            if st == "failed" { any_failed = true }
+            if st == "cancelled" { any_cancelled = true }
+            if st == "compensated" { any_compensated = true }
+            if st == "pending" {
                 any_open = true
-                let _ = sql"UPDATE step_states SET status = $st, attempt = $att, iteration = $it, output_json = $out, error_text = $err, checkpoint_data = $ckpt, dispatch_nonce = ${""}, completed_at_ms = 0 WHERE run_id = $run_id AND step_id = $sid".exec()?
+                // Invalidate post-revert future effects for reverted pending steps only.
+                let _ = sql"DELETE FROM step_effects WHERE run_id = $run_id AND step_id = $sid AND iteration >= $it".exec()?
+                let _ = sql"UPDATE step_states SET status = $st, attempt = $att, iteration = $it, output_json = $out, error_text = $err, checkpoint_data = $ckpt, dispatch_nonce = ${""}, claim_epoch = 0, waiting_for_input = 0, completed_at_ms = 0 WHERE run_id = $run_id AND step_id = $sid".exec()?
+            } else if st != "completed" && st != "skipped" {
+                any_open = true
+                let _ = sql"UPDATE step_states SET status = $st, attempt = $att, iteration = $it, output_json = $out, error_text = $err, checkpoint_data = $ckpt, dispatch_nonce = ${""}, claim_epoch = 0, waiting_for_input = 0, completed_at_ms = 0 WHERE run_id = $run_id AND step_id = $sid".exec()?
             } else {
                 let _ = sql"UPDATE step_states SET status = $st, attempt = $att, iteration = $it, output_json = $out, error_text = $err, checkpoint_data = $ckpt WHERE run_id = $run_id AND step_id = $sid".exec()?
             }
         }
     }
     let wf_ver_opt = sql"SELECT version FROM workflow_def_revisions WHERE def_hash = $def_hash".scalar_opt<str>()?
-    let next_status = if any_open { "running" } else { "completed" }
+    let next_status = infer_snapshot_run_status(parsed, any_open, any_failed, any_cancelled, any_compensated)
+    let next_done_ms: i64 = if dagblood.engine.is_run_terminal(next_status) { now_ms } else { 0 }
     match wf_ver_opt {
         .Some(v) => {
-            let _ = sql"UPDATE runs SET def_hash = $def_hash, workflow_version = $v, output_json = $output_json, status = $next_status, error_text = ${""}, completed_at_ms = 0 WHERE id = $run_id".exec()?
+            let _ = sql"UPDATE runs SET def_hash = $def_hash, workflow_version = $v, output_json = $output_json, status = $next_status, error_text = ${""}, paused = 0, paused_at_ms = 0, completed_at_ms = $next_done_ms WHERE id = $run_id".exec()?
         }
         .None => {
-            let _ = sql"UPDATE runs SET def_hash = $def_hash, output_json = $output_json, status = $next_status, error_text = ${""}, completed_at_ms = 0 WHERE id = $run_id".exec()?
+            let _ = sql"UPDATE runs SET def_hash = $def_hash, output_json = $output_json, status = $next_status, error_text = ${""}, paused = 0, paused_at_ms = 0, completed_at_ms = $next_done_ms WHERE id = $run_id".exec()?
         }
     }
     let _ = sql"UPDATE task_queue SET status = ${"cancelled"} WHERE run_id = $run_id AND status IN (${"pending"}, ${"claimed"})".exec()?
     let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND fired = 0".exec()?
+    let _ = dagblood.futures.cancel_run_futures(run_id, now_ms)?
+    cancel_active_child_runs(run_id, "parent run reverted", now_ms)?
     def_hash
+}
+
+priv fn cancel_active_child_runs(
+    parent_run_id: str,
+    reason: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE task_queue SET status = ${"cancelled"} WHERE status IN (${"pending"}, ${"claimed"}) AND run_id IN (SELECT id FROM runs WHERE parent_run_id = $parent_run_id AND status IN (${"pending"}, ${"scheduled"}, ${"queued"}, ${"running"}, ${"compensating"}))".exec()?
+    let _ = sql"UPDATE runs SET status = ${"cancelled"}, error_text = $reason, completed_at_ms = $now_ms WHERE parent_run_id = $parent_run_id AND status IN (${"pending"}, ${"scheduled"}, ${"queued"}, ${"running"}, ${"compensating"})".exec()?
 }
 
 /// Non-destructively revert `run_id` to `target_revision` using `stategraph.revert_run_raw`.
@@ -318,7 +535,7 @@ pub fn revert_run(
     if has_active_step_or_claim(run_id)? {
         return .Err(dagblood.errors.EngineError.conflict_code(
             "revert_mid_step_refused",
-            "cannot revert run '$run_id' while a step is running or claimed",
+            "cannot revert run '$run_id' while a step is active or claimed",
         ))
     }
     let sg_res = match dagblood.sg_bridge.revert_via_stategraph(run_id, target_revision, now_ms)? {
@@ -330,7 +547,7 @@ pub fn revert_run(
             }
         }
     }
-    let applied_def = apply_reverted_snapshot(run_id, sg_res.checkpoint.state_json, run.def_hash)?
+    let applied_def = apply_reverted_snapshot(run_id, sg_res.checkpoint.state_json, run.def_hash, now_ms)?
     let details = "{\"previous_head_revision\":${sg_res.previous_head_revision},\"reverted_from_revision\":${sg_res.reverted_from_revision},\"new_revision\":${sg_res.active_revision},\"def_hash\":${dagblood.json.quote(applied_def)}}"
     dagblood.store.append_event(run_id, "", "run.reverted", 0, 0, details, now_ms)?
     dagblood.store.record_audit(actor, "governance.revert", "run", run_id, details, now_ms)?
@@ -340,6 +557,429 @@ pub fn revert_run(
         reverted_from_revision: sg_res.reverted_from_revision,
         new_revision: sg_res.active_revision,
         def_hash: applied_def,
+    })
+}
+
+/// Non-destructively revert `run_id` to `target_revision` AND restore the latest workspace
+/// snapshot at or before `target_revision` (if one exists) under `data_dir`.
+pub fn revert_run_with_workspace(
+    data_dir: str,
+    run_id: str,
+    target_revision: i64,
+    actor: str,
+    now_ms: i64,
+) -> Result<RevertRunResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let res = match revert_run(run_id, target_revision, actor, now_ms)? {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if dagblood.workspace.restore_latest_workspace_at_or_before(data_dir, run_id, target_revision, now_ms)? is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(res)
+}
+
+priv struct ForkSgState {
+    runs: Vec<stategraph.RunRecord>,
+    checkpoints: Vec<stategraph.CheckpointRecord>,
+    inserted_runs: Vec<stategraph.RunRecord>,
+    inserted_checkpoints: Vec<stategraph.CheckpointRecord>,
+}
+
+priv fn make_sg_run(
+    id: str, graph_name: str, status: str, current_revision: i64, current_node: str,
+    parent_run_id: str, parent_revision: i64, created_at_ms: i64, updated_at_ms: i64,
+) -> stategraph.RunRecord {
+    // bandage-ignore-next-line code-duplication -- mirrors stategraph.RunRecord constructor
+    stategraph.RunRecord {
+        id: id.clone(), graph_name: graph_name.clone(), status: status.clone(),
+        current_revision, current_node: current_node.clone(), parent_run_id: parent_run_id.clone(),
+        parent_revision, created_at_ms, updated_at_ms,
+    }
+}
+
+priv fn make_sg_ck(
+    // bandage-ignore-next-line code-duplication -- mirrors sg_bridge.build_checkpoint_record without editing unowned sg_bridge.blood
+    run_id: str, revision: i64, parent_run_id: str, parent_revision: i64, node_id: str,
+    next_node_id: str, branch: str, status: str, step_key: str, state_json: str,
+    pause_token: str, pause_reason: str, pause_prompt_json: str, resume_answer_json: str,
+    error_text: str, created_at_ms: i64,
+) -> stategraph.CheckpointRecord {
+    // bandage-ignore-next-line code-duplication -- mirrors stategraph.CheckpointRecord constructor
+    stategraph.CheckpointRecord {
+        run_id: run_id.clone(), revision, parent_run_id: parent_run_id.clone(), parent_revision,
+        node_id: node_id.clone(), next_node_id: next_node_id.clone(), branch: branch.clone(),
+        status: status.clone(), step_key: step_key.clone(), state_json: state_json.clone(),
+        pause_token: pause_token.clone(), pause_reason: pause_reason.clone(),
+        pause_prompt_json: pause_prompt_json.clone(), resume_answer_json: resume_answer_json.clone(),
+        error_text: error_text.clone(), created_at_ms,
+    }
+}
+
+priv fn fork_build_run(r: GovSgRunRow) -> stategraph.RunRecord {
+    make_sg_run(r.id, r.graph_name, r.status, r.current_revision, r.current_node, r.parent_run_id, r.parent_revision, r.created_at_ms, r.updated_at_ms)
+}
+
+priv fn fork_build_ck(c: GovSgCkRow) -> stategraph.CheckpointRecord {
+    make_sg_ck(c.run_id, c.revision, c.parent_run_id, c.parent_revision, c.node_id, c.next_node_id, c.branch, c.status, c.step_key, c.state_json, c.pause_token, c.pause_reason, c.pause_prompt_json, c.resume_answer_json, c.error_text, c.created_at_ms)
+}
+
+priv fn fork_dup_run(r: stategraph.RunRecord) -> stategraph.RunRecord {
+    make_sg_run(r.id, r.graph_name, r.status, r.current_revision, r.current_node, r.parent_run_id, r.parent_revision, r.created_at_ms, r.updated_at_ms)
+}
+
+priv fn fork_dup_ck(c: stategraph.CheckpointRecord) -> stategraph.CheckpointRecord {
+    make_sg_ck(c.run_id, c.revision, c.parent_run_id, c.parent_revision, c.node_id, c.next_node_id, c.branch, c.status, c.step_key, c.state_json, c.pause_token, c.pause_reason, c.pause_prompt_json, c.resume_answer_json, c.error_text, c.created_at_ms)
+}
+
+priv layer ForkSgStore(
+    handle: std.sync.Shared<std.sync.Mutex<ForkSgState>>,
+): stategraph.Store {
+    fn insert_run(rec: stategraph.RunRecord) fails { stategraph.GraphError } {
+        std.sync.Shared.with_mutex(handle, { mut st =>
+            st.runs.push(fork_dup_run(rec))
+            st.inserted_runs.push(fork_dup_run(rec))
+        })
+    }
+
+    fn load_run(run_id: str) -> Option<stategraph.RunRecord> fails { stategraph.GraphError } {
+        std.sync.Shared.with_mutex(handle, { st =>
+            for r in st.runs {
+                if r.id == run_id { return .Some(fork_dup_run(r)) }
+            }
+            .None
+        })
+    }
+
+    fn update_run_head(_run_id: str, _status: str, _rev: i64, _node: str, _now_ms: i64) fails { stategraph.GraphError } {
+        ()
+    }
+
+    fn append_checkpoint(rec: stategraph.CheckpointRecord) fails { stategraph.GraphError } {
+        std.sync.Shared.with_mutex(handle, { mut st =>
+            st.checkpoints.push(fork_dup_ck(rec))
+            st.inserted_checkpoints.push(fork_dup_ck(rec))
+        })
+    }
+
+    fn load_checkpoint(run_id: str, revision: i64) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } {
+        std.sync.Shared.with_mutex(handle, { st =>
+            for ck in st.checkpoints {
+                if ck.run_id == run_id && ck.revision == revision { return .Some(fork_dup_ck(ck)) }
+            }
+            .None
+        })
+    }
+
+    fn load_latest_checkpoint(run_id: str) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } {
+        std.sync.Shared.with_mutex(handle, { st =>
+            let best: Option<stategraph.CheckpointRecord> = .None
+            for ck in st.checkpoints {
+                if ck.run_id == run_id {
+                    let take = match best {
+                        .None => true
+                        .Some(prev) => ck.revision > prev.revision
+                    }
+                    if take { best = .Some(fork_dup_ck(ck)) }
+                }
+            }
+            best
+        })
+    }
+
+    fn list_checkpoints(run_id: str) -> Vec<stategraph.CheckpointRecord> fails { stategraph.GraphError } {
+        std.sync.Shared.with_mutex(handle, { st =>
+            let out: Vec<stategraph.CheckpointRecord> = []
+            for ck in st.checkpoints {
+                if ck.run_id == run_id { out.push(fork_dup_ck(ck)) }
+            }
+            move out
+        })
+    }
+
+    fn claim_pause_resume(
+        _run_id: str, _pause_token: str, _expected_rev: i64, _next_rev: i64,
+        _node: str, _state_json: str, _answer_json: str, _step_key: str, _now_ms: i64,
+    ) -> bool fails { stategraph.GraphError } {
+        false
+    }
+}
+
+priv fn fork_via_stategraph(
+    source_run_id: str,
+    target_revision: i64,
+    new_run_id: str,
+    now_ms: i64,
+) -> Result<stategraph.RevertResult, stategraph.GraphError> needs { sql.Db } fails { sql.Error } {
+    let runs: Vec<stategraph.RunRecord> = []
+    let checkpoints: Vec<stategraph.CheckpointRecord> = []
+    let r_opt = sql"SELECT id, graph_name, status, current_revision, current_node, parent_run_id, parent_revision, created_at_ms, updated_at_ms FROM sg_runs WHERE id = $source_run_id".query_opt<GovSgRunRow>()?
+    if r_opt is .Some(rr) {
+        runs.push(fork_build_run(rr))
+        let cks = sql"SELECT run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms FROM sg_checkpoints WHERE run_id = $source_run_id ORDER BY revision ASC".query_as<GovSgCkRow>()?
+        for c in cks {
+            checkpoints.push(fork_build_ck(c))
+        }
+    }
+    let handle = std.sync.Shared.new_mutex<ForkSgState>(ForkSgState {
+        runs: move runs,
+        checkpoints: move checkpoints,
+        inserted_runs: [],
+        inserted_checkpoints: [],
+    })
+    defer {
+        std.sync.Shared.release_mutex_with(move handle, { move st => let _ = st })
+    }
+    let res: Result<stategraph.RevertResult, stategraph.GraphError> = provide { ForkSgStore(handle) } {
+        try {
+            let rv = stategraph.revert_run_raw(
+                source_run_id,
+                target_revision,
+                .Some(new_run_id.clone()),
+                .None,
+                "",
+                stategraph.BoundaryPolicy.allow_paused(),
+                now_ms,
+            )?
+            Result.Ok(rv)
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    if res is .Ok(_) {
+        let (ins_runs, ins_cks) = std.sync.Shared.with_mutex(handle, { st =>
+            let ir: Vec<stategraph.RunRecord> = []
+            for r in st.inserted_runs { ir.push(fork_dup_run(r)) }
+            let ic: Vec<stategraph.CheckpointRecord> = []
+            for c in st.inserted_checkpoints { ic.push(fork_dup_ck(c)) }
+            (move ir, move ic)
+        })
+        for rec in ins_runs {
+            let _ = sql"INSERT INTO sg_runs (id, graph_name, status, current_revision, current_node, parent_run_id, parent_revision, created_at_ms, updated_at_ms) VALUES (${rec.id}, ${rec.graph_name}, ${rec.status}, ${rec.current_revision}, ${rec.current_node}, ${rec.parent_run_id}, ${rec.parent_revision}, ${rec.created_at_ms}, ${rec.updated_at_ms})".exec()?
+        }
+        for rec in ins_cks {
+            let _ = sql"INSERT INTO sg_checkpoints (run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms) VALUES (${rec.run_id}, ${rec.revision}, ${rec.parent_run_id}, ${rec.parent_revision}, ${rec.node_id}, ${rec.next_node_id}, ${rec.branch}, ${rec.status}, ${rec.step_key}, ${rec.state_json}, ${rec.pause_token}, ${rec.pause_reason}, ${rec.pause_prompt_json}, ${rec.resume_answer_json}, ${rec.error_text}, ${rec.created_at_ms})".exec()?
+        }
+    }
+    res
+}
+
+priv fn step_retry_and_group(
+    target_wf_opt: Option<dagblood.dag.WorkflowDef>,
+    sid: str,
+) -> (i64, str) {
+    let .Some(wf) = target_wf_opt else { return (3, "") }
+    let .Some(sd) = wf.find_step(sid) else { return (3, "") }
+    let max_att = match sd.retry {
+        .Some(rp) => rp.max_attempts + 1
+        .None => sd.retries + 1
+    }
+    (max_att, sd.worker_group.clone())
+}
+
+priv fn reconstruct_one_forked_step(
+    source_run_id: str,
+    new_run_id: str,
+    sv: dagblood.json.JsonVal,
+    target_wf_opt: Option<dagblood.dag.WorkflowDef>,
+    now_ms: i64,
+) -> (i64, bool, str) needs { sql.Db } fails { sql.Error } {
+    let f = parse_step_snapshot_fields(sv)
+    if f.step_id.is_empty() {
+        return (0, false, "")
+    }
+    let sid = f.step_id
+    let stype = f.step_type
+    let tname = f.task_name
+    let st = f.status
+    let att = f.attempt
+    let it = f.iteration
+    let out = f.output_json
+    let err = f.error_text
+    let ckpt = f.checkpoint_data
+    let (max_att, wg) = step_retry_and_group(target_wf_opt, sid)
+    let is_closed = st == "completed" || st == "skipped"
+    let ts_done: i64 = if is_closed { now_ms } else { 0 }
+    let _ = sql"INSERT OR REPLACE INTO step_states (run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms) VALUES ($new_run_id, $sid, $stype, $tname, $st, $att, $it, $max_att, $wg, ${""}, ${""}, 0, ${""}, $out, $err, $ckpt, ${""}, -1, ${""}, 0, ${""}, $now_ms, $ts_done, $ts_done, 0)".exec()?
+    let copied: i64 = if st == "completed" {
+        sql"INSERT OR IGNORE INTO step_effects (run_id, step_id, iteration, seq, effect_key, surface, status, result_json, error_kind, error_message, retry_count, claim_epoch, created_at_ms, updated_at_ms) SELECT $new_run_id, step_id, iteration, seq, effect_key, surface, status, result_json, error_kind, error_message, retry_count, claim_epoch, created_at_ms, updated_at_ms FROM step_effects WHERE run_id = $source_run_id AND step_id = $sid AND iteration <= $it AND status = ${"recorded"}".exec()?
+    } else {
+        0
+    }
+    (copied, !is_closed, sid)
+}
+
+priv fn reconstruct_forked_steps_and_effects(
+    source_run_id: str,
+    new_run_id: str,
+    snapshot_json: str,
+    target_wf_opt: Option<dagblood.dag.WorkflowDef>,
+    now_ms: i64,
+) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
+    let copied_effects: i64 = 0
+    let any_open = false
+    let existing_ids = Set.new<str>()
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(snapshot_json)
+    if parsed_opt is .Some(parsed) {
+        if parsed.get("step_states") is .Some(.Arr(step_vals)) {
+            for sv in step_vals {
+                let (c, opened, sid) = reconstruct_one_forked_step(source_run_id, new_run_id, sv, target_wf_opt, now_ms)?
+                if !sid.is_empty() {
+                    existing_ids.insert(sid)
+                }
+                copied_effects += c
+                if opened {
+                    any_open = true
+                }
+            }
+        }
+    }
+    if target_wf_opt is .Some(wf) {
+        if insert_missing_workflow_steps(new_run_id, wf, existing_ids, now_ms)? > 0 {
+            any_open = true
+        }
+    }
+    (copied_effects, any_open)
+}
+
+/// Deterministic time-travel fork creating a brand-new child run anchored at `(run_id, target_revision)`.
+/// Supports optional `input_override_json` and `target_def_hash` for A/B branching, copies recorded
+/// `step_effects` for already-completed steps up to `target_revision`, shares committed `workspace_files`
+/// rows zero-copy (same `blob_hash` references), and sets `runs.parent_run_id` / `runs.parent_seq`.
+pub fn fork_run(
+    run_id: str,
+    target_revision: i64,
+    input_override_json: Option<str>,
+    target_def_hash: Option<str>,
+    actor: str,
+    now_ms: i64,
+) -> Result<ForkRunResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(src_run) = load_run_row(run_id)? else {
+        return .Err(dagblood.errors.EngineError.not_found("run '$run_id' not found"))
+    }
+    if target_revision < 0 {
+        return .Err(dagblood.errors.EngineError.bad_request("revision must be >= 0"))
+    }
+    let ck_ts_opt = sql"SELECT created_at_ms FROM sg_checkpoints WHERE run_id = $run_id AND revision = $target_revision".scalar_opt<i64>()?
+    let .Some(ck_ts) = ck_ts_opt else {
+        return .Err(dagblood.errors.EngineError.not_found("checkpoint revision $target_revision not found for run '$run_id'"))
+    }
+    let eff_def_hash = match target_def_hash {
+        .Some(h) if !h.trim().is_empty() => h.trim().clone()
+        _ => src_run.def_hash.clone()
+    }
+    let rev_opt = sql"SELECT name, version, def_json FROM workflow_def_revisions WHERE def_hash = $eff_def_hash".query_opt<WfRevisionMetaRow>()?
+    let .Some(target_rev) = rev_opt else {
+        return .Err(dagblood.errors.EngineError.not_found("workflow revision '$eff_def_hash' not found"))
+    }
+    if target_rev.name != src_run.workflow_name {
+        return .Err(dagblood.errors.EngineError.conflict_code(
+            "migration_workflow_mismatch",
+            "target revision '$eff_def_hash' belongs to workflow '${target_rev.name}', not '${src_run.workflow_name}'",
+        ))
+    }
+    let eff_input = match input_override_json {
+        .Some(raw) if !raw.trim().is_empty() => {
+            let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(raw)
+            let .Some(pv) = parsed_opt else {
+                return .Err(dagblood.errors.EngineError.bad_request("input_override_json must be valid JSON"))
+            }
+            dagblood.store.redact_text(pv.to_json())?
+        }
+        _ => src_run.input_json.clone()
+    }
+    let target_wf_opt: Option<dagblood.dag.WorkflowDef> = try {
+        .Some(dagblood.dag.parse_workflow_json(target_rev.def_json)?)
+    } catch {
+        _ => .None
+    }
+
+    let new_run_id = dagblood.store.gen_id("run")
+    let sg_res = match fork_via_stategraph(run_id, target_revision, new_run_id, now_ms)? {
+        .Ok(r) => r
+        .Err(e) => {
+            return match e.kind {
+                .RunNotFound | .RevisionNotFound => .Err(dagblood.errors.EngineError.not_found(e.message))
+                _ => .Err(dagblood.errors.EngineError.conflict_code("fork_refused", e.message))
+            }
+        }
+    }
+
+    let parent_seq = sql"SELECT coalesce(max(seq), 0) FROM events WHERE run_id = $run_id AND created_at_ms <= $ck_ts".scalar<i64>()?
+    let _ = sql"INSERT INTO runs (id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms) VALUES ($new_run_id, ${src_run.workflow_name}, ${target_rev.version}, $eff_def_hash, ${"running"}, $eff_input, ${""}, ${""}, ${src_run.labels_json}, $run_id, ${""}, ${""}, 0, ${src_run.priority}, ${""}, 0, ${src_run.timeout_ms}, 0, $now_ms, $now_ms, 0)".exec()?
+    if dagblood.streams.set_run_fork_lineage(new_run_id, run_id, parent_seq)? is .Err(e) {
+        return .Err(e)
+    }
+
+    // Copy source quotas & workspace quota, tightening if target_wf declares stricter limits.
+    let src_q_opt = sql"SELECT quota_tokens, quota_cost, quota_calls, quota_bytes FROM runs WHERE id = $run_id".query_opt<GovQuotaRow>()?
+    if src_q_opt is .Some(q) {
+        let _ = sql"UPDATE runs SET quota_tokens = ${q.quota_tokens}, quota_cost = ${q.quota_cost}, quota_calls = ${q.quota_calls}, quota_bytes = ${q.quota_bytes} WHERE id = $new_run_id".exec()?
+    }
+    let src_ws_q = sql"SELECT workspace_quota_bytes FROM runs WHERE id = $run_id".scalar_opt<i64>()? ?? 0
+    let _ = sql"UPDATE runs SET workspace_quota_bytes = $src_ws_q WHERE id = $new_run_id".exec()?
+    if target_wf_opt is .Some(wf) {
+        apply_stricter_workflow_quotas(new_run_id, wf)?
+    }
+
+    let (copied_effects, any_open) = reconstruct_forked_steps_and_effects(
+        run_id,
+        new_run_id,
+        sg_res.checkpoint.state_json,
+        target_wf_opt,
+        now_ms,
+    )?
+    if !any_open {
+        let _ = sql"UPDATE runs SET status = ${"completed"}, completed_at_ms = $now_ms WHERE id = $new_run_id".exec()?
+    }
+
+    let shared_ws = dagblood.workspace.fork_workspace_files_db(run_id, new_run_id, now_ms)?
+    let details = "{\"run_id\":${dagblood.json.quote(new_run_id)},\"parent_run_id\":${dagblood.json.quote(run_id)},\"parent_revision\":$target_revision,\"parent_seq\":$parent_seq,\"def_hash\":${dagblood.json.quote(eff_def_hash)},\"copied_effects\":$copied_effects,\"shared_workspace_files\":$shared_ws}"
+    dagblood.store.append_event(new_run_id, "", "run.forked", 0, 0, details.clone(), now_ms)?
+    dagblood.store.record_audit(actor, "governance.fork", "run", new_run_id, details, now_ms)?
+
+    .Ok(ForkRunResult {
+        run_id: new_run_id,
+        parent_run_id: run_id.clone(),
+        parent_revision: target_revision,
+        parent_seq,
+        def_hash: eff_def_hash,
+        workflow_version: target_rev.version,
+        copied_effects,
+        shared_workspace_files: shared_ws,
+        materialized_files: 0,
+    })
+}
+
+/// Deterministic time-travel fork that also materializes shared workspace files on disk
+/// under `<data_dir>/workspaces/<new_run_id>` zero-copy from content-addressed blobs.
+pub fn fork_run_with_workspace(
+    data_dir: str,
+    run_id: str,
+    target_revision: i64,
+    input_override_json: Option<str>,
+    target_def_hash: Option<str>,
+    actor: str,
+    now_ms: i64,
+) -> Result<ForkRunResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let base = match fork_run(run_id, target_revision, input_override_json, target_def_hash, actor, now_ms)? {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let mat = match dagblood.workspace.materialize_forked_workspace(data_dir, base.run_id)? {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    .Ok(ForkRunResult {
+        run_id: base.run_id,
+        parent_run_id: base.parent_run_id,
+        parent_revision: base.parent_revision,
+        parent_seq: base.parent_seq,
+        def_hash: base.def_hash,
+        workflow_version: base.workflow_version,
+        copied_effects: base.copied_effects,
+        shared_workspace_files: base.shared_workspace_files,
+        materialized_files: mat,
     })
 }
 
