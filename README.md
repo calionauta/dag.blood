@@ -263,7 +263,7 @@ Add both the dependency **and** the transitive `bsqlite` grant to your `package.
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.4.1", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.0", path: "pkg/stategraph" }
     caps: [.Clock, .Fs, .Random, .Stdio]
 }
 grants: [
@@ -302,7 +302,7 @@ Package {
     deps: [
         Dep {
             name: "dagblood"
-            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.4.1", path: "pkg/dagblood" }
+            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.0", path: "pkg/dagblood" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
