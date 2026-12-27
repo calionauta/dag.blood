@@ -1,0 +1,423 @@
+namespace dagblood.tests
+
+layer AcmLoopbackCfg(dir: str): dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            data_dir: dir.clone(),
+        }
+    }
+}
+
+layer AcmBasicCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+            password: "secret",
+        }
+    }
+}
+
+layer AcmReadOnlyCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            readonly: true,
+        }
+    }
+}
+
+layer AcmDisabledCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn acm_body(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => dagblood.api.bytes_to_str(v.view_of())
+        _ => ""
+    }
+}
+
+priv fn acm_read_disk(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536u64)?
+    dagblood.api.bytes_to_str(b.view_of())
+}
+
+priv fn acm_hdr(r: http.Response, name: str) -> str {
+    r.header(name) ?? ""
+}
+
+priv fn acm_json(s: str) -> dagblood.json.JsonVal {
+    try { dagblood.json.parse(s)? } catch { dagblood.json.JsonError { .. } => .Null }
+}
+
+priv fn acm_lint_cfg() -> datastar.lint.LintConfig {
+    datastar.lint.LintConfig {
+        strict_pro: true,
+        allowed_data_attrs: [
+            "data-rid",
+            "data-sid",
+            "data-tok",
+            "data-tid",
+            "data-en",
+            "data-dag-json",
+            "data-step-states",
+            "data-nonce",
+            "data-stream-resume-seq",
+        ],
+    }
+}
+
+test "acm_core_rest_routes_mutations_and_auth_matrix" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-acm-rest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.join(tmp, "data")?
+        provide {
+            std.sys.Dns.Live,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.TlsRoots.Live,
+            http.DnsLookup,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            sql.sqlite.Memory,
+            AcmLoopbackCfg(dir.clone()),
+            dagblood.api.DagBloodApp,
+        } {
+            dagblood.store.migrate()?
+
+            // Workflow CRUD + DELETE 404/409/?force=true/200.
+            assert http.call(.Delete, "/workflows/missing").status == 404
+            let wf_seed = "{\"name\":\"acm-wf\",\"workspace\":{\"initial_files\":[{\"path\":\"seed.txt\",\"content\":\"ok-seed\"}]},\"steps\":[{\"id\":\"s1\",\"task\":\"acm.work\"}]}"
+            assert http.call(.Post, "/workflows", "", wf_seed).status == 201
+
+            // POST /runs/bulk materializes workspace seed files for each started run.
+            let bulk_r = http.call(.Post, "/runs/bulk", "", "{\"workflow\":\"acm-wf\",\"inputs\":[{\"i\":1},{\"i\":2}]}")
+            assert bulk_r.status == 201
+            let bulk_ids = match acm_json(acm_body(bulk_r)).get("run_ids") {
+                .Some(.Arr(xs)) => xs
+                _ => []
+            }
+            assert bulk_ids.len() == 2
+            let r1 = match bulk_ids[0] { .Str(s) => s.clone(), _ => "" }
+            let r2 = match bulk_ids[1] { .Str(s) => s.clone(), _ => "" }
+            assert acm_read_disk("${dir}/workspaces/$r1/seed.txt")? == "ok-seed"
+            assert acm_read_disk("${dir}/workspaces/$r2/seed.txt")? == "ok-seed"
+
+            // GET /runs filters and DELETE /workflows/{name} 409 active vs ?force=true 200.
+            assert acm_json(acm_body(http.call(.Get, "/runs?workflow=acm-wf&status=running"))) is .Arr(filtered) && filtered.len() == 2
+            assert http.call(.Delete, "/workflows/acm-wf").status == 409
+            assert http.call(.Post, "/runs/cancel", "", "{\"run_ids\":[\"$r1\",\"$r2\"]}").status == 200
+            assert sql"SELECT status FROM runs WHERE id = $r1".scalar<str>()? == "cancelled"
+            assert http.call(.Delete, "/workflows/acm-wf?force=true").status == 200
+            assert http.call(.Get, "/workflows/acm-wf").status == 404
+
+            // Signal, agent input, approval REST routes.
+            assert http.call(.Post, "/workflows", "", "{\"name\":\"acm-wait\",\"steps\":[{\"id\":\"w\",\"type\":\"wait_for_event\",\"config\":{\"signal\":\"go\"}},{\"id\":\"a\",\"type\":\"approval\",\"depends_on\":[\"w\"],\"config\":{\"subject\":\"ok?\"}},{\"id\":\"lp\",\"type\":\"agent_loop\",\"task\":\"acm.lp\",\"depends_on\":[\"a\"],\"config\":{\"max_iterations\":2}}]}").status == 201
+            let wr = acm_json(acm_body(http.call(.Post, "/runs", "", "{\"workflow\":\"acm-wait\"}"))).str_or("id", "")
+            assert http.call(.Post, "/runs/$wr/signal/go", "", "{\"ok\":true}").status == 200
+            let atok = dagblood.store.approval_token_for_step(wr.clone(), "a")?
+            assert http.call(.Post, "/runs/$wr/approval/a?action=approve&token=$atok").status == 200
+            assert http.call(.Post, "/runs/$wr/input/lp", "", "{\"msg\":\"hello\"}").status == 200
+            assert sql"SELECT count(*) FROM agent_inputs WHERE run_id = $wr AND step_id = ${"lp"}".scalar<i64>()? == 1
+
+            // Triggers: create, test, disable, enable, fire (with seed materialization), delete.
+            assert http.call(.Post, "/workflows", "", wf_seed).status == 201
+            assert http.call(.Post, "/triggers/test", "", "{\"cron\":\"*/5 * * * *\",\"tz\":\"UTC\",\"count\":3}").status == 200
+            assert http.call(.Post, "/triggers", "", "{\"id\":\"acm-trg\",\"workflow_name\":\"acm-wf\",\"kind\":\"webhook\",\"config\":{\"path\":\"acm\"}}").status == 201
+            assert http.call(.Post, "/triggers/acm-trg/disable").status == 200
+            assert sql"SELECT enabled FROM triggers WHERE id = ${"acm-trg"}".scalar<i64>()? == 0
+            assert http.call(.Post, "/triggers/acm-trg/enable").status == 200
+            let fired_r = http.call(.Post, "/triggers/acm-trg/fire", "", "{\"k\":\"v\"}")
+            assert fired_r.status == 201
+            let fired_id = acm_json(acm_body(fired_r)).str_or("id", "")
+            assert acm_read_disk("${dir}/workspaces/$fired_id/seed.txt")? == "ok-seed"
+            assert http.call(.Delete, "/triggers/acm-trg").status == 200
+
+            // DLQ lifecycle over REST: create real DLQ item via failing step with max_attempts=0 (0 retries).
+            assert http.call(.Post, "/workflows", "", "{\"name\":\"acm-dlq\",\"steps\":[{\"id\":\"f\",\"task\":\"acm.f\",\"retry\":{\"max_attempts\":0}}]}").status == 201
+            let dr = acm_json(acm_body(http.call(.Post, "/runs", "", "{\"workflow\":\"acm-dlq\"}"))).str_or("id", "")
+            let poll_d = acm_json(acm_body(http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-d\",\"tasks\":[\"acm.f\"]}")))
+            let dn = (poll_d.get("task") ?? .Null).str_or("dispatch_nonce", "")
+            let de = (poll_d.get("task") ?? .Null).i64_or("claim_epoch", 0)
+            assert http.call(.Post, "/v1/tasks/${dr}.f/resolve", "", "{\"action\":\"fail\",\"claim_epoch\":$de,\"dispatch_nonce\":\"$dn\",\"error\":\"boom\"}").status == 200
+            let dseq = sql"SELECT seq FROM dlq WHERE run_id = $dr ORDER BY seq DESC LIMIT 1".scalar<i64>()?
+            assert http.call(.Post, "/dlq/$dseq/discard?hard=false").status == 200
+            assert http.call(.Post, "/dlq/$dseq/undo-discard").status == 200
+            assert http.call(.Post, "/dlq/$dseq/replay").status == 200
+            assert sql"SELECT replayed_at_ms FROM dlq WHERE seq = $dseq".scalar<i64>()? > 0
+            // Fail again and exercise /runs/retry + /dlq/replay.
+            let poll_d2 = acm_json(acm_body(http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-d\",\"tasks\":[\"acm.f\"]}")))
+            let dn2 = (poll_d2.get("task") ?? .Null).str_or("dispatch_nonce", "")
+            let de2 = (poll_d2.get("task") ?? .Null).i64_or("claim_epoch", 0)
+            assert http.call(.Post, "/v1/tasks/${dr}.f/resolve", "", "{\"action\":\"fail\",\"claim_epoch\":$de2,\"dispatch_nonce\":\"$dn2\",\"error\":\"boom2\"}").status == 200
+            assert acm_json(acm_body(http.call(.Post, "/dlq/replay", "", "{\"run_id\":\"$dr\"}"))).i64_or("replayed", 0) == 1
+            let poll_d3 = acm_json(acm_body(http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-d\",\"tasks\":[\"acm.f\"]}")))
+            let dn3 = (poll_d3.get("task") ?? .Null).str_or("dispatch_nonce", "")
+            let de3 = (poll_d3.get("task") ?? .Null).i64_or("claim_epoch", 0)
+            assert http.call(.Post, "/v1/tasks/${dr}.f/resolve", "", "{\"action\":\"fail\",\"claim_epoch\":$de3,\"dispatch_nonce\":\"$dn3\",\"error\":\"boom3\"}").status == 200
+            assert acm_json(acm_body(http.call(.Post, "/runs/retry", "", "{\"run_ids\":[\"$dr\"]}"))).i64_or("replayed", 0) == 1
+
+            // PUT / DELETE / PATCH /api/* triggers.
+            assert http.call(.Post, "/workflows", "", "{\"name\":\"acm-api\",\"steps\":[{\"id\":\"r\",\"type\":\"respond\",\"config\":{\"status\":200,\"body\":{\"ok\":true}}}]}").status == 201
+            assert http.call(.Post, "/triggers", "", "{\"id\":\"t-put\",\"workflow_name\":\"acm-api\",\"kind\":\"http\",\"config\":{\"method\":\"PUT\",\"path\":\"acm-m\"}}").status == 201
+            assert http.call(.Post, "/triggers", "", "{\"id\":\"t-del\",\"workflow_name\":\"acm-api\",\"kind\":\"http\",\"config\":{\"method\":\"DELETE\",\"path\":\"acm-m\"}}").status == 201
+            assert http.call(.Post, "/triggers", "", "{\"id\":\"t-pat\",\"workflow_name\":\"acm-api\",\"kind\":\"http\",\"config\":{\"method\":\"PATCH\",\"path\":\"acm-m\"}}").status == 201
+            assert http.call(.Put, "/api/acm-m", "", "{}").status == 200
+            assert http.call(.Delete, "/api/acm-m", "", "{}").status == 200
+            assert http.call(.Patch, "/api/acm-m", "", "{}").status == 200
+
+            // /v1/tokens CRUD under loopback.
+            let tk = acm_json(acm_body(http.call(.Post, "/v1/tokens", "", "{\"name\":\"tk1\"}")))
+            let thash = tk.str_or("token_hash", "")
+            assert http.call(.Get, "/v1/tokens").status == 200
+            assert http.call(.Delete, "/v1/tokens/$thash").status == 200
+        }
+    }
+
+    // Dual-mode misconfigured check_auth returns 503; invalid Basic auth returns 401.
+    let dual = dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: "secret", trust_forwarded_auth: true }
+    assert dagblood.console.check_auth(dual, .None, .None) is .Err((503, _))
+    let basic_cfg = dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: "secret" }
+    assert dagblood.console.check_auth(basic_cfg, .Some("Bearer tok"), .None) is .Err((401, _))
+    assert dagblood.console.check_auth(basic_cfg, .Some("Basic !!!"), .None) is .Err((401, _))
+    assert dagblood.console.check_auth(basic_cfg, .Some("Basic b3A6d3Jvbmc="), .None) is .Err((401, _))
+
+    // Auth matrix on core mutating routes & /v1/tokens across Basic (401), ReadOnly (403), Disabled (503).
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory, AcmBasicCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{}").status == 401
+        assert http.call(.Post, "/runs", "", "{}").status == 401
+        assert http.call(.Post, "/triggers", "", "{}").status == 401
+        assert http.call(.Post, "/dlq/replay", "", "{}").status == 401
+        assert http.call(.Get, "/v1/tokens").status == 401
+        assert http.call(.Post, "/v1/tokens", "", "{\"name\":\"b\"}").status == 401
+        let auth = "Authorization: Basic b3A6c2VjcmV0\r\n"
+        assert http.call(.Post, "/v1/tokens", auth, "{\"name\":\"b\"}").status == 201
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory, AcmReadOnlyCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{}").status == 403
+        assert http.call(.Delete, "/workflows/x").status == 403
+        assert http.call(.Post, "/runs", "", "{}").status == 403
+        assert http.call(.Post, "/runs/bulk", "", "{}").status == 403
+        assert http.call(.Post, "/runs/x/approval/s").status == 403
+        assert http.call(.Post, "/triggers", "", "{}").status == 403
+        assert http.call(.Post, "/dlq/1/replay").status == 403
+        assert http.call(.Post, "/v1/tokens", "", "{\"name\":\"r\"}").status == 403
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig.empty()), sql.sqlite.Memory, AcmDisabledCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/workflows", "", "{}").status == 503
+        assert http.call(.Post, "/runs", "", "{}").status == 503
+        assert http.call(.Post, "/triggers", "", "{}").status == 503
+        assert http.call(.Post, "/dlq/1/discard").status == 503
+        assert http.call(.Get, "/v1/tokens").status == 503
+    }
+}
+
+test "acm_writable_console_actions_and_datastar_sse" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-acm-con")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.join(tmp, "data")?
+        provide {
+            std.sys.Dns.Live,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.TlsRoots.Live,
+            http.DnsLookup,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            sql.sqlite.Memory,
+            AcmLoopbackCfg(dir.clone()),
+            dagblood.api.DagBloodApp,
+        } {
+            dagblood.store.migrate()?
+            let ds_hdr = "Datastar-Request: true\r\n"
+
+            // Studio DS workflow + trigger + event + run start/cancel/task-resolve.
+            let ds_wf = http.call(.Post, "/console/ds/workflow", ds_hdr, "{\"wfJson\":\"{\\\"name\\\":\\\"ds-wf\\\",\\\"workspace\\\":{\\\"initial_files\\\":[{\\\"path\\\":\\\"s.txt\\\",\\\"content\\\":\\\"ds-seed\\\"}]},\\\"steps\\\":[{\\\"id\\\":\\\"s1\\\",\\\"task\\\":\\\"ds.t\\\"}]}\"}")
+            assert ds_wf.status == 200 && acm_body(ds_wf).contains("datastar-patch-signals")
+            assert sql"SELECT count(*) FROM workflow_defs WHERE name = ${"ds-wf"}".scalar<i64>()? == 1
+            assert http.call(.Post, "/console/ds/trigger", ds_hdr, "{\"trgWf\":\"ds-wf\",\"trgKind\":\"webhook\",\"trgId\":\"ds-wh\",\"trgWhPath\":\"ds-hook\"}").status == 200
+            assert http.call(.Post, "/console/ds/event?kind=webhook", ds_hdr, "{\"evHook\":\"ds-hook\",\"evPayload\":\"{}\"}").status == 200
+            let ds_rid = sql"SELECT id FROM runs WHERE workflow_name = ${"ds-wf"} ORDER BY created_at_ms DESC LIMIT 1".scalar<str>()?
+            let _ = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-ds\",\"tasks\":[\"ds.t\"]}")
+            assert http.call(.Post, "/console/ds/task-resolve", ds_hdr, "{\"run_id\":\"$ds_rid\",\"step_id\":\"s1\",\"action\":\"complete\",\"output\":\"{\\\"ok\\\":true}\"}").status == 200
+            assert sql"SELECT status FROM runs WHERE id = $ds_rid".scalar<str>()? == "completed"
+
+            // Console form action: run/start (materializes seed) + run/cancel (303) + trigger toggle/fire.
+            let start_r = http.call(.Post, "/console/actions/run/start", "", "workflow=ds-wf&input=%7B%7D")
+            assert start_r.status == 303 && acm_hdr(start_r, "Location") == "/console/runs"
+            let c_rid = sql"SELECT id FROM runs WHERE workflow_name = ${"ds-wf"} ORDER BY created_at_ms DESC LIMIT 1".scalar<str>()?
+            assert acm_read_disk("${dir}/workspaces/$c_rid/s.txt")? == "ds-seed"
+            assert http.call(.Post, "/console/actions/run/cancel", "", "run_id=$c_rid").status == 303
+            assert sql"SELECT status FROM runs WHERE id = $c_rid".scalar<str>()? == "cancelled"
+            assert http.call(.Post, "/console/actions/trigger/toggle", "", "id=ds-wh&enabled=0").status == 303
+            assert sql"SELECT enabled FROM triggers WHERE id = ${"ds-wh"}".scalar<i64>()? == 0
+            assert http.call(.Post, "/console/actions/trigger/fire", "", "id=ds-wh").status == 303
+
+            // Console action: approval completes waiting approval workflow.
+            assert dagblood.engine.register_workflow("{\"name\":\"con-appr\",\"steps\":[{\"id\":\"g\",\"type\":\"approval\",\"config\":{\"subject\":\"ok?\"}}]}", "test", 1_000)? is .Ok(_)
+            let ap_rid = acm_json(acm_body(http.call(.Post, "/runs", "", "{\"workflow\":\"con-appr\"}"))).str_or("id", "")
+            assert http.call(.Post, "/console/actions/approval", "", "run_id=$ap_rid&step_id=g&action=approve").status == 303
+            assert sql"SELECT status FROM runs WHERE id = $ap_rid".scalar<str>()? == "completed"
+
+            // Console actions: policies/resolve (approve advances AND reject fails).
+            assert dagblood.engine.register_workflow("{\"name\":\"pol-app\",\"middleware\":[{\"name\":\"approval\",\"config\":{\"reason\":\"gate\"}}],\"steps\":[{\"id\":\"p1\",\"task\":\"pol.t\"}]}", "test", 1_000)? is .Ok(_)
+            let pr1 = acm_json(acm_body(http.call(.Post, "/runs", "", "{\"workflow\":\"pol-app\"}"))).str_or("id", "")
+            let aid1 = sql"SELECT id FROM policy_approvals WHERE run_id = $pr1 ORDER BY created_at_ms DESC LIMIT 1".scalar<str>()?
+            let p_ok = http.call(.Post, "/console/actions/policies/resolve", ds_hdr, "approval_id=$aid1&action=approve&reason=lgtm")
+            assert p_ok.status == 200
+            assert sql"SELECT status FROM step_states WHERE run_id = $pr1 AND step_id = ${"p1"}".scalar<str>()? == "running"
+
+            let pr2 = acm_json(acm_body(http.call(.Post, "/runs", "", "{\"workflow\":\"pol-app\"}"))).str_or("id", "")
+            let aid2 = sql"SELECT id FROM policy_approvals WHERE run_id = $pr2 ORDER BY created_at_ms DESC LIMIT 1".scalar<str>()?
+            assert http.call(.Post, "/console/actions/policies/resolve", "", "approval_id=$aid2&action=reject&reason=nope").status == 303
+            assert sql"SELECT status FROM runs WHERE id = $pr2".scalar<str>()? == "failed"
+
+            // Console actions: dlq discard (soft) -> undo -> replay on real failing run.
+            assert dagblood.engine.register_workflow("{\"name\":\"con-dlq\",\"steps\":[{\"id\":\"f\",\"task\":\"con.f\",\"retry\":{\"max_attempts\":0}}]}", "test", 1_000)? is .Ok(_)
+            let cdr = acm_json(acm_body(http.call(.Post, "/runs", "", "{\"workflow\":\"con-dlq\"}"))).str_or("id", "")
+            let cpoll = acm_json(acm_body(http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-cd\",\"tasks\":[\"con.f\"]}")))
+            let cdn = (cpoll.get("task") ?? .Null).str_or("dispatch_nonce", "")
+            let cde = (cpoll.get("task") ?? .Null).i64_or("claim_epoch", 0)
+            assert http.call(.Post, "/v1/tasks/${cdr}.f/resolve", "", "{\"action\":\"fail\",\"claim_epoch\":$cde,\"dispatch_nonce\":\"$cdn\",\"error\":\"boom\"}").status == 200
+            let cdseq = sql"SELECT seq FROM dlq WHERE run_id = $cdr ORDER BY seq DESC LIMIT 1".scalar<i64>()?
+            assert http.call(.Post, "/console/actions/dlq/discard", "", "seq=$cdseq&hard=0").status == 303
+            assert sql"SELECT soft_discarded_at_ms FROM dlq WHERE seq = $cdseq".scalar<i64>()? > 0
+            assert http.call(.Post, "/console/actions/dlq/undo", "", "seq=$cdseq").status == 303
+            assert sql"SELECT soft_discarded_at_ms FROM dlq WHERE seq = $cdseq".scalar<i64>()? == 0
+            assert http.call(.Post, "/console/actions/dlq/replay", "", "seq=$cdseq").status == 303
+            assert sql"SELECT replayed_at_ms FROM dlq WHERE seq = $cdseq".scalar<i64>()? > 0
+
+            // Authority create/revoke, secrets create/revision, tools register/invoke, catalog invoke.
+            assert http.call(.Post, "/console/actions/authority/create", "", "grant=tool(*)%20@%20*%20:%20invoke%20:%20con.t").status == 303
+            let cid = sql"SELECT id FROM authority_cards ORDER BY created_at_ms DESC LIMIT 1".scalar<str>()?
+            assert http.call(.Post, "/console/actions/authority/revoke", "", "card_id=$cid&reason=done").status == 303
+            assert sql"SELECT revoked_at_ms FROM authority_cards WHERE id = $cid".scalar<i64>()? > 0
+            assert http.call(.Post, "/console/actions/secrets/create", "", "name=con/s&value=val-1").status == 303
+            assert http.call(.Post, "/console/actions/secrets/revision", "", "name=con/s&value=val-2").status == 303
+            assert http.call(.Post, "/console/actions/tools/register", "", "name=con.tool&version=1.0.0&transport_kind=worker_group&commands=%7B%22worker_group%22%3A%22g%22%2C%22task_name%22%3A%22t%22%7D").status == 303
+            assert http.call(.Post, "/console/actions/tools/invoke", "", "name=con.tool&version=1.0.0&args=%7B%7D").status == 303
+            assert http.call(.Post, "/console/actions/catalog/invoke", "", "kind=workflow&name=ds-wf&args=%7B%7D").status == 303
+
+            // Governance run-fork + run/revert via Console restore/materialize workspaces; storage/prune runs blob GC.
+            assert dagblood.engine.register_workflow("{\"name\":\"con-gov\",\"steps\":[{\"id\":\"s1\",\"task\":\"cg.s1\"},{\"id\":\"gate\",\"type\":\"approval\",\"depends_on\":[\"s1\"],\"config\":{\"subject\":\"ok?\"}}]}", "test", 1_000)? is .Ok(_)
+            let g_rid = acm_json(acm_body(http.call(.Post, "/runs", "", "{\"workflow\":\"con-gov\"}"))).str_or("id", "")
+            let gpoll = acm_json(acm_body(http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-cg\",\"tasks\":[\"cg.s1\"]}")))
+            let gn = (gpoll.get("task") ?? .Null).str_or("dispatch_nonce", "")
+            let ge = (gpoll.get("task") ?? .Null).i64_or("claim_epoch", 0)
+            assert http.call(.Post, "/v1/tasks/${g_rid}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$ge,\"dispatch_nonce\":\"$gn\",\"output\":{\"ok\":true}}").status == 200
+            assert dagblood.workspace.write_workspace_file(dir.clone(), g_rid.clone(), "f.txt", std.bytes.of_str("v1").view_of().to_vec(), "s1", -1, 10_000)? is .Ok(_)
+            assert dagblood.workspace.snapshot_run_workspace(dir.clone(), g_rid.clone(), "s1", 10_000)? is .Ok(_)
+            let rev1: i64 = match dagblood.governance.pause_run(g_rid.clone(), "test", 10_500)? {
+                .Ok(res) => res.revision
+                .Err(_) => { assert false; -1i64 }
+            }
+            assert dagblood.workspace.write_workspace_file(dir.clone(), g_rid.clone(), "f.txt", std.bytes.of_str("v2").view_of().to_vec(), "s1", -1, 20_000)? is .Ok(_)
+            assert dagblood.workspace.write_workspace_file(dir.clone(), g_rid.clone(), "post.txt", std.bytes.of_str("later").view_of().to_vec(), "s1", -1, 20_000)? is .Ok(_)
+            assert dagblood.workspace.snapshot_run_workspace(dir.clone(), g_rid.clone(), "s1", 20_000)? is .Ok(_)
+
+            let fork_r = http.call(.Post, "/console/actions/run-fork", "", "run_id=$g_rid&revision=$rev1")
+            assert fork_r.status == 303
+            let fork_loc = acm_hdr(fork_r, "Location")
+            assert fork_loc.starts_with("/console/runs/")
+            let fork_id = fork_loc[14..fork_loc.len()].clone()
+            assert acm_read_disk("${dir}/workspaces/$fork_id/f.txt")? == "v1"
+            assert !std.sys.Fs.exists("${dir}/workspaces/$fork_id/post.txt")?
+
+            assert dagblood.governance.resume_run(g_rid.clone(), "test", 20_500)? is .Ok(_)
+            let gtok = dagblood.store.approval_token_for_step(g_rid.clone(), "gate")?
+            assert dagblood.engine.resolve_approval(g_rid.clone(), "gate", "approve", gtok, "test", 20_600)? is .Ok(())
+            assert sql"SELECT status FROM runs WHERE id = $g_rid".scalar<str>()? == "completed"
+
+            let rev_r = http.call(.Post, "/console/actions/run/revert", ds_hdr, "run_id=$g_rid&revision=$rev1")
+            assert rev_r.status == 200 && acm_body(rev_r).contains("Reverted")
+            assert acm_read_disk("${dir}/workspaces/$g_rid/f.txt")? == "v1"
+            assert !std.sys.Fs.exists("${dir}/workspaces/$g_rid/post.txt")?
+
+            let orphan_hash = match dagblood.snapshots.put_blob(dir.clone(), "text/plain", std.bytes.of_str("orphan-gc-bytes").view_of().to_vec(), 1_000)? {
+                .Ok(b) => b.hash
+                .Err(_) => { assert false; "" }
+            }
+            assert http.call(.Post, "/console/actions/storage/prune", "", "keep_events=1").status == 303
+            assert sql"SELECT count(*) FROM blobs WHERE hash = $orphan_hash".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "acm_all_18_console_pages_lint_csp_nonce_and_secret_scan" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-acm-lint")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.join(tmp, "data")?
+        provide {
+            std.sys.Dns.Live,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.TlsRoots.Live,
+            http.DnsLookup,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            sql.sqlite.Memory,
+            AcmLoopbackCfg(dir),
+            dagblood.api.DagBloodApp,
+        } {
+            dagblood.store.migrate()?
+            let canary = "ACM_CANARY_NEVER_LEAK_8821"
+            assert dagblood.secrets.create_secret("acm/canary", canary, "test", 1_000, "test")? is .Ok(_)
+            assert http.call(.Post, "/workflows", "", "{\"name\":\"lint-wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"lint.t\"}]}").status == 201
+            let rid = acm_json(acm_body(http.call(.Post, "/runs", "", "{\"workflow\":\"lint-wf\",\"input\":{\"k\":\"$canary\"}}"))).str_or("id", "")
+
+            // CSP nonce rotation across two requests and matching <script nonce=...>.
+            let p1 = http.call(.Get, "/console/")
+            let p2 = http.call(.Get, "/console/")
+            let csp1 = acm_hdr(p1, "Content-Security-Policy")
+            let csp2 = acm_hdr(p2, "Content-Security-Policy")
+            assert csp1.contains("'nonce-") && csp2.contains("'nonce-") && csp1 != csp2
+            let b1 = acm_body(p1)
+            assert b1.contains("<script nonce=\"")
+
+            // Single matrix covering all 18 console views plus workflow and run detail pages (20 routes: lint + canary scan).
+            let pages = [
+                "/console/",
+                "/console/runs",
+                "/console/runs/$rid",
+                "/console/logs",
+                "/console/metrics",
+                "/console/audit",
+                "/console/workflows",
+                "/console/workflows/lint-wf",
+                "/console/triggers",
+                "/console/dlq",
+                "/console/workers",
+                "/console/authority",
+                "/console/secrets",
+                "/console/policies",
+                "/console/usage",
+                "/console/tools",
+                "/console/catalog",
+                "/console/concurrency",
+                "/console/storage",
+                "/console/config",
+            ]
+            let lcfg = acm_lint_cfg()
+            for path in pages {
+                let r = http.call(.Get, path)
+                assert r.status == 200
+                let html = acm_body(r)
+                assert !html.contains(canary)
+                datastar.lint.assert_no_errors(datastar.lint.lint_html(html, lcfg))?
+            }
+        }
+    }
+}

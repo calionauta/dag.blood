@@ -15,4 +15,28 @@ test "cron expressions timezones and iso formatting" {
     let parsed = dagblood.cron.parse_instant_ms("2023-11-14T22:13:20Z")
     assert parsed is .Ok(ms) && ms == base_ms
     assert dagblood.cron.resolve_tz_offset_secs("-03:00") is .Ok(-10_800)
+    assert dagblood.cron.resolve_tz_offset_secs("+05:30") is .Ok(19_800)
+    assert dagblood.cron.resolve_tz_offset_secs("+0530") is .Ok(19_800)
+    assert dagblood.cron.resolve_tz_offset_secs("-0400") is .Ok(-14_400)
+    assert dagblood.cron.resolve_tz_offset_secs("UTC") is .Ok(0)
+    assert dagblood.cron.resolve_tz_offset_secs("") is .Ok(0)
+    assert dagblood.cron.resolve_tz_offset_secs("Asia/Tokyo") is .Ok(32_400)
+    assert dagblood.cron.resolve_tz_offset_secs("America/Sao_Paulo") is .Ok(-10_800)
+
+    // 2023-11-14T22:13:20Z -> 09:00 UTC is 2023-11-15T09:00:00Z; 09:00 America/Sao_Paulo (-03:00) is 2023-11-15T12:00:00Z.
+    let .Ok(utc_9) = dagblood.cron.next_fire_ms("0 9 * * *", "UTC", base_ms) else { assert false; return }
+    let .Ok(sp_9) = dagblood.cron.next_fire_ms("0 9 * * *", "America/Sao_Paulo", base_ms) else { assert false; return }
+    assert dagblood.cron.format_iso_utc(utc_9) == "2023-11-15T09:00:00Z"
+    assert dagblood.cron.format_iso_utc(sp_9) == "2023-11-15T12:00:00Z"
+    assert sp_9 - utc_9 == 3 * 3_600 * 1_000
+
+    // Invalid timezones, out-of-range offsets, and malformed instants fail explicitly.
+    assert dagblood.cron.resolve_tz_offset_secs("Mars/Olympus").is_err()
+    assert dagblood.cron.resolve_tz_offset_secs("+15:00").is_err()
+    assert dagblood.cron.resolve_tz_offset_secs("-03:60").is_err()
+    assert dagblood.cron.resolve_tz_offset_secs("+030").is_err()
+    assert dagblood.cron.resolve_tz_offset_secs("+ab:cd").is_err()
+    assert dagblood.cron.parse_instant_ms("").is_err()
+    assert dagblood.cron.parse_instant_ms("not-a-date").is_err()
+    assert dagblood.cron.parse_instant_ms("2023-13-01T00:00:00Z").is_err()
 }

@@ -284,7 +284,7 @@ test "wave2a_engine_integrations_planner_map_saga_controlplane_paused" {
         }
         // In-flight placeholder (status_code=0, run_id="") must NOT fall through to start a duplicate run
         let before_runs = sql"SELECT count(*) FROM runs WHERE workflow_name = ${"w2a_echo"}".scalar<i64>()?
-        let _ = sql"INSERT INTO http_idempotency (idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms) VALUES (${"w2a-inflight"}, ${""}, 0, ${"application/json"}, ${"{}"}, ${""}, ${now + 60_000})".exec()?
+        let _ = sql"INSERT INTO http_idempotency (idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms) VALUES (${"http:4:POST:8:w2a-idem:w2a-inflight"}, ${""}, 0, ${"application/json"}, ${"{}"}, ${""}, ${now + 60_000})".exec()?
         let m3 = dagblood.engine.start_http_trigger("POST", "/w2a-idem", "", "{}", "w2a-inflight", now + 2)?
         assert m3 is .NotFound
         assert sql"SELECT count(*) FROM runs WHERE workflow_name = ${"w2a_echo"}".scalar<i64>()? == before_runs

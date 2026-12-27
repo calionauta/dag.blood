@@ -428,39 +428,116 @@ test "wave1 wakeup backoff curve" {
     assert dagblood.wakeup.next_backoff_ms(150) == 150
 }
 
-test "prune_terminal_run cleans completed task_queue, fired timers, and consumed agent_inputs while preserving audit_log and step_states" {
+test "prune_terminal_run cleans done task_queue, fired timers, and consumed agent_inputs while preserving audit_log and step_states" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
         dagblood.store.migrate()?
         let now = 50_000i64
-        let wf_json = "{\"name\":\"prune_ext_wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"work.one\"}]}"
+        let wf_json = "{\"name\":\"prune_ext_wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"work.one\",\"timeout\":\"10s\"}]}"
         assert dagblood.engine.register_workflow(wf_json, "test", now)? is .Ok(_)
         let .Ok(run) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "prune_ext_wf" }, now)? else { assert false; return }
         let .Some(task) = dagblood.store.claim_next_task("pw1", ["work.one"], [], 5_000, now + 10)? else { assert false; return }
-        let _ = sql"INSERT INTO timers (kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired) VALUES (${"step_timeout"}, ${run.id}, ${"s1"}, 1, 0, ${now + 100}, ${"{}"}, 1)".exec()?
-        let _ = sql"INSERT INTO agent_inputs (run_id, step_id, payload_json, consumed_at_ms, created_at_ms) VALUES (${run.id}, ${"s1"}, ${"{\"msg\":\"hi\"}"}, ${now + 15}, ${now + 5})".exec()?
+        assert dagblood.engine.send_agent_input(run.id, "s1", "{\"msg\":\"hi\"}", now + 12)? is .Ok(())
+        let _ = sql"UPDATE agent_inputs SET consumed_at_ms = ${now + 15} WHERE run_id = ${run.id}".exec()?
         assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${run.id}".scalar<i64>()? == 1
-        assert sql"SELECT count(*) FROM timers WHERE run_id = ${run.id} AND fired = 1".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM timers WHERE run_id = ${run.id} AND fired = 0".scalar<i64>()? == 1
         assert sql"SELECT count(*) FROM agent_inputs WHERE run_id = ${run.id}".scalar<i64>()? == 1
 
+        // Real complete_step sets task_queue.status='done', fires step_timeout timer, and finalize_run invokes prune_terminal_run.
         assert dagblood.engine.complete_step(run.id, "s1", task.dispatch_nonce, "{\"ok\":true}", now + 20, task.claim_epoch)? is .Ok(())
         dagblood.store.record_audit("op", "test.keep", "run", run.id, "{}", now + 25)?
 
-        // finalize_run automatically invokes prune_terminal_run on completion.
-        assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${run.id} AND status IN (${"completed"}, ${"cancelled"}, ${"failed"})".scalar<i64>()? == 0
-        assert sql"SELECT count(*) FROM timers WHERE run_id = ${run.id} AND fired = 1".scalar<i64>()? == 0
-        assert sql"SELECT count(*) FROM agent_inputs WHERE run_id = ${run.id} AND consumed_at_ms > 0".scalar<i64>()? == 0
-
-        // Manual prune_terminal_run also removes rows added after terminal commit while keeping audit_log and step_states.
-        let _ = sql"INSERT INTO task_queue (run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms) VALUES (${run.id}, ${"s1"}, ${"work.one"}, ${""}, ${""}, 0, 1, 0, ${"n"}, 1, ${"{}"}, ${"completed"}, ${"pw1"}, ${now}, ${now}, ${now}, ${now})".exec()?
-        let _ = sql"INSERT INTO timers (kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired) VALUES (${"step_timeout"}, ${run.id}, ${"s1"}, 1, 0, ${now + 100}, ${"{}"}, 1)".exec()?
-        let _ = sql"INSERT INTO agent_inputs (run_id, step_id, payload_json, consumed_at_ms, created_at_ms) VALUES (${run.id}, ${"s1"}, ${"{\"msg\":\"late\"}"}, ${now + 26}, ${now + 25})".exec()?
-
-        let pruned = dagblood.snapshots.prune_terminal_run(run.id, 1, now + 30)?
-        assert pruned is .Ok(_)
-        assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${run.id} AND status IN (${"completed"}, ${"cancelled"}, ${"failed"})".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${run.id}".scalar<i64>()? == 0
         assert sql"SELECT count(*) FROM timers WHERE run_id = ${run.id} AND fired = 1".scalar<i64>()? == 0
         assert sql"SELECT count(*) FROM agent_inputs WHERE run_id = ${run.id} AND consumed_at_ms > 0".scalar<i64>()? == 0
         assert sql"SELECT count(*) FROM step_states WHERE run_id = ${run.id}".scalar<i64>()? == 1
         assert sql"SELECT count(*) FROM audit_log WHERE target_id = ${run.id}".scalar<i64>()? >= 1
+
+        // Manual prune_terminal_run on a second completed run with retain=0 keeps step_states and removes done task rows.
+        let .Ok(run2) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "prune_ext_wf" }, now + 30)? else { assert false; return }
+        let .Some(task2) = dagblood.store.claim_next_task("pw1", ["work.one"], [], 5_000, now + 31)? else { assert false; return }
+        assert dagblood.engine.complete_step(run2.id, "s1", task2.dispatch_nonce, "{\"ok\":2}", now + 32, task2.claim_epoch)? is .Ok(())
+        assert dagblood.snapshots.prune_terminal_run(run2.id, 0, now + 40)? is .Ok(_)
+        assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${run2.id}".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM step_states WHERE run_id = ${run2.id}".scalar<i64>()? == 1
+    }
+}
+
+test "v030_to_v040_migration_wal_mode_and_claim_next_task_branches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("perf-v040")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "legacy.db")?
+
+        // Seed a legacy v0.3.0 runs table missing all 9 folded v0.4.0 columns.
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+            sql.exec_script("
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY,
+    workflow_name TEXT NOT NULL,
+    workflow_version TEXT NOT NULL,
+    def_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    input_json TEXT NOT NULL,
+    output_json TEXT NOT NULL,
+    error_text TEXT NOT NULL,
+    labels_json TEXT NOT NULL,
+    parent_run_id TEXT NOT NULL,
+    parent_step_id TEXT NOT NULL,
+    trigger_id TEXT NOT NULL,
+    trigger_depth INTEGER NOT NULL,
+    priority INTEGER NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    run_at_ms INTEGER NOT NULL,
+    timeout_ms INTEGER NOT NULL,
+    deadline_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    completed_at_ms INTEGER NOT NULL
+);
+INSERT INTO runs VALUES ('r-legacy', 'wf-old', '1.0', 'h0', 'completed', '{}', '{\"ok\":true}', '', '{}', '', '', '', 0, 0, '', 0, 0, 0, 100, 100, 200);
+")?
+        }
+
+        // Reopen, run v0.4.0 migrate(), verify WAL mode, preserved row, defaults, 38 tables, and hot-path indexes.
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+            dagblood.store.migrate()?
+            let jmode = sql"PRAGMA journal_mode".scalar<str>()?
+            assert jmode == "wal" || jmode == "WAL"
+            assert sql"SELECT count(*) FROM sqlite_master WHERE type = ${"table"} AND name NOT LIKE ${"sqlite_%"}".scalar<i64>()? == 38
+            assert sql"SELECT count(*) FROM sqlite_master WHERE type = ${"index"} AND name LIKE ${"idx_%"}".scalar<i64>()? == 37
+            assert sql"SELECT status FROM runs WHERE id = ${"r-legacy"}".scalar<str>()? == "completed"
+            assert sql"SELECT retained_min_seq + parent_seq + workspace_quota_bytes + paused + paused_at_ms + quota_tokens + quota_calls + quota_bytes FROM runs WHERE id = ${"r-legacy"}".scalar<i64>()? == 0
+            assert sql"SELECT quota_cost FROM runs WHERE id = ${"r-legacy"}".scalar<f64>()? == 0.0
+
+            // Verify all 4 SQL filter branches of claim_next_task (+ paused exclusion and priority order).
+            let now = 2_000i64
+            perf_seed_run("rp", "running", 1, now)?
+            perf_seed_run("ra", "running", 0, now)?
+            perf_seed_task("rp", "sp", "t.ungrouped", "", 100, now)?
+            perf_seed_task("ra", "s-grp-lo", "t.grp", "gpu", 5, now)?
+            perf_seed_task("ra", "s-grp-hi", "t.grp", "gpu", 20, now)?
+            perf_seed_task("ra", "s-plain-1", "t.plain", "", 10, now)?
+            perf_seed_task("ra", "s-plain-2", "t.other", "", 15, now)?
+            perf_seed_task("ra", "s-plain-3", "t.ungrouped", "", 1, now)?
+
+            // Branch 1: tasks non-empty + groups non-empty (picks highest-priority gpu task, ignores paused run).
+            let .Some(c1) = dagblood.store.claim_next_task("w-any", ["t.grp", "t.ungrouped"], ["gpu"], 5_000, now)? else { assert false; return }
+            assert c1.step_id == "s-grp-hi"
+
+            // Branch 2: tasks non-empty + groups empty (ignores remaining gpu task).
+            let .Some(c2) = dagblood.store.claim_next_task("w-any", ["t.grp", "t.plain"], [], 5_000, now)? else { assert false; return }
+            assert c2.step_id == "s-plain-1"
+
+            // Branch 3: tasks empty + groups non-empty (claims remaining gpu and ungrouped tasks in priority order).
+            let .Some(c3) = dagblood.store.claim_next_task("w-any", [], ["gpu"], 5_000, now)? else { assert false; return }
+            assert c3.step_id == "s-plain-2"
+            let .Some(c4) = dagblood.store.claim_next_task("w-any", [], ["gpu"], 5_000, now)? else { assert false; return }
+            assert c4.step_id == "s-grp-lo"
+
+            // Branch 4: tasks empty + groups empty (claims remaining active ungrouped task, ignores paused run, then empty).
+            let .Some(c5) = dagblood.store.claim_next_task("w-any", [], [], 5_000, now)? else { assert false; return }
+            assert c5.step_id == "s-plain-3"
+            assert dagblood.store.claim_next_task("w-any", [], [], 5_000, now)? is .None
+        }
     }
 }

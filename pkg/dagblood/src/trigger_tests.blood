@@ -51,7 +51,7 @@ test "triggers webhook subject http idempotency cron and run_terminal" {
         if m1 is .Started { run_id, .. } {
             let resp = sql"SELECT run_id, status_code, content_type, headers_json, body_text, created_at_ms FROM http_responses WHERE run_id = $run_id".query_one<dagblood.store.HttpResponseRow>()?
             assert resp.status_code == 200
-            dagblood.engine.store_http_idempotency("idem-1", resp, 1_050)?
+            dagblood.engine.store_http_idempotency("idem-1", resp, 1_050, "POST", "/ping")?
         }
         let m2 = dagblood.engine.start_http_trigger("POST", "/ping", "", "{}", "idem-1", 1_060)?
         assert m2 is .Cached(_)

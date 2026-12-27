@@ -1,0 +1,579 @@
+namespace dagblood.tests
+
+layer FlowDirCfg(dir: str): dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            data_dir: dir.clone(),
+        }
+    }
+}
+
+layer FlowBasicCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+            password: "secret",
+        }
+    }
+}
+
+layer FlowDisabledCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+layer FlowReadOnlyCfg(dir: str): dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            readonly: true,
+            data_dir: dir.clone(),
+        }
+    }
+}
+
+priv fn fi_body(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => dagblood.api.bytes_to_str(v.view_of())
+        _ => ""
+    }
+}
+
+priv fn fi_read_disk(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536u64)?
+    dagblood.api.bytes_to_str(b.view_of())
+}
+
+priv fn fi_header(r: http.Response, name: str) -> str {
+    r.header(name) ?? ""
+}
+
+priv fn fi_json(s: str) -> dagblood.json.JsonVal {
+    try { dagblood.json.parse(s)? } catch { dagblood.json.JsonError { .. } => .Null }
+}
+
+layer FlowEmbedHandler: dagblood.worker.TaskHandler {
+    fn handle(task_name: str, ctx: dagblood.worker.TaskContext) -> dagblood.worker.TaskOutcome {
+        let _ = ctx
+        if task_name == "embed.final" {
+            return .Complete { output_json: "{\"done\":true}" }
+        }
+        if task_name == "embed.checked" {
+            return .Complete { output_json: "{\"checked\":true}" }
+        }
+        .Fail { error: "unexpected task $task_name" }
+    }
+}
+
+test "flow_in_process_embedding_disk_reopen_and_task_context" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("dagblood-fi-embed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "embed.db")?
+
+        let wf_def = try {
+            dagblood.dag.WorkflowBuilder.new("embed-wf", "1.0")
+                .task("work", "embed.work")
+                .task("checked", "embed.checked", ["work"])
+                .approval("gate", "Approve embed?", ["checked"])
+                .task("finish", "embed.final", ["gate"])
+                .build()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let wf_json = wf_def.to_json()
+        let run_id = ""
+        let approval_tok = ""
+
+        // Phase 1: open disk DB, register, start, run TaskContext helpers + poll_once_checked, pause on approval.
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions { busy_ms: 5_000 }), FlowEmbedHandler } {
+            dagblood.store.configure_connection_pragmas(false)
+            dagblood.store.migrate()?
+            assert dagblood.engine.register_workflow(wf_json, "embed", 10_000)? is .Ok(_)
+            run_id = match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+                workflow_name: "embed-wf",
+                input_json: "{\"env\":\"local\"}",
+                actor: "embed",
+            }, 10_001)? {
+                .Ok(r) => r.id
+                .Err(_) => { assert false; "" }
+            }
+            let claimed = dagblood.store.claim_next_task("embed-w0", ["embed.work"], [], 30_000, 20_000)?
+            let .Some(row) = claimed else {
+                assert false
+                return
+            }
+            let ctx = dagblood.worker.task_context_from_row(row.clone())
+            assert ctx.heartbeat(30_000, 20_000)?
+            assert ctx.record_effect("fx-embed", "{\"ok\":true}", 20_000)? is .Ok(_)
+            assert ctx.append_stream("stream-embed-1", "stream.chunk", "{\"step\":\"work\"}", 20_000)? is .Ok(_)
+            assert ctx.report_usage(12, 0.01, 48, 1, 20_000)? is .Ok(_)
+            assert dagblood.engine.complete_step(row.run_id, row.step_id, row.dispatch_nonce, "{\"ok\":true}", 20_001, row.claim_epoch)? is .Ok(())
+
+            let wcfg = dagblood.worker.WorkerConfig {
+                worker_id: "embed-w1",
+                task_names: ["embed.checked", "embed.final"],
+                protocol_version: "v2",
+            }
+            assert dagblood.worker.poll_once_checked(wcfg, 20_010)? is .Ok(true)
+            assert sql"SELECT status FROM step_states WHERE run_id = $run_id AND step_id = ${"gate"}".scalar<str>()? == "waiting"
+            approval_tok = dagblood.store.approval_token_for_step(run_id.clone(), "gate")?
+            assert !approval_tok.is_empty()
+        }
+
+        // Phase 2: close and reopen disk DB, verify durable state, approve gate, drain final step.
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), FlowEmbedHandler } {
+            dagblood.store.configure_connection_pragmas(false)
+            assert sql"SELECT count(*) FROM step_effects WHERE run_id = $run_id AND effect_key = ${"fx-embed"}".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM events WHERE run_id = $run_id AND event_type = ${"stream.chunk"}".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM usage_ledger WHERE run_id = $run_id".scalar<i64>()? == 1
+            assert dagblood.engine.resolve_approval(run_id.clone(), "gate", "approve", approval_tok, "operator", 30_000)? is .Ok(())
+            let wcfg = dagblood.worker.WorkerConfig {
+                worker_id: "embed-w2",
+                task_names: ["embed.checked", "embed.final"],
+                protocol_version: "v2",
+            }
+            let ran = dagblood.worker.drain_all(wcfg, 8u64, 30_100, 100)?
+            assert ran >= 1u64
+            assert sql"SELECT status FROM runs WHERE id = $run_id".scalar<str>()? == "completed"
+        }
+    }
+}
+
+test "flow_all_six_triggers_and_unified_events_http" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        LoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+
+        // Inline triggers auto-registered on register_workflow (webhook + http with custom headers).
+        let inline_wf = "{\"name\":\"fi-inline\",\"triggers\":[{\"id\":\"fi-wh\",\"kind\":\"webhook\",\"config\":{\"path\":\"fi/hook\"}},{\"id\":\"fi-http\",\"kind\":\"http\",\"config\":{\"method\":\"POST\",\"path\":\"fi/echo\",\"timeout\":\"5s\"}}],\"steps\":[{\"id\":\"resp\",\"type\":\"respond\",\"config\":{\"status\":202,\"content_type\":\"application/json\",\"headers\":{\"X-Flow-Custom\":\"echo-ok\"},\"body_from\":\"body\"}}]}"
+        assert http.call(.Post, "/workflows", "", inline_wf).status == 201
+        assert sql"SELECT count(*) FROM triggers WHERE id IN (${"fi-wh"}, ${"fi-http"})".scalar<i64>()? == 2
+
+        // 1) Webhook trigger emits trigger.fired and starts a run.
+        let wh_r = http.call(.Post, "/hooks/fi/hook", "", "{\"hook\":\"yes\"}")
+        assert wh_r.status == 200
+        assert sql"SELECT count(*) FROM events WHERE event_type = ${"trigger.fired"} AND step_id = ${"fi-wh"}".scalar<i64>()? == 1
+
+        // 2) Durable HTTP triggers across all 5 methods + custom respond headers + idempotency + cross-endpoint isolation.
+        let echo_r1 = http.call(.Post, "/api/fi/echo", "Idempotency-Key: fi-k1\r\n", "{\"m\":\"post\"}")
+        assert echo_r1.status == 202
+        assert fi_header(echo_r1, "X-Flow-Custom") == "echo-ok"
+        let runs_after_echo1 = sql"SELECT count(*) FROM runs WHERE workflow_name = ${"fi-inline"}".scalar<i64>()?
+        let echo_r2 = http.call(.Post, "/api/fi/echo", "Idempotency-Key: fi-k1\r\n", "{\"m\":\"post\"}")
+        assert echo_r2.status == 202
+        assert fi_header(echo_r2, "X-Flow-Custom") == "echo-ok"
+        assert sql"SELECT count(*) FROM runs WHERE workflow_name = ${"fi-inline"}".scalar<i64>()? == runs_after_echo1
+
+        // Same Idempotency-Key on a different method/path MUST start a new run (cross-endpoint isolation).
+        assert http.call(.Post, "/triggers", "", "{\"id\":\"fi-http-get\",\"workflow_name\":\"fi-inline\",\"kind\":\"http\",\"config\":{\"method\":\"GET\",\"path\":\"fi/echo\"}}").status == 201
+        let get_r = http.call(.Get, "/api/fi/echo", "Idempotency-Key: fi-k1\r\n", "")
+        assert get_r.status == 202
+        assert fi_header(get_r, "X-Flow-Custom") == "echo-ok"
+        assert sql"SELECT count(*) FROM runs WHERE workflow_name = ${"fi-inline"}".scalar<i64>()? == runs_after_echo1 + 1
+
+        // 504 timeout when HTTP-triggered run never hits a respond step.
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"fi-slow\",\"steps\":[{\"id\":\"s1\",\"task\":\"fi.slow\"}]}").status == 201
+        assert http.call(.Post, "/triggers", "", "{\"id\":\"fi-slow-t\",\"workflow_name\":\"fi-slow\",\"kind\":\"http\",\"config\":{\"method\":\"POST\",\"path\":\"fi/slow\",\"timeout\":\"1ms\"}}").status == 201
+        let slow_r = http.call(.Post, "/api/fi/slow", "", "{}")
+        assert slow_r.status == 504
+        assert fi_body(slow_r).contains("timeout")
+
+        // 3) Subject events: *, > wildcards, non-JSON payload sanitization, invalid subject -> 400.
+        assert http.call(.Post, "/triggers", "", "{\"id\":\"fi-subj-star\",\"workflow_name\":\"fi-slow\",\"kind\":\"subject\",\"config\":{\"subject\":\"orders.*.created\"}}").status == 201
+        assert http.call(.Post, "/triggers", "", "{\"id\":\"fi-subj-gt\",\"workflow_name\":\"fi-slow\",\"kind\":\"subject\",\"config\":{\"subject\":\"orders.>\"}}").status == 201
+        let bad_subj = http.call(.Post, "/events/bad..subject", "", "{}")
+        assert bad_subj.status == 400
+        let pub_raw = http.call(.Post, "/events/orders.us.created", "", "plain-non-json-body")
+        assert pub_raw.status == 200
+        assert fi_json(fi_body(pub_raw)).get("started") is .Some(.Arr(ids)) && ids.len() == 2
+        let pub_ev = sql"SELECT payload_json FROM events WHERE event_type = ${"subject.published"} ORDER BY seq DESC LIMIT 1".scalar<str>()?
+        assert fi_json(pub_ev) is .Str("plain-non-json-body")
+
+        // 4) run_terminal triggers (failed, cancelled, *) + MAX_TRIGGER_DEPTH=10 loop guard.
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"fi-term-src\",\"steps\":[{\"id\":\"s1\",\"task\":\"fi.term\"}]}").status == 201
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"fi-term-dst\",\"steps\":[{\"id\":\"s1\",\"task\":\"fi.dst\"}]}").status == 201
+        assert http.call(.Post, "/triggers", "", "{\"id\":\"fi-on-cancel\",\"workflow_name\":\"fi-term-dst\",\"kind\":\"run_terminal\",\"config\":{\"source_workflow\":\"fi-term-src\",\"status\":\"cancelled\"}}").status == 201
+        assert http.call(.Post, "/triggers", "", "{\"id\":\"fi-on-any\",\"workflow_name\":\"fi-term-dst\",\"kind\":\"run_terminal\",\"config\":{\"source_workflow\":\"fi-term-src\",\"status\":\"any\"}}").status == 201
+        let src_run = fi_json(fi_body(http.call(.Post, "/runs", "", "{\"workflow\":\"fi-term-src\"}"))).str_or("id", "")
+        assert http.call(.Post, "/runs/$src_run/cancel").status == 200
+        assert sql"SELECT count(*) FROM runs WHERE workflow_name = ${"fi-term-dst"} AND trigger_id IN (${"fi-on-cancel"}, ${"fi-on-any"})".scalar<i64>()? == 2
+        // At depth 10 (MAX_TRIGGER_DEPTH), run_terminal must NOT spawn depth 11.
+        let before_depth = sql"SELECT count(*) FROM runs WHERE workflow_name = ${"fi-term-dst"}".scalar<i64>()?
+        dagblood.engine.fire_run_terminal("r-deep", "fi-term-src", "cancelled", 10, "", 5_000)?
+        assert sql"SELECT count(*) FROM runs WHERE workflow_name = ${"fi-term-dst"}".scalar<i64>()? == before_depth
+
+        // 5) cron CAS double-tick fires exactly 1 run.
+        assert http.call(.Post, "/triggers", "", "{\"id\":\"fi-cron\",\"workflow_name\":\"fi-slow\",\"kind\":\"cron\",\"config\":{\"cron\":\"* * * * *\",\"timezone\":\"UTC\"}}").status == 201
+        let next_ms = sql"SELECT next_fire_ms FROM triggers WHERE id = ${"fi-cron"}".scalar<i64>()?
+        assert dagblood.engine.tick_cron_triggers(next_ms)? == 1
+        assert dagblood.engine.tick_cron_triggers(next_ms)? == 0
+
+        // 6) GET /events/stream incremental Last-Event-ID and ?since=.
+        let max_seq = sql"SELECT max(seq) FROM events".scalar<i64>()?
+        assert http.call(.Post, "/events/orders.eu.created", "", "{\"n\":1}").status == 200
+        let inc_hdr = fi_body(http.call(.Get, "/events/stream", "Last-Event-ID: $max_seq\r\n", ""))
+        assert inc_hdr.contains("subject.published")
+        assert !inc_hdr.contains("id: $max_seq\n")
+        let inc_q = fi_body(http.call(.Get, "/events/stream?since=$max_seq"))
+        assert inc_q.contains("subject.published")
+    }
+
+    // Auth check on GET /events/stream: 401 Basic / 503 disabled.
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        FlowBasicCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        assert http.call(.Get, "/events/stream").status == 401
+        assert http.call(.Get, "/events/stream", "Authorization: Basic b3A6c2VjcmV0\r\n", "").status == 200
+    }
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        FlowDisabledCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        assert http.call(.Get, "/events/stream").status == 503
+    }
+}
+
+test "flow_remote_worker_protocol_v2_and_bearer_auth" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-fi-wk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.join(tmp, "data")?
+        provide {
+            std.sys.Dns.Live,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.TlsRoots.Live,
+            http.DnsLookup,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            sql.sqlite.Memory,
+            FlowDirCfg(dir.clone()),
+            dagblood.api.DagBloodApp,
+        } {
+            dagblood.store.migrate()?
+            let tok_r = http.call(.Post, "/v1/tokens", "", "{\"name\":\"remote-wk\"}")
+            assert tok_r.status == 201
+            let token = fi_json(fi_body(tok_r)).str_or("token", "")
+            assert !token.is_empty()
+            let bearer = "Authorization: Bearer $token\r\n"
+
+            // All 12 worker/controlplane routes must reject missing Bearer token with 401.
+            assert http.call(.Post, "/v1/workers/register", "", "{}").status == 401
+            assert http.call(.Post, "/v1/tasks/poll", "", "{}").status == 401
+            assert http.call(.Post, "/v1/tasks/r.s/resolve", "", "{}").status == 401
+            assert http.call(.Post, "/v1/tasks/r.s/heartbeat", "", "{}").status == 401
+            assert http.call(.Post, "/v1/tasks/r.s/logs", "", "{}").status == 401
+            assert http.call(.Post, "/v1/tasks/r.s/effects/k1", "", "{}").status == 401
+            assert http.call(.Post, "/v1/tasks/r.s/usage", "", "{}").status == 401
+            assert http.call(.Post, "/v1/tasks/r.s/stream/append", "", "{}").status == 401
+            assert http.call(.Put, "/v1/tasks/r.s/workspace/a.txt", "", "{}").status == 401
+            assert http.call(.Get, "/v1/tasks/r.s/workspace/a.txt").status == 401
+            assert http.call(.Post, "/v1/controlplane/workflows", "", "{}").status == 401
+            assert http.call(.Post, "/v1/controlplane/runs", "", "{}").status == 401
+
+            // Seed workflow + run, then execute full fenced v2 worker lifecycle.
+            assert http.call(.Post, "/workflows", "", "{\"name\":\"wk-wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"wk.work\",\"worker_group\":\"gpu\",\"required_capabilities\":[\"control-plane\"]}]}").status == 201
+            assert http.call(.Post, "/v1/workers/register", bearer.clone(), "{\"worker_id\":\"rw1\",\"tasks\":[\"wk.work\"],\"groups\":[\"gpu\"],\"protocol_version\":\"v2\"}").status == 200
+            // Empty group filter mismatch -> 204.
+            assert http.call(.Post, "/v1/tasks/poll", bearer.clone(), "{\"worker_id\":\"rw1\",\"tasks\":[\"wk.work\"],\"groups\":[\"cpu\"]}").status == 204
+
+            let run_id = fi_json(fi_body(http.call(.Post, "/runs", "", "{\"workflow\":\"wk-wf\",\"input\":{\"x\":1}}"))).str_or("id", "")
+            let poll_r = http.call(.Post, "/v1/tasks/poll", bearer.clone(), "{\"worker_id\":\"rw1\",\"tasks\":[\"wk.work\"],\"groups\":[\"gpu\"],\"lease_ms\":5000}")
+            assert poll_r.status == 200
+            let pv = fi_json(fi_body(poll_r))
+            let qid = pv.i64_or("queue_id", 0)
+            let task = pv.get("task") ?? .Null
+            let nonce = task.str_or("dispatch_nonce", "")
+            let epoch = task.i64_or("claim_epoch", 0)
+            let fence = "\"protocol_version\":\"v2\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\""
+
+            // Heartbeat extends lease and prevents reclaim by another worker.
+            let lease_before = sql"SELECT lease_expires_ms FROM task_queue WHERE id = $qid".scalar<i64>()?
+            assert http.call(.Post, "/v1/tasks/${run_id}.s1/heartbeat", bearer.clone(), "{\"queue_id\":$qid,\"worker_id\":\"rw1\",\"extend_ms\":60000,$fence}").status == 200
+            let lease_after = sql"SELECT lease_expires_ms FROM task_queue WHERE id = $qid".scalar<i64>()?
+            assert lease_after > lease_before
+            let _ = dagblood.engine.tick_once(lease_before + 10_000)?
+            assert sql"SELECT status FROM task_queue WHERE id = $qid".scalar<str>()? == "claimed"
+            assert sql"SELECT claimed_by FROM task_queue WHERE id = $qid".scalar<str>()? == "rw1"
+
+            // Logs (stderr), effects, stream, workspace (valid base64 & invalid 400), usage, controlplane.
+            assert http.call(.Post, "/v1/tasks/${run_id}.s1/logs", bearer.clone(), "{\"stream\":\"stderr\",\"line\":\"warn-msg\",$fence}").status == 200
+            assert sql"SELECT stream FROM task_logs WHERE run_id = $run_id ORDER BY id DESC LIMIT 1".scalar<str>()? == "stderr"
+            assert http.call(.Post, "/v1/tasks/${run_id}.s1/effects/fx1", bearer.clone(), "{\"result\":{\"v\":7},$fence}").status == 201
+            assert http.call(.Post, "/v1/tasks/${run_id}.s1/effects/fx1", bearer.clone(), "{\"result\":{\"v\":8},$fence}").status == 200
+            assert http.call(.Post, "/v1/tasks/${run_id}.s1/stream/append", bearer.clone(), "{\"idempotency_key\":\"wk-st-1\",\"payload\":{\"chunk\":1},$fence}").status == 201
+            let bad_ws = http.call(.Put, "/v1/tasks/${run_id}.s1/workspace/out.txt", bearer.clone(), "{\"content_base64\":\"!!!invalid!!!\",$fence}")
+            assert bad_ws.status == 400
+            let ok_ws = http.call(.Put, "/v1/tasks/${run_id}.s1/workspace/out.txt", bearer.clone(), "{\"content_base64\":\"aGVsbG8=\",$fence}")
+            assert ok_ws.status == 200
+            let got_ws = http.call(.Get, "/v1/tasks/${run_id}.s1/workspace/out.txt?protocol_version=v2&claim_epoch=$epoch&dispatch_nonce=$nonce", bearer.clone(), "")
+            assert got_ws.status == 200 && fi_body(got_ws) == "hello"
+            assert http.call(.Post, "/v1/tasks/${run_id}.s1/usage", bearer.clone(), "{\"tokens\":5,\"calls\":1,$fence}").status == 200
+
+            // Controlplane workflow register + child run spawn with Bearer auth.
+            let cp_wf = http.call(.Post, "/v1/controlplane/workflows", bearer.clone(), "{\"run_id\":\"$run_id\",\"step_id\":\"s1\",$fence,\"workflow\":{\"name\":\"cp-child\",\"steps\":[{\"id\":\"c1\",\"task\":\"cp.t\"}]}}")
+            assert cp_wf.status == 201
+            let cp_run = http.call(.Post, "/v1/controlplane/runs", bearer.clone(), "{\"run_id\":\"$run_id\",\"step_id\":\"s1\",$fence,\"workflow_name\":\"cp-child\",\"input\":{}}")
+            assert cp_run.status == 201
+
+            // Resolve completes the run.
+            assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", bearer, "{\"action\":\"complete\",\"output\":{\"ok\":true},$fence}").status == 200
+            assert sql"SELECT status FROM runs WHERE id = $run_id".scalar<str>()? == "completed"
+        }
+    }
+}
+
+test "flow_mcp_jsonrpc_and_catalog_e2e" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-fi-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.join(tmp, "data")?
+        provide {
+            std.sys.Dns.Live,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.TlsRoots.Live,
+            http.DnsLookup,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            sql.sqlite.Memory,
+            FlowDirCfg(dir.clone()),
+            dagblood.api.DagBloodApp,
+        } {
+            dagblood.store.migrate()?
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/mcp-ext", 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"sum\\\":9}\"}],\"isError\":false}}")
+
+            // Register external MCP tool, seeded workflow with pinned host tool, and approval workflow.
+            assert http.call(.Post, "/v1/tools", "", "{\"name\":\"ext.add\",\"version\":\"1.0.0\",\"transport_kind\":\"mcp\",\"commands\":{\"url\":\"http://mock.local/mcp-ext\",\"tool_name\":\"add\"}}").status == 201
+            let seeded_wf = "{\"name\":\"mcp-seed-wf\",\"workspace\":{\"initial_files\":[{\"path\":\"note.txt\",\"content\":\"seeded-by-mcp\"}]},\"steps\":[{\"id\":\"call\",\"tool\":{\"name\":\"ext.add\",\"version\":\"1.0.0\"}}]}"
+            assert http.call(.Post, "/workflows", "", seeded_wf).status == 201
+            assert http.call(.Post, "/workflows", "", "{\"name\":\"mcp-appr-wf\",\"steps\":[{\"id\":\"g\",\"type\":\"approval\",\"config\":{\"subject\":\"ok?\"}}]}").status == 201
+
+            // JSON-RPC error matrix: -32700, -32600, -32601, -32602, -32004.
+            assert fi_body(http.call(.Post, "/mcp", "", "{bad")).contains("-32700")
+            assert fi_body(http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"initialize\"}")).contains("-32600")
+            assert fi_body(http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"no/such\"}")).contains("-32601")
+            assert fi_body(http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}")).contains("-32602")
+            assert fi_body(http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"runs.get\",\"arguments\":{\"run_id\":\"missing\"}}}")).contains("-32004")
+
+            // Invoke external MCP tool via POST /mcp (mcp.blood:619-651) and verify audit_log entry.
+            let tcall = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ext.add\",\"arguments\":{\"a\":4,\"b\":5}}}")
+            assert tcall.status == 200 && fi_body(tcall).contains("sum")
+            assert sql"SELECT count(*) FROM audit_log WHERE action = ${"mcp.tools.call"}".scalar<i64>()? == 1
+
+            // workflows.start materializes workspace seed file onto disk and drains pinned host tool inline.
+            let ws_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"workflows.start\",\"arguments\":{\"workflow\":\"mcp-seed-wf\",\"input\":{\"a\":4,\"b\":5}}}}")
+            assert ws_r.status == 200
+            let ws_data = (fi_json(fi_body(ws_r)).get("result") ?? .Null).get("data") ?? .Null
+            let seed_run_id = ws_data.str_or("id", "")
+            assert ws_data.str_or("status", "") == "completed"
+            assert fi_read_disk("${dir}/workspaces/$seed_run_id/note.txt")? == "seeded-by-mcp"
+            assert sql"SELECT count(*) FROM audit_log WHERE action = ${"mcp.workflows.start"}".scalar<i64>()? == 1
+
+            // approvals.resolve bad token -> -32003, valid reject -> run failed + audit entry.
+            let appr_run = fi_json(fi_body(http.call(.Post, "/runs", "", "{\"workflow\":\"mcp-appr-wf\"}"))).str_or("id", "")
+            let bad_tok_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"approvals.resolve\",\"arguments\":{\"run_id\":\"$appr_run\",\"step_id\":\"g\",\"action\":\"approve\",\"token\":\"wrong\"}}}")
+            assert bad_tok_r.status == 200 && fi_body(bad_tok_r).contains("-32003")
+            let rej_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"approvals.resolve\",\"arguments\":{\"run_id\":\"$appr_run\",\"step_id\":\"g\",\"action\":\"reject\"}}}")
+            assert rej_r.status == 200 && fi_body(rej_r).contains("\\\"ok\\\":true")
+            assert sql"SELECT status FROM runs WHERE id = $appr_run".scalar<str>()? == "failed"
+            assert sql"SELECT count(*) FROM audit_log WHERE action = ${"mcp.approvals.resolve"}".scalar<i64>()? == 1
+
+            // GET /v1/catalog ETag -> 304 -> register new tool -> ETag invalidates.
+            let cat1 = http.call(.Get, "/v1/catalog")
+            let etag1 = fi_header(cat1, "ETag")
+            assert cat1.status == 200 && !etag1.is_empty()
+            assert http.call(.Get, "/v1/catalog", "If-None-Match: $etag1\r\n", "").status == 304
+            assert http.call(.Post, "/v1/tools", "", "{\"name\":\"ext.sub\",\"version\":\"1.0.0\",\"transport_kind\":\"worker_group\",\"commands\":{\"worker_group\":\"g\",\"task_name\":\"t\"}}").status == 201
+            let cat2 = http.call(.Get, "/v1/catalog", "If-None-Match: $etag1\r\n", "")
+            assert cat2.status == 200 && fi_header(cat2, "ETag") != etag1
+
+            // POST /v1/catalog/invoke workflow authority deny returns 403 and starts 0 runs.
+            let runs_before_deny = dagblood.store.count_table("runs")?
+            assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : only.other\",\"actor\":\"admin\"}").status == 201
+            assert http.call(.Post, "/v1/catalog/invoke", "", "{\"kind\":\"workflow\",\"name\":\"mcp-appr-wf\",\"actor\":\"bot\"}").status == 403
+            assert dagblood.store.count_table("runs")? == runs_before_deny
+        }
+
+        // Readonly mode allows read-only MCP tools while denying mutating ones with 403.
+        provide {
+            std.sys.Dns.Live,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.TlsRoots.Live,
+            http.DnsLookup,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            sql.sqlite.Memory,
+            FlowReadOnlyCfg(dir),
+            dagblood.api.DagBloodApp,
+        } {
+            dagblood.store.migrate()?
+            assert http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"workflows.list\",\"arguments\":{}}}").status == 200
+            assert http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"runs.list\",\"arguments\":{}}}").status == 200
+            assert http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"workflows.start\",\"arguments\":{\"workflow\":\"x\"}}}").status == 403
+        }
+    }
+}
+
+layer MockToolServerApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/tool-echo", 1)?
+        b.add(.Post, "/mcp-rpc", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id {
+            1 => http.Response.text(200, "{\"live\":\"http-ok\"}").with_content_type("application/json")
+            2 => http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"live\\\":\\\"mcp-ok\\\"}\"}],\"isError\":false}}").with_content_type("application/json")
+            _ => http.Response.empty(404)
+        }
+    }
+}
+
+priv fn fi_serve_mock_tool_task(
+    move port_sink: std.sync.Sink<u16>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bind_res: Result<(), str> = try {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let _ = port_sink.try_send(move port)
+        std.sync.Sink.close(port_sink)
+        let serve_res: Result<(), str> = try {
+            provide { MockToolServerApp } {
+                let opts = http.ServeOptions { addr: http.LOOPBACK, tick_ms: .Some(20) }
+                http.serve_on(listener, opts, { _ =>
+                    let done = std.sync.Shared.with(stop, { f => f.load(std.sync.Ordering.Acquire) })
+                    if done { http.TickAction.Stop } else { http.TickAction.Continue }
+                })?
+            }
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, path } => .Err("mock serve io failed: $kind ($path)")
+            rc => .Err("mock serve route conflict: $rc")
+        }
+        serve_res
+    } catch {
+        io_err => .Err("mock bind failed: $io_err")
+    }
+    std.sync.Sink.close(port_sink)
+    std.sync.Sink.release(move port_sink)
+    std.sync.Shared.release_atomic(move stop)
+    bind_res
+}
+
+test "flow_live_loopback_tcp_http_and_mcp_tools" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        sql.sqlite.Memory,
+    } {
+        dagblood.store.migrate()?
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move port_ch)
+        let port_sink = port_ch.sink()
+        defer std.sync.Sink.release(move port_sink)
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        scope {
+            let srv = fork { fi_serve_mock_tool_task(std.sync.Sink.share(port_sink), std.sync.Shared.share(stop_flag)) }
+            defer {
+                std.sync.Shared.with(stop_flag, { f => f.store(true, std.sync.Ordering.Release) })
+                assert std.tasks.Task.join_ok(move srv) is .Ok(_)
+            }
+            let port = port_ch.recv()?
+            assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+                name: "live.http",
+                version: "1.0.0",
+                transport_kind: "http",
+                commands_json: "{\"url\":\"http://127.0.0.1:$port/tool-echo\",\"method\":\"POST\"}",
+                actor: "test",
+            }, 1_000)? is .Ok(_)
+            assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+                name: "live.mcp",
+                version: "1.0.0",
+                transport_kind: "mcp",
+                commands_json: "{\"url\":\"http://127.0.0.1:$port/mcp-rpc\",\"tool_name\":\"echo\"}",
+                actor: "test",
+            }, 1_001)? is .Ok(_)
+
+            let http_res = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+                name: "live.http",
+                version: "1.0.0",
+                args_json: "{\"ping\":1}",
+                actor: "test",
+            }, 1_002)?
+            match http_res {
+                .Ok(r) => assert r.status == 200 && r.body_json.contains("http-ok")
+                .Err(_) => assert false
+            }
+            let mcp_res = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+                name: "live.mcp",
+                version: "1.0.0",
+                args_json: "{\"ping\":2}",
+                actor: "test",
+            }, 1_003)?
+            match mcp_res {
+                .Ok(r) => assert r.status == 200 && r.body_json.contains("mcp-ok")
+                .Err(_) => assert false
+            }
+        }
+    }
+}

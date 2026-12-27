@@ -125,10 +125,11 @@ priv fn verify_ws_path_and_symlink_escapes(
         let w_dir = dagblood.workspace.write_workspace_file(data_dir, run_id, bp, std.bytes.of_str("nope").view_of().to_vec(), "s1")?
         assert w_dir is .Err(e) && e.status == 403 && e.code == "workspace_path_escape"
     }
+    // Blood's HTTP router rejects %2f / .. segments on wildcard routes with 404 before handler dispatch.
     let put_trav = http.call(.Put, "/v1/tasks/$task_id/workspace/a%2f..%2f..%2fb", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$epoch,\"dispatch_nonce\":\"$nonce\",\"content\":\"nope\"}")
-    assert put_trav.status == 403 || put_trav.status == 400 || put_trav.status == 404
+    assert put_trav.status == 404
     let get_trav = http.call(.Get, "/runs/$run_id/workspace/a%2f..%2f..%2fb")
-    assert get_trav.status == 403 || get_trav.status == 400 || get_trav.status == 404
+    assert get_trav.status == 404
 
     // Real OS symlink inside workspace pointing to an outside file must be denied (403 workspace_path_escape).
     let outside_file = "${data_dir}/outside-secret.txt"
@@ -277,6 +278,7 @@ test "workspace_escape_denied_quota_enforced_and_recovery_visible" {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.SystemFs,
+        std.sys.SystemEnv,
         std.sys.Dns.Live,
         std.sys.Net.Live,
         std.sys.Poll.Live,
@@ -284,9 +286,10 @@ test "workspace_escape_denied_quota_enforced_and_recovery_visible" {
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
-        let tmp_dir = "/tmp/dagblood-t9-ws-${std.Uuid.v4()?.text()}"
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-t9-ws")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tmp_dir = std.r#test.TempDir.join(tmp, "data")?
         std.sys.Fs.make_dir_all(tmp_dir)?
-        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
         provide { sql.sqlite.Memory, WsLoopbackCfg(tmp_dir), dagblood.api.DagBloodApp } {
             dagblood.store.migrate()?
             dagblood.store.app_setting_put("dagblood_data_dir", tmp_dir)?

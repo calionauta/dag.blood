@@ -60,6 +60,26 @@ priv fn narrative_handler(ctx: stategraph.StepCtx, s: NarrativeTurnState) -> sta
     }
 }
 
+priv fn assert_compile_err(label: str, g: stategraph.StateGraph, expected_msg: str) needs { std.test.Asserts } {
+    let matched = try {
+        let _ = g.compile()?
+        false
+    } catch {
+        stategraph.GraphError { kind, message } => {
+            assert kind is .Topology
+            assert message.contains(expected_msg)
+            true
+        }
+    }
+    if !matched {
+        std.test.fail_msg("expected compile topology error for $label")
+    }
+}
+
+priv fn unknown_branch_handler(_ctx: stategraph.StepCtx, s: NarrativeTurnState) -> stategraph.StepOutcome<NarrativeTurnState> {
+    .Next { state: s.clone(), branch: "nonexistent" }
+}
+
 priv fn always_loop_handler(_ctx: stategraph.StepCtx, s: NarrativeTurnState) -> stategraph.StepOutcome<NarrativeTurnState> {
     .Next { state: s.clone(), branch: "refine" }
 }
@@ -68,23 +88,100 @@ test "pkg/stategraph topology validation allows cycles and rejects invalid graph
     let valid = build_narrative_graph()?
     assert valid.name == "narrative_turn"
 
-    let g1 = stategraph.StateGraph.new("deadcycle")
-    g1.add_node("a", "A", ["loop", "exit"])
-    g1.add_node("trap", "Trap", [])
-    g1.add_edge(stategraph.START, "a")
-    g1.add_branch("a", "loop", "trap")
-    g1.add_branch("a", "exit", stategraph.END)
-    g1.add_edge("trap", "trap")
-    let r1: Option<stategraph.CompiledGraph> = try g1.compile()
-    assert r1 is .None
+    // Empty graph name
+    let g_empty = stategraph.StateGraph.new("   ")
+    g_empty.add_node("a", "A", [])
+    g_empty.add_edge(stategraph.START, "a")
+    g_empty.add_edge("a", stategraph.END)
+    assert_compile_err("empty name", g_empty, "empty")
+
+    // Duplicate node id
+    let g_dup_node = stategraph.StateGraph.new("dup_node")
+    g_dup_node.add_node("a", "A1", [])
+    g_dup_node.add_node("a", "A2", [])
+    g_dup_node.add_edge(stategraph.START, "a")
+    g_dup_node.add_edge("a", stategraph.END)
+    assert_compile_err("duplicate node id", g_dup_node, "duplicate node id")
+
+    // Missing branch edge
+    let g_miss_branch = stategraph.StateGraph.new("miss_branch")
+    g_miss_branch.add_node("a", "A", ["yes", "no"])
+    g_miss_branch.add_edge(stategraph.START, "a")
+    g_miss_branch.add_branch("a", "yes", stategraph.END)
+    assert_compile_err("missing branch edge", g_miss_branch, "missing edge for branch")
+
+    // Node missing outgoing edge
+    let g_miss_out = stategraph.StateGraph.new("miss_out")
+    g_miss_out.add_node("a", "A", [])
+    g_miss_out.add_edge(stategraph.START, "a")
+    assert_compile_err("node missing outgoing edge", g_miss_out, "missing outgoing edge from node")
+
+    // Missing START edge
+    let g_miss_start = stategraph.StateGraph.new("miss_start")
+    g_miss_start.add_node("a", "A", [])
+    g_miss_start.add_edge("a", stategraph.END)
+    assert_compile_err("missing START edge", g_miss_start, "missing outgoing edge from START")
+
+    // Unknown node referenced by edge
+    let g_unknown = stategraph.StateGraph.new("unknown_edge")
+    g_unknown.add_node("a", "A", [])
+    g_unknown.add_edge(stategraph.START, "a")
+    g_unknown.add_edge("a", "ghost")
+    assert_compile_err("unknown node edge", g_unknown, "unknown node")
+
+    // Illegal END -> x edge
+    let g_end_out = stategraph.StateGraph.new("end_out")
+    g_end_out.add_node("a", "A", [])
+    g_end_out.add_edge(stategraph.START, "a")
+    g_end_out.add_edge("a", stategraph.END)
+    g_end_out.add_edge(stategraph.END, "a")
+    assert_compile_err("illegal END->x", g_end_out, "illegal edge")
+
+    // Illegal x -> START edge
+    let g_to_start = stategraph.StateGraph.new("to_start")
+    g_to_start.add_node("a", "A", ["back", "done"])
+    g_to_start.add_edge(stategraph.START, "a")
+    g_to_start.add_branch("a", "back", stategraph.START)
+    g_to_start.add_branch("a", "done", stategraph.END)
+    assert_compile_err("illegal x->START", g_to_start, "illegal edge")
+
+    // Ambiguous duplicate edge
+    let g_dup_edge = stategraph.StateGraph.new("dup_edge")
+    g_dup_edge.add_node("a", "A", [])
+    g_dup_edge.add_edge(stategraph.START, "a")
+    g_dup_edge.add_edge("a", stategraph.END)
+    g_dup_edge.add_edge("a", stategraph.END)
+    assert_compile_err("ambiguous duplicate edge", g_dup_edge, "ambiguous duplicate edge")
+
+    // Unreachable node from START
+    let g_unreach = stategraph.StateGraph.new("unreach")
+    g_unreach.add_node("a", "A", [])
+    g_unreach.add_node("orphan", "Orphan", [])
+    g_unreach.add_edge(stategraph.START, "a")
+    g_unreach.add_edge("a", stategraph.END)
+    g_unreach.add_edge("orphan", stategraph.END)
+    assert_compile_err("unreachable node", g_unreach, "unreachable node")
+
+    // Dead-end cycle cannot reach END
+    let g_deadcycle = stategraph.StateGraph.new("deadcycle")
+    g_deadcycle.add_node("a", "A", ["loop", "exit"])
+    g_deadcycle.add_node("trap", "Trap", [])
+    g_deadcycle.add_edge(stategraph.START, "a")
+    g_deadcycle.add_branch("a", "loop", "trap")
+    g_deadcycle.add_branch("a", "exit", stategraph.END)
+    g_deadcycle.add_edge("trap", "trap")
+    assert_compile_err("dead-end cycle", g_deadcycle, "cannot reach END")
 }
 
-test "pkg/stategraph standalone SqliteStore cyclic HITL CAS time-travel and fork" {
-    provide { std.sys.Host, stategraph.SqliteStore("/tmp/stategraph-pkg-hitl.db") } {
+test "pkg/stategraph standalone SqliteStore cyclic HITL CAS reopen time-travel and fork" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Empty } {
+        let dir = std.r#test.TempDir.with_prefix("stategraph-pkg-hitl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "hitl.db")?
         let g = build_narrative_graph()?
-        let ts = std.sys.Clock.now()
-        let rid = "pkg-turn-$ts"
-        let fid = "pkg-fork-$ts"
+        let rid = "pkg-turn-hitl"
+        let fid = "pkg-fork-plain"
+        let f_override_id = "pkg-fork-override"
         let init = NarrativeTurnState {
             speech: "Sinto um peso grande hoje.",
             mirror: "",
@@ -93,65 +190,143 @@ test "pkg/stategraph standalone SqliteStore cyclic HITL CAS time-travel and fork
             confirmed: false,
             suggested_path: "",
         }
-        let res1 = stategraph.start<NarrativeTurnState>(g, rid, init, 20, 1_000, narrative_handler)?
-        let .Paused { revision: pause_rev, node_id, pause_token, state: pstate, .. } = res1 else {
-            assert false
-            return
+
+        // First connection: start and park at HITL pause checkpoint.
+        let (pause_rev, saved_token) = provide { stategraph.SqliteStore(db_path.clone()) } {
+            let res1 = stategraph.start<NarrativeTurnState>(g, rid, init.clone(), 20, 1_000, narrative_handler)?
+            let .Paused { revision, node_id, pause_token, state: pstate, .. } = res1 else {
+                assert false
+                return
+            }
+            assert node_id == "confirm_care" && revision == 3 && pstate.attempts == 1
+
+            // Runtime error contract: duplicate start returns RunExists.
+            let dup_kind = try {
+                let _ = stategraph.start<NarrativeTurnState>(g, rid, init.clone(), 20, 1_005, narrative_handler)?
+                "ok"
+            } catch {
+                stategraph.GraphError { kind, .. } => if kind is .RunExists { "run_exists" } else { "other" }
+            }
+            assert dup_kind == "run_exists"
+
+            // Runtime error contract: continue_run on paused run returns NotPaused.
+            let cont_kind = try {
+                let _ = stategraph.continue_run<NarrativeTurnState>(g, rid, 20, 1_006, narrative_handler)?
+                "ok"
+            } catch {
+                stategraph.GraphError { kind, .. } => if kind is .NotPaused { "not_paused" } else { "other" }
+            }
+            assert cont_kind == "not_paused"
+
+            (revision, pause_token)
         }
-        assert node_id == "confirm_care" && pause_rev == 3 && pstate.attempts == 1
 
-        let wrong_res: Option<stategraph.RunResult<NarrativeTurnState>> = try stategraph.resume<NarrativeTurnState>(
-            g, rid, "bad-token", "{\"decision\":\"refine\"}", 20, 1_010, narrative_handler,
-        )
-        assert wrong_res is .None
+        // Second connection (after close and reopen): durable pause token & state survive.
+        provide { stategraph.SqliteStore(db_path.clone()) } {
+            let bad_tok_kind = try {
+                let _ = stategraph.resume<NarrativeTurnState>(
+                    g, rid, "bad-token", "{\"decision\":\"refine\"}", 20, 1_010, narrative_handler,
+                )?
+                "ok"
+            } catch {
+                stategraph.GraphError { kind, .. } => if kind is .PauseTokenMismatch { "mismatch" } else { "other" }
+            }
+            assert bad_tok_kind == "mismatch"
 
-        let res2 = stategraph.resume<NarrativeTurnState>(
-            g, rid, pause_token, "{\"decision\":\"refine\"}", 20, 1_020, narrative_handler,
-        )?
-        let .Completed { revision: final_rev, state: fstate, .. } = res2 else {
-            assert false
-            return
+            let res2 = stategraph.resume<NarrativeTurnState>(
+                g, rid, saved_token.clone(), "{\"decision\":\"refine\"}", 20, 1_020, narrative_handler,
+            )?
+            let .Completed { revision: final_rev, state: fstate, .. } = res2 else {
+                assert false
+                return
+            }
+            assert fstate.attempts == 2 && fstate.confirmed && fstate.suggested_path == "deck:reautoria"
+
+            // Runtime error contract: resume on completed run returns NotPaused.
+            let done_resume_kind = try {
+                let _ = stategraph.resume<NarrativeTurnState>(
+                    g, rid, saved_token, "{\"decision\":\"proceed\"}", 20, 1_030, narrative_handler,
+                )?
+                "ok"
+            } catch {
+                stategraph.GraphError { kind, .. } => if kind is .NotPaused { "not_paused" } else { "other" }
+            }
+            assert done_resume_kind == "not_paused"
+
+            let hist = stategraph.history<NarrativeTurnState>(rid)?
+            assert hist.len() == (final_rev + 1).to_u64()
+
+            // Fork without override keeps paused snapshot state.
+            let fork_ck = stategraph.fork_from<NarrativeTurnState>(rid, pause_rev, fid, .None, "suggest_path", 1_040)?
+            assert fork_ck.parent_run_id == rid && fork_ck.parent_revision == pause_rev
+            let fork_res = stategraph.continue_run<NarrativeTurnState>(g, fid, 20, 1_050, narrative_handler)?
+            let .Completed { state: fk_state, .. } = fork_res else {
+                assert false
+                return
+            }
+            assert fk_state.attempts == 1 && fk_state.suggested_path == "deck:cuidado-direto"
+
+            // Fork with typed override_state executes from overridden state while source stays untouched.
+            let override_st = NarrativeTurnState {
+                speech: "overridden speech",
+                mirror: "overridden mirror",
+                risk_level: "none",
+                attempts: 5,
+                confirmed: true,
+                suggested_path: "",
+            }
+            let ov_ck = stategraph.fork_from<NarrativeTurnState>(
+                rid,
+                pause_rev,
+                f_override_id,
+                .Some(override_st),
+                "suggest_path",
+                1_060,
+            )?
+            assert ov_ck.state.attempts == 5 && ov_ck.state.speech == "overridden speech"
+            let ov_res = stategraph.continue_run<NarrativeTurnState>(g, f_override_id, 20, 1_070, narrative_handler)?
+            let .Completed { state: ov_state, .. } = ov_res else {
+                assert false
+                return
+            }
+            assert ov_state.attempts == 5 && ov_state.speech == "overridden speech" && ov_state.suggested_path == "deck:reautoria"
+
+            let orig = stategraph.snapshot_at<NarrativeTurnState>(rid, final_rev)?
+            assert orig.state.attempts == 2 && orig.state.speech == "Sinto um peso grande hoje." && orig.state.suggested_path == "deck:reautoria"
         }
-        assert fstate.attempts == 2 && fstate.confirmed && fstate.suggested_path == "deck:reautoria"
-
-        let double_res: Option<stategraph.RunResult<NarrativeTurnState>> = try stategraph.resume<NarrativeTurnState>(
-            g, rid, pause_token, "{\"decision\":\"proceed\"}", 20, 1_030, narrative_handler,
-        )
-        assert double_res is .None
-
-        let hist = stategraph.history<NarrativeTurnState>(rid)?
-        assert hist.len() == (final_rev + 1).to_u64()
-
-        let fork_ck = stategraph.fork_from<NarrativeTurnState>(rid, pause_rev, fid, .None, "suggest_path", 1_040)?
-        assert fork_ck.parent_run_id == rid && fork_ck.parent_revision == pause_rev
-        let fork_res = stategraph.continue_run<NarrativeTurnState>(g, fid, 20, 1_050, narrative_handler)?
-        let .Completed { state: fk_state, .. } = fork_res else {
-            assert false
-            return
-        }
-        assert fk_state.attempts == 1 && fk_state.suggested_path == "deck:cuidado-direto"
-
-        let orig = stategraph.snapshot_at<NarrativeTurnState>(rid, final_rev)?
-        assert orig.state.attempts == 2 && orig.state.suggested_path == "deck:reautoria"
     }
 }
 
-test "pkg/stategraph max_steps cycle guard" {
-    provide { std.sys.Host, stategraph.SqliteStore("/tmp/stategraph-pkg-guard.db") } {
-        let loop_g = stategraph.StateGraph.new("guard")
-        loop_g.add_node("a", "A", ["refine", "stop"])
-        loop_g.add_edge(stategraph.START, "a")
-        loop_g.add_branch("a", "refine", "a")
-        loop_g.add_branch("a", "stop", stategraph.END)
-        let lg = loop_g.compile()?
-        let mid = NarrativeTurnState { speech: "", mirror: "", risk_level: "", attempts: 0, confirmed: false, suggested_path: "" }
-        let lid = "pkg-loop-${std.sys.Clock.now()}"
-        let kind = try {
-            let _ = stategraph.start<NarrativeTurnState>(lg, lid, mid, 4, 2_000, always_loop_handler)?
-            "ok"
-        } catch {
-            stategraph.GraphError { kind, .. } => if kind is .MaxStepsExceeded { "max_steps" } else { "other" }
+test "pkg/stategraph runtime unknown branch and max_steps cycle guard" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Empty } {
+        let dir = std.r#test.TempDir.with_prefix("stategraph-pkg-guard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "guard.db")?
+        provide { stategraph.SqliteStore(db_path) } {
+            let loop_g = stategraph.StateGraph.new("guard")
+            loop_g.add_node("a", "A", ["refine", "stop"])
+            loop_g.add_edge(stategraph.START, "a")
+            loop_g.add_branch("a", "refine", "a")
+            loop_g.add_branch("a", "stop", stategraph.END)
+            let lg = loop_g.compile()?
+            let mid = NarrativeTurnState { speech: "", mirror: "", risk_level: "", attempts: 0, confirmed: false, suggested_path: "" }
+
+            let max_kind = try {
+                let _ = stategraph.start<NarrativeTurnState>(lg, "pkg-loop-max", mid.clone(), 4, 2_000, always_loop_handler)?
+                "ok"
+            } catch {
+                stategraph.GraphError { kind, .. } => if kind is .MaxStepsExceeded { "max_steps" } else { "other" }
+            }
+            assert max_kind == "max_steps"
+
+            let branch_kind = try {
+                let _ = stategraph.start<NarrativeTurnState>(lg, "pkg-loop-branch", mid, 4, 2_010, unknown_branch_handler)?
+                "ok"
+            } catch {
+                stategraph.GraphError { kind, .. } => if kind is .UnknownBranch { "unknown_branch" } else { "other" }
+            }
+            assert branch_kind == "unknown_branch"
         }
-        assert kind == "max_steps"
     }
 }
+

@@ -169,7 +169,8 @@ priv fn mt_test_attribution_tool_model_and_quota_enforce() needs { http.App, sql
         actor: "test",
     }, 1000)?
     assert tool_reg is .Ok(_)
-    let _card = dagblood.authority.create_card("tool:invoke:mt-fetch", "", "test", 1000)?
+    let card_res = dagblood.authority.create_card("tool(test) @ * : invoke : mt-fetch", "", "test", 1000)?
+    assert card_res is .Ok(_)
     let t_res = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
         name: "mt-fetch",
         version: "1.0.0",

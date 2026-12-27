@@ -41,11 +41,11 @@ priv fn w2b_poll_task(worker_id: str, task_name: str) -> (i64, i64, str, str, st
 }
 
 test "wave2b_time_travel_fork_and_ab_branching" {
-    let data_dir = "/tmp/dagblood-wave2b-fork-test"
     provide {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.SystemFs,
+        std.sys.SystemEnv,
         std.sys.Dns.Live,
         std.sys.Net.Live,
         std.sys.Poll.Live,
@@ -56,6 +56,10 @@ test "wave2b_time_travel_fork_and_ab_branching" {
         Wave2bLoopbackCfg,
         dagblood.api.DagBloodApp,
     } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-wave2b-fork")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = std.r#test.TempDir.join(tmp, "data")?
+        std.sys.Fs.make_dir_all(data_dir)?
         dagblood.store.migrate()?
         dagblood.store.app_setting_put("dagblood_data_dir", data_dir)?
 
@@ -90,9 +94,7 @@ test "wave2b_time_travel_fork_and_ab_branching" {
             result_json: "{\"draft\":\"hello-v1\"}",
         }, dagblood.store.now_ms())?
         assert eff_a is .Ok(_)
-        assert http.call(.Post, "/v1/tasks/${parent_id}.a/resolve", "", "{\"queue_id\":$qa,\"claim_epoch\":$ea,\"dispatch_nonce\":\"$na\",\"action\":\"complete\",\"output\":{\"a\":1}}").status == 200
-
-        // Write & snapshot workspace file backed by a content-addressed blob.
+        // Write & snapshot workspace file backed by a content-addressed blob before completing step a (rev 1).
         let ws_write = dagblood.workspace.write_workspace_file(data_dir, parent_id, "notes/plan.txt", std.bytes.of_str("plan-bytes-v1"), "a", -1, dagblood.store.now_ms())?
         assert ws_write is .Ok(_)
         let snap_res = dagblood.workspace.snapshot_run_workspace(data_dir, parent_id, "a", dagblood.store.now_ms())?
@@ -100,6 +102,7 @@ test "wave2b_time_travel_fork_and_ab_branching" {
         let blobs_before = dagblood.store.count_table("blobs")?
         let src_hash = sql"SELECT blob_hash FROM workspace_files WHERE run_id = $parent_id AND rel_path = ${"notes/plan.txt"}".scalar<str>()?
         assert !src_hash.is_empty()
+        assert http.call(.Post, "/v1/tasks/${parent_id}.a/resolve", "", "{\"queue_id\":$qa,\"claim_epoch\":$ea,\"dispatch_nonce\":\"$na\",\"action\":\"complete\",\"output\":{\"a\":1}}").status == 200
 
         // Complete parent step b so parent is completed.
         let (qb, eb, nb, _rb, _sb) = w2b_poll_task("w1", "ab.b")?
@@ -175,11 +178,11 @@ test "wave2b_time_travel_fork_and_ab_branching" {
 }
 
 test "wave2b_revert_migrate_policy_and_authority_simulate" {
-    let data_dir = "/tmp/dagblood-wave2b-revert-test"
     provide {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.SystemFs,
+        std.sys.SystemEnv,
         std.sys.Dns.Live,
         std.sys.Net.Live,
         std.sys.Poll.Live,
@@ -190,6 +193,10 @@ test "wave2b_revert_migrate_policy_and_authority_simulate" {
         Wave2bLoopbackCfg,
         dagblood.api.DagBloodApp,
     } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-wave2b-revert")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = std.r#test.TempDir.join(tmp, "data")?
+        std.sys.Fs.make_dir_all(data_dir)?
         dagblood.store.migrate()?
         dagblood.store.app_setting_put("dagblood_data_dir", data_dir)?
 
@@ -324,11 +331,11 @@ test "wave2b_revert_migrate_policy_and_authority_simulate" {
 }
 
 test "wave2b_tools_replay_quota_templating_effects_metering_and_mcp" {
-    let data_dir = "/tmp/dagblood-wave2b-gc-test"
     provide {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.SystemFs,
+        std.sys.SystemEnv,
         std.sys.Dns.Live,
         std.sys.Net.Live,
         std.sys.Poll.Live,
@@ -339,6 +346,10 @@ test "wave2b_tools_replay_quota_templating_effects_metering_and_mcp" {
         Wave2bLoopbackCfg,
         dagblood.api.DagBloodApp,
     } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-wave2b-gc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = std.r#test.TempDir.join(tmp, "data")?
+        std.sys.Fs.make_dir_all(data_dir)?
         dagblood.store.migrate()?
 
         // 1. quota_calls: 1 deterministic replay succeeds without double-charging usage_ledger.
@@ -444,11 +455,20 @@ test "wave2b_tools_replay_quota_templating_effects_metering_and_mcp" {
         let h2 = dagblood.catalog.catalog_hash()?
         assert h1.len() == 64 && h1 == h2
 
-        // 7. MCP runs.list filters in SQL before LIMIT.
+        // 7. MCP runs.list filters in SQL before LIMIT (exact count & exclusion).
         let r_list = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"runs.list\",\"arguments\":{\"workflow\":\"q1wf\",\"status\":\"running\",\"limit\":1}}}")
         assert r_list.status == 200
         let list_body = w2b_body_str(r_list)
-        assert list_body.contains(qrun)
+        let list_env = dagblood.json.parse(list_body)?
+        let res_obj = list_env.get("result") ?? .Null
+        let .Some(.Arr(content_arr)) = res_obj.get("content") else { assert false; return }
+        assert content_arr.len() == 1
+        let items_json = dagblood.json.parse(content_arr[0].str_or("text", "[]"))?
+        let .Arr(items) = items_json else { assert false; return }
+        assert items.len() == 1
+        assert items[0].str_or("id", "") == qrun
+        assert !list_body.contains(mrun)
+        assert !list_body.contains(brun)
 
         // 8. Wave 1 reviewer follow-ups: effective_data_dir fallback + blob GC grace window.
         assert dagblood.snapshots.effective_data_dir("")? == "/tmp/dagblood-mem-data"
