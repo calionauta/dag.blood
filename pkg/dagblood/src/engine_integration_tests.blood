@@ -288,9 +288,11 @@ test "wave2a_engine_integrations_planner_map_saga_controlplane_paused" {
         let m3 = dagblood.engine.start_http_trigger("POST", "/w2a-idem", "", "{}", "w2a-inflight", now + 2)?
         assert m3 is .NotFound
         assert sql"SELECT count(*) FROM runs WHERE workflow_name = ${"w2a_echo"}".scalar<i64>()? == before_runs
-        assert sql"SELECT count(*) FROM trigger_history WHERE trigger_id = ${"w2a_ht"} AND payload_json LIKE ${"%$canary%"}".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM events WHERE step_id = ${"w2a_ht"} AND event_type = ${"trigger.fired"}".scalar<i64>()? >= 1
+        assert sql"SELECT count(*) FROM events WHERE step_id = ${"w2a_ht"} AND event_type IN (${"trigger.fired"}, ${"trigger.failed"}) AND payload_json LIKE ${"%$canary%"}".scalar<i64>()? == 0
         let _ = dagblood.engine.publish_subject_event("w2a.audit", "{\"secret\":\"$canary\"}", now)?
-        assert sql"SELECT count(*) FROM subject_events WHERE payload_json LIKE ${"%$canary%"}".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM events WHERE step_id = ${"w2a.audit"} AND event_type = ${"subject.published"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE step_id = ${"w2a.audit"} AND event_type = ${"subject.published"} AND payload_json LIKE ${"%$canary%"}".scalar<i64>()? == 0
 
         // 3. Worker SDK v2 default protocol_version + poll_once_checked + typed TaskContext helpers
         let sdk_wf = "{\"name\":\"w2a_sdk\",\"steps\":[{\"id\":\"s\",\"task\":\"sdk.v2\"}]}"
@@ -310,5 +312,31 @@ test "wave2a_engine_integrations_planner_map_saga_controlplane_paused" {
         assert dagblood.worker.poll_once_checked(wcfg, now + 50)? is .Ok(true)
         assert sql"SELECT output_json FROM step_states WHERE run_id = ${wrun2.id} AND step_id = ${"s"}".scalar<str>()?.contains("\"ver\":\"v2\"")
         assert sql"SELECT protocol_version FROM workers WHERE worker_id = ${"wv2-1"}".scalar<str>()? == "v2"
+    }
+}
+
+test "agent_inputs payload is consumed and delivered when agent_loop resumes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
+        dagblood.store.migrate()?
+        let now = 20_000i64
+        let wf = "{\"name\":\"agent_inp_wf\",\"steps\":[{\"id\":\"loop\",\"task\":\"agent.chat\",\"type\":\"agent_loop\",\"config\":{\"max_iterations\":4}}]}"
+        assert dagblood.engine.register_workflow(wf, "test", now)? is .Ok(_)
+        let .Ok(run) = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+            workflow_name: "agent_inp_wf",
+            input_json: "{\"prompt\":\"initial\"}",
+        }, now)? else { assert false; return }
+
+        let .Some(t0) = dagblood.store.claim_next_task("aw1", ["agent.chat"], [], 5_000, now + 5)? else { assert false; return }
+        assert t0.payload_json.contains("\"initial\"")
+        assert dagblood.engine.continue_agent_loop(run.id, "loop", t0.dispatch_nonce, "{\"asked\":true}", .Some("ckpt-1"), 0, 0, true, now + 10, t0.claim_epoch)? is .Ok(())
+
+        // Queue user input; must mark agent_inputs consumed and deliver payload to next task claim.
+        assert dagblood.engine.send_agent_input(run.id, "loop", "{\"reply\":\"approved-by-user\"}", now + 20)? is .Ok(())
+        assert sql"SELECT count(*) FROM agent_inputs WHERE run_id = ${run.id} AND step_id = ${"loop"} AND consumed_at_ms > 0".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE run_id = ${run.id} AND step_id = ${"loop"} AND event_type = ${"agent.input_consumed"}".scalar<i64>()? == 1
+
+        let .Some(t1) = dagblood.store.claim_next_task("aw1", ["agent.chat"], [], 5_000, now + 25)? else { assert false; return }
+        assert t1.payload_json.contains("\"approved-by-user\"")
+        assert dagblood.engine.complete_step(run.id, "loop", t1.dispatch_nonce, "{\"done\":true}", now + 30, t1.claim_epoch)? is .Ok(())
     }
 }

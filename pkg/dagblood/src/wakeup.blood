@@ -1,0 +1,35 @@
+namespace dagblood.wakeup
+
+/// Minimum adaptive backoff sleep interval (milliseconds).
+pub const BACKOFF_MIN_MS: i64 = 10
+/// Maximum adaptive backoff sleep interval (milliseconds).
+pub const BACKOFF_MAX_MS: i64 = 150
+
+/// Compute the next adaptive exponential backoff delay: 10 -> 20 -> 40 -> 80 -> 150 ms.
+pub fn next_backoff_ms(cur_ms: i64) -> i64 {
+    if cur_ms <= 0 {
+        return BACKOFF_MIN_MS
+    }
+    let doubled = if cur_ms >= BACKOFF_MAX_MS { BACKOFF_MAX_MS } else { cur_ms * 2 }
+    if doubled > BACKOFF_MAX_MS {
+        BACKOFF_MAX_MS
+    } else if doubled < BACKOFF_MIN_MS {
+        BACKOFF_MIN_MS
+    } else {
+        doubled
+    }
+}
+
+/// Sleep for `min(cur_ms, remaining_ms)` milliseconds (no-op if either <= 0)
+/// and return the next exponential backoff interval.
+pub fn sleep_backoff_ms(cur_ms: i64, remaining_ms: i64) -> i64 needs { std.sys.Clock } {
+    if remaining_ms <= 0 {
+        return next_backoff_ms(cur_ms)
+    }
+    let base = if cur_ms <= 0 { BACKOFF_MIN_MS } else { cur_ms }
+    let step = if remaining_ms < base { remaining_ms } else { base }
+    if step > 0 {
+        std.time.sleep(std.time.millis(step))
+    }
+    next_backoff_ms(base)
+}

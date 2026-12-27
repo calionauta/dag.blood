@@ -1,0 +1,96 @@
+namespace dagblood_cli.tests
+
+test "cli fail-fast bind addr, flag parsing, formatting, doctor, and governance args" {
+    // 1. Fail-fast parse_bind_addr validation.
+    assert dagblood_cli.cli.parse_bind_addr("127.0.0.1:8080") is .Ok(_)
+    assert dagblood_cli.cli.parse_bind_addr("0.0.0.0:9090") is .Ok(_)
+    assert dagblood_cli.cli.parse_bind_addr("localhost:3000") is .Ok(_)
+    assert dagblood_cli.cli.parse_bind_addr("0.0.0.0:abc") is .Err(_)
+    assert dagblood_cli.cli.parse_bind_addr("127.0.0.1:99999") is .Err(_)
+    assert dagblood_cli.cli.parse_bind_addr("127.0.0.1:0") is .Err(_)
+    assert dagblood_cli.cli.parse_bind_addr("999.0.0.1:8080") is .Err(_)
+    assert dagblood_cli.cli.parse_bind_addr("not-an-ip:8080") is .Err(_)
+    assert dagblood_cli.cli.parse_bind_addr("127.0.0.1") is .Err(_)
+    assert dagblood_cli.cli.parse_bind_addr("") is .Err(_)
+
+    // 2. positional_args skips value flags.
+    let raw_args: Vec<str> = ["authority", "grant", "--parent", "c1", "--actor", "admin", "tool(*) @ * : invoke : demo"]
+    let pos = dagblood_cli.cli.positional_args(raw_args)
+    assert pos.len() == 3
+    assert pos[0] == "authority" && pos[1] == "grant" && pos[2] == "tool(*) @ * : invoke : demo"
+
+    // 3. Governance CLI positional argument parsing.
+    let p_mig = dagblood_cli.cli.positional_args(["--server", "http://127.0.0.1:8080", "run", "migrate", "run_1", "abc123"])
+    assert p_mig.len() == 4 && p_mig[0] == "run" && p_mig[1] == "migrate" && p_mig[2] == "run_1" && p_mig[3] == "abc123"
+    let p_pause = dagblood_cli.cli.positional_args(["run", "pause", "run_1"])
+    assert p_pause.len() == 3 && p_pause[0] == "run" && p_pause[1] == "pause" && p_pause[2] == "run_1"
+    let p_res = dagblood_cli.cli.positional_args(["run", "resume", "run_1"])
+    assert p_res.len() == 3 && p_res[0] == "run" && p_res[1] == "resume" && p_res[2] == "run_1"
+    let p_rev = dagblood_cli.cli.positional_args(["run", "revert", "run_1", "0"])
+    assert p_rev.len() == 4 && p_rev[0] == "run" && p_rev[1] == "revert" && p_rev[2] == "run_1" && p_rev[3] == "0"
+    let p_crash = dagblood_cli.cli.positional_args(["simulate-crash", "run_1", "2", "nonce_x"])
+    assert p_crash.len() == 4 && p_crash[0] == "simulate-crash" && p_crash[1] == "run_1" && p_crash[2] == "2" && p_crash[3] == "nonce_x"
+
+    // 4. --json vs human-readable output formatting.
+    let raw_status = "{\"status\":\"ok\",\"engine\":\"sqlite\"}"
+    assert dagblood_cli.cli.format_cli_output("status", "", 200, raw_status, true) == raw_status
+    assert dagblood_cli.cli.format_cli_output("status", "", 200, raw_status, false).contains("status: ok")
+
+    let raw_wfs = "[{\"name\":\"alpha\",\"version\":\"1.0\",\"def_hash\":\"abc\"}]"
+    assert dagblood_cli.cli.format_cli_output("workflow", "list", 200, raw_wfs, true) == raw_wfs
+    assert dagblood_cli.cli.format_cli_output("workflow", "list", 200, raw_wfs, false).contains("alpha@1.0")
+
+    // 5. dagblood doctor PASS and FAIL diagnostics.
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
+        let good_cfg = dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            env: "dev",
+            middleware: "[]",
+            mcp_servers_json: "[]",
+        }
+        assert dagblood_cli.cli.run_doctor(good_cfg, true, 38, "mode=memory")? == 0
+        let good_out = std.sys.Stdio.Capture.stdout_text()?
+        assert good_out.contains("doctor summary: PASS")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let bad_cfg = dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:abc",
+            db_path: ":memory:",
+            env: "",
+            middleware: "not-json",
+            mcp_servers_json: "{}",
+        }
+        assert dagblood_cli.cli.run_doctor(bad_cfg, false, 0, "corrupt db")? == 1
+        let bad_out = std.sys.Stdio.Capture.stdout_text()?
+        assert bad_out.contains("FAIL  bind_addr")
+        assert bad_out.contains("FAIL  auth")
+        assert bad_out.contains("WARN  DAGBLOOD_ENV")
+        assert bad_out.contains("FAIL  DAGBLOOD_MIDDLEWARE")
+        assert bad_out.contains("FAIL  DAGBLOOD_MCP_SERVERS")
+        assert bad_out.contains("FAIL  sqlite_schema")
+        assert bad_out.contains("doctor summary: FAIL")
+    }
+}
+
+test "cli local tool invoke routes through dagblood.tools.invoke_tool" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.Memory(), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        dagblood.store.migrate()?
+        http.ClientStubCtrl.on_post("/greet", 200, "{\"hello\":\"grace\"}")
+        let reg = dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "cli.greeter",
+            version: "1.0.0",
+            transport_kind: "http",
+            commands_json: "{\"url\":\"http://mock.local/greet\",\"method\":\"POST\"}",
+            actor: "test",
+        }, 10_000)?
+        assert reg is .Ok(_)
+
+        let cli_args: Vec<str> = ["tool", "invoke", "cli.greeter", "--version=1.0.0", "{\"name\":\"grace\"}"]
+        let cli_pos = dagblood_cli.cli.positional_args(cli_args)
+        assert dagblood_cli.cli.run_tool_invoke(cli_args, cli_pos, "", 20_000)? == 0
+        assert http.ClientStubCtrl.request_count() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("grace")
+    }
+}

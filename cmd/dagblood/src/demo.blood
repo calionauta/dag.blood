@@ -1,4 +1,4 @@
-namespace dagblood.demo
+namespace dagblood_cli.demo
 
 /// Embedded worker layer demonstrating every dagblood step type in one zero-config run.
 layer DemoWorker: dagblood.worker.TaskHandler {

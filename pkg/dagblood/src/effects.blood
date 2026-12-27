@@ -29,13 +29,6 @@ pub struct RecordEffectResult {
     pub max_retries: i64,
 }
 
-/// Per-iteration retry budget snapshot for an effect key.
-pub struct RetryBudgetState {
-    pub allowed: bool,
-    pub retry_count: i64,
-    pub status: str,
-}
-
 priv fn to_lower_ascii(s: str) -> str {
     let raw = std.bytes.of_str(s)
     let buf: Vec<u8> = []
@@ -173,27 +166,6 @@ pub fn list_effects_for_run(run_id: str) -> Vec<dagblood.store.StepEffectRow> ne
 /// Emit an `"effect.replayed"` event for a previously recorded effect row.
 pub fn emit_replayed(row: dagblood.store.StepEffectRow, now_ms: i64) needs { sql.Db } fails { sql.Error } {
     emit_effect_event("effect.replayed", row, 0, "replay", now_ms)?
-}
-
-/// Check whether another attempt is allowed for `(run_id, step_id, iteration, effect_key)` within `max_retries`.
-pub fn retry_budget_state(
-    run_id: str,
-    step_id: str,
-    iteration: i64,
-    effect_key: str,
-    max_retries: i64 = DEFAULT_MAX_RETRIES,
-) -> RetryBudgetState needs { sql.Db } fails { sql.Error } {
-    let limit = effective_max_retries(max_retries)
-    match find_effect(run_id, step_id, iteration, effect_key, 0)? {
-        .None => RetryBudgetState { allowed: true, retry_count: 0, status: "" }
-        .Some(row) => {
-            if row.status == "transient_error" {
-                RetryBudgetState { allowed: row.retry_count < limit, retry_count: row.retry_count, status: row.status }
-            } else {
-                RetryBudgetState { allowed: false, retry_count: row.retry_count, status: row.status }
-            }
-        }
-    }
 }
 
 /// True when any effect recorded for `(run_id, step_id, iteration)` stopped with `permanent_error`.

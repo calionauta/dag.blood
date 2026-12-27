@@ -830,6 +830,9 @@ pub fn prune_terminal_run(
     } else {
         0
     }
+    let _ = sql"DELETE FROM task_queue WHERE run_id = $run_id AND status IN (${"completed"}, ${"cancelled"}, ${"failed"})".exec()?
+    let _ = sql"DELETE FROM timers WHERE run_id = $run_id AND fired = 1".exec()?
+    let _ = sql"DELETE FROM agent_inputs WHERE run_id = $run_id AND consumed_at_ms > 0".exec()?
     let total_after = add_pruned_events_total(pruned_ev)?
     let final_wm = sql"SELECT retained_min_seq FROM runs WHERE id = $run_id".scalar<i64>()?
     .Ok(PruneRunResult {

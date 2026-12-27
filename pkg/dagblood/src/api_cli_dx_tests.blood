@@ -288,73 +288,14 @@ test "wave3_auth_csp_worker_tokens_and_error_contracts" {
     }
 }
 
-test "wave3_cli_fail_fast_bind_doctor_and_governance_commands" {
-    // 1. Fail-fast parse_bind_addr validation.
-    assert dagblood.cli.parse_bind_addr("127.0.0.1:8080") is .Ok(_)
-    assert dagblood.cli.parse_bind_addr("0.0.0.0:9090") is .Ok(_)
-    assert dagblood.cli.parse_bind_addr("localhost:3000") is .Ok(_)
-    assert dagblood.cli.parse_bind_addr("0.0.0.0:abc") is .Err(_)
-    assert dagblood.cli.parse_bind_addr("127.0.0.1:99999") is .Err(_)
-    assert dagblood.cli.parse_bind_addr("127.0.0.1:0") is .Err(_)
-    assert dagblood.cli.parse_bind_addr("999.0.0.1:8080") is .Err(_)
-    assert dagblood.cli.parse_bind_addr("not-an-ip:8080") is .Err(_)
-    assert dagblood.cli.parse_bind_addr("127.0.0.1") is .Err(_)
-    assert dagblood.cli.parse_bind_addr("") is .Err(_)
-
-    // 2. Single-source-of-truth effective_auth_mode.
+test "wave3_auth_mode_and_http_echo_trigger" {
+    // Single-source-of-truth effective_auth_mode.
     assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:8080" }) == "loopback"
     assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: "pw" }) == "basic"
     assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", trust_forwarded_auth: true }) == "forward"
     assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080" }) == "disabled"
 
-    // 3. positional_args skips new Wave 3 value flags.
-    let raw_args: Vec<str> = ["authority", "grant", "--parent", "c1", "--actor", "admin", "tool(*) @ * : invoke : demo"]
-    let pos = dagblood.cli.positional_args(raw_args)
-    assert pos.len() == 3
-    assert pos[0] == "authority" && pos[1] == "grant" && pos[2] == "tool(*) @ * : invoke : demo"
-
-    // 4. --json vs human-readable output formatting.
-    let raw_status = "{\"status\":\"ok\",\"engine\":\"sqlite\"}"
-    assert dagblood.cli.format_cli_output("status", "", 200, raw_status, true) == raw_status
-    assert dagblood.cli.format_cli_output("status", "", 200, raw_status, false).contains("status: ok")
-
-    let raw_wfs = "[{\"name\":\"alpha\",\"version\":\"1.0\",\"def_hash\":\"abc\"}]"
-    assert dagblood.cli.format_cli_output("workflow", "list", 200, raw_wfs, true) == raw_wfs
-    assert dagblood.cli.format_cli_output("workflow", "list", 200, raw_wfs, false).contains("alpha@1.0")
-
-    // 5. dagblood doctor PASS and FAIL diagnostics.
-    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
-        let good_cfg = dagblood.console.ConsoleConfig {
-            bind_addr: "127.0.0.1:8080",
-            db_path: ":memory:",
-            env: "dev",
-            middleware: "[]",
-            mcp_servers_json: "[]",
-        }
-        assert dagblood.cli.run_doctor(good_cfg, true, 40, "mode=memory")? == 0
-        let good_out = std.sys.Stdio.Capture.stdout_text()?
-        assert good_out.contains("doctor summary: PASS")
-
-        std.sys.Stdio.Capture.clear_stdout()
-        let bad_cfg = dagblood.console.ConsoleConfig {
-            bind_addr: "0.0.0.0:abc",
-            db_path: ":memory:",
-            env: "",
-            middleware: "not-json",
-            mcp_servers_json: "{}",
-        }
-        assert dagblood.cli.run_doctor(bad_cfg, false, 0, "corrupt db")? == 1
-        let bad_out = std.sys.Stdio.Capture.stdout_text()?
-        assert bad_out.contains("FAIL  bind_addr")
-        assert bad_out.contains("FAIL  auth")
-        assert bad_out.contains("WARN  DAGBLOOD_ENV")
-        assert bad_out.contains("FAIL  DAGBLOOD_MIDDLEWARE")
-        assert bad_out.contains("FAIL  DAGBLOOD_MCP_SERVERS")
-        assert bad_out.contains("FAIL  sqlite_schema")
-        assert bad_out.contains("doctor summary: FAIL")
-    }
-
-    // 6. Adaptive-backoff synchronous HTTP trigger `/api/*path` still completes cleanly.
+    // Adaptive-backoff synchronous HTTP trigger `/api/*path` still completes cleanly.
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let echo_wf = "{\"name\":\"w3echo\",\"version\":\"1.0\",\"triggers\":[{\"id\":\"w3echo-t\",\"kind\":\"http\",\"config\":{\"method\":\"POST\",\"path\":\"w3-echo\",\"timeout\":\"5s\"}}],\"steps\":[{\"id\":\"resp\",\"type\":\"respond\",\"config\":{\"status\":200,\"content_type\":\"application/json\",\"body_from\":\"body\"}}]}"

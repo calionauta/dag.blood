@@ -726,7 +726,16 @@ pub fn redispatch_agent_loop(run_id: str, step_id: str, now_ms: i64) needs { sql
     let st = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_id = $step_id".query_one<dagblood.store.StepStateRow>()?
     let .Some(wf) = load_pinned_workflow(run.def_hash)? else { return }
     let .Some(sdef) = step_def_for_run(wf, st) else { return }
-    enqueue_task_step(run, sdef, st.attempt, st.iteration, st.checkpoint_data, st.input_json, now_ms)?
+    let inp_opt = sql"SELECT id, run_id, step_id, payload_json, consumed_at_ms, created_at_ms FROM agent_inputs WHERE run_id = $run_id AND step_id = $step_id AND consumed_at_ms = 0 ORDER BY id ASC LIMIT 1".query_opt<dagblood.store.AgentInputRow>()?
+    let effective_input = match inp_opt {
+        .Some(inp) => {
+            let _ = sql"UPDATE agent_inputs SET consumed_at_ms = $now_ms WHERE id = ${inp.id}".exec()?
+            dagblood.store.append_event(run_id, step_id, "agent.input_consumed", st.attempt, st.iteration, inp.payload_json, now_ms)?
+            inp.payload_json
+        }
+        .None => st.input_json,
+    }
+    enqueue_task_step(run, sdef, st.attempt, st.iteration, st.checkpoint_data, effective_input, now_ms)?
 }
 
 priv fn make_sg_cursor_json(graph_name: str, node_id: str, steps_taken: i64, state_json: str) -> str {

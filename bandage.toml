@@ -1,4 +1,21 @@
-entry = ["dagblood.*", "stategraph.*"]
+entry = [
+    "dagblood_cli.main",
+    "stategraph.*",
+    "dagblood.dag.WorkflowBuilder",
+    "dagblood.dag.WorkflowBuilder.*",
+    "dagblood.dag.canonical_def_hash",
+    "dagblood.worker.TaskContext.*",
+    "dagblood.api.DagBloodApp",
+    "dagblood.console.seed_app_settings_from_config",
+    "dagblood.engine.authorize_run_operation",
+    "dagblood.sg_bridge.trace_run_revision_chain",
+    "dagblood.snapshots.save_multipart_checkpoint",
+    "dagblood.snapshots.get_run_snapshot",
+    "dagblood.snapshots.restore_run_from_snapshot",
+    "dagblood.store.RedactionIndex.generation",
+    "dagblood.store.save_step_checkpoint",
+    "dagblood.datastar.SseWriter.*",
+]
 
 [complexity]
 max = 25

@@ -171,7 +171,10 @@ priv fn record_trigger_history(
     now_ms: i64,
 ) needs { sql.Db } fails { sql.Error } {
     let safe_payload = dagblood.store.redact_text(payload_json)?
-    let _ = sql"INSERT INTO trigger_history (trigger_id, run_id, status, payload_json, fired_at_ms) VALUES ($trigger_id, $run_id, $status, $safe_payload, $now_ms)".exec()?
+    let ev_type = if status == "failed" { "trigger.failed" } else { "trigger.fired" }
+    let payload_val = if safe_payload.trim().is_empty() { "{}" } else { dagblood.futures.safe_raw_json(safe_payload) }
+    let ev_payload = "{\"trigger_id\":${dagblood.json.quote(trigger_id)},\"status\":${dagblood.json.quote(status)},\"payload\":$payload_val}"
+    dagblood.store.append_event(run_id, trigger_id, ev_type, 0, 0, ev_payload, now_ms)?
 }
 
 priv fn record_trigger_failure(
@@ -268,7 +271,7 @@ pub fn publish_subject_event(
     }
     let body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
     let safe_body = dagblood.store.redact_text(body)?
-    let _ = sql"INSERT INTO subject_events (subject, payload_json, created_at_ms) VALUES ($subject, $safe_body, $now_ms)".exec()?
+    dagblood.store.append_event("", subject, "subject.published", 0, 0, safe_body, now_ms)?
     let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"subject"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
     let started: Vec<str> = []
     for trg in triggers {

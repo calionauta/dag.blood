@@ -68,9 +68,10 @@ priv fn assert_placeholders_and_fail_closed() needs { sql.Db, std.sys.Random } f
     assert dagblood.authority.resolve_grant(g.dup(), dagblood.authority.PlaceholderBindings { agent: "", workflow: "billing", env: "staging" }) is .Err(_)
     assert dagblood.authority.resolve_grant(g.dup(), dagblood.authority.PlaceholderBindings { agent: "w1", workflow: "", env: "staging" }) is .Err(_)
 
-    // seed_app_settings() with unset/empty DAGBLOOD_ENV stores "" so ?env fails closed
+    // seed_app_settings_from_config with unset/empty DAGBLOOD_ENV stores "" so ?env fails closed
     provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
-        dagblood.seed_app_settings()?
+        let env0 = (std.sys.Env.var("DAGBLOOD_ENV") ?? "").trim().clone()
+        dagblood.console.seed_app_settings_from_config(dagblood.console.ConsoleConfig { env: env0 })?
         assert dagblood.store.app_setting_get("env", "fallback")? == ""
         let env_card = dagblood.authority.create_card("network(ops) @ ?agent : http.get : https://?env.example.com/*", "", "op", 1_000)?
         assert env_card is .Ok(_)
@@ -84,7 +85,8 @@ priv fn assert_placeholders_and_fail_closed() needs { sql.Db, std.sys.Random } f
         assert !deny_unset.allowed
 
         std.sim.EnvCtrl.set("DAGBLOOD_ENV", "")
-        dagblood.seed_app_settings()?
+        let env1 = (std.sys.Env.var("DAGBLOOD_ENV") ?? "").trim().clone()
+        dagblood.console.seed_app_settings_from_config(dagblood.console.ConsoleConfig { env: env1 })?
         assert dagblood.store.app_setting_get("env", "fallback")? == ""
         let deny_empty = dagblood.authority.authorize(dagblood.authority.AuthRequest {
             actor: "w1",
@@ -96,7 +98,8 @@ priv fn assert_placeholders_and_fail_closed() needs { sql.Db, std.sys.Random } f
         assert !deny_empty.allowed
 
         std.sim.EnvCtrl.set("DAGBLOOD_ENV", "staging")
-        dagblood.seed_app_settings()?
+        let env2 = (std.sys.Env.var("DAGBLOOD_ENV") ?? "").trim().clone()
+        dagblood.console.seed_app_settings_from_config(dagblood.console.ConsoleConfig { env: env2 })?
         assert dagblood.store.app_setting_get("env", "")? == "staging"
         let allow_set = dagblood.authority.authorize(dagblood.authority.AuthRequest {
             actor: "w1",

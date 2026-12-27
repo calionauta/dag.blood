@@ -452,31 +452,12 @@ pub fn JsonVal.as_str(v: JsonVal) -> Option<str> {
     }
 }
 
-pub fn JsonVal.as_i64(v: JsonVal) -> Option<i64> {
-    match v {
-        .Int(n) => .Some(n)
-        .Num(f) => .Some(f.to_i64())
-        _ => .None
-    }
-}
-
 pub fn JsonVal.as_f64(v: JsonVal) -> Option<f64> {
     match v {
         .Num(f) => .Some(f)
         .Int(n) => .Some(n.to_f64())
         _ => .None
     }
-}
-
-pub fn JsonVal.as_bool(v: JsonVal) -> Option<bool> {
-    match v {
-        .Bool(b) => .Some(b)
-        _ => .None
-    }
-}
-
-pub fn JsonVal.is_null(v: JsonVal) -> bool {
-    v is .Null
 }
 
 /// Traverse a `JsonVal` using a dotted path like `a.b.0.name`.

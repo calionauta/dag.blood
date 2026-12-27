@@ -1,4 +1,8 @@
 Workspace {
-    members: [".", "pkg/stategraph"]
+    members: ["pkg/dagblood", "pkg/stategraph", "cmd/dagblood"]
     toolchain: "0.0.24"
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

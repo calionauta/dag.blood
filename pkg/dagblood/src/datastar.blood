@@ -21,10 +21,6 @@ pub fn SseWriter.retry_ms(mut w: SseWriter, ms: i64) {
     w.inner.retry_ms(ms)
 }
 
-pub fn SseWriter.patch_elements(mut w: SseWriter, html_str: str, opts: datastar.PatchElementsOptions) {
-    w.inner.patch_elements(html_str, opts)
-}
-
 pub fn SseWriter.patch_elements_outer(mut w: SseWriter, html_str: str) {
     w.inner.patch_elements_outer(html_str)
 }
@@ -49,14 +45,6 @@ pub fn SseWriter.execute_script(mut w: SseWriter, script: str, opts: datastar.Ex
 
 pub fn SseWriter.finish(move w: SseWriter) -> str {
     w.inner.finish()
-}
-
-pub fn SseWriter.into_response(move w: SseWriter) -> http.Response {
-    let body = w.inner.finish()
-    http.Response.text(200, move body)
-        .with_content_type(datastar.SSE_CONTENT_TYPE)
-        .with_header("Cache-Control", datastar.CACHE_CONTROL_NO_CACHE)
-        .with_header("X-Accel-Buffering", datastar.X_ACCEL_BUFFERING_NO)
 }
 
 /// Returns true when the incoming request carries `Datastar-Request: true`.

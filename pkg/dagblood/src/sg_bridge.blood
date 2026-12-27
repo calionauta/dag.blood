@@ -484,24 +484,6 @@ pub fn inspect_run_lineage(run_id: str) -> Option<stategraph.RunLineage> needs {
     }
 }
 
-/// Validate a target revision boundary via `stategraph.validate_boundary`.
-pub fn validate_run_boundary(
-    run_id: str,
-    target_revision: i64,
-    policy: stategraph.BoundaryPolicy,
-) -> Result<stategraph.BoundaryCheck, stategraph.GraphError> needs { sql.Db } fails { sql.Error } {
-    let handle = hydrate_sg_state(run_id)?
-    defer release_sg_handle(move handle)
-    provide { SnapshotStateGraphStore(handle) } {
-        try {
-            let chk = stategraph.validate_boundary(run_id, target_revision, policy)?
-            Result.Ok(chk)
-        } catch {
-            e => Result.Err(e)
-        }
-    }
-}
-
 /// Trace the causal revision chain via `stategraph.trace_revision_chain`.
 pub fn trace_run_revision_chain(
     run_id: str,

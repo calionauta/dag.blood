@@ -4,7 +4,20 @@
 
 `Blood 0.0.24` · `Single Native Binary (~14 MB)` · `Pure-Blood SQLite (WAL)` · `Zero External Brokers` · `11 Step Types` · `6 Trigger Kinds` · `18-View Mission Control` · `MCP + OpenAPI 3.1 + Prometheus`
 
-[Dashboard](#mission-control-dashboard) · [Why dag.blood](#why-dagblood) · [Architecture](#architecture--tech-stack) · [Capabilities](#capabilities-at-a-glance) · [Quickstart](#quickstart) · [Embedding](#embedding-in-blood-applications) · [For LLM Agents](#for-llm-agents) · [Technical Reference](#environment-variables) · [Origins](#origins--inspirations)
+## Table of Contents
+
+- **[Mission Control Dashboard](#mission-control-dashboard)**
+- **[Why dag.blood](#why-dagblood)** — [SQLite ACID Orchestration](#single-file-acid-orchestration-on-sqlite) · [Standalone or Embedded](#standalone-server-or-embedded-in-your-blood-binary) · [AI Agent Governance](#built-in-ai-agent-governance)
+- **[Architecture & Tech Stack](#architecture--tech-stack)**
+- **[Capabilities at a Glance](#capabilities-at-a-glance)** — [11 Step Types](#11-step-types) · [6 Trigger Kinds](#6-trigger-kinds) · [Core Engine](#core-engine--reliability-guarantees) · [18-View Console](#mission-control-console-18-views)
+- **[Quickstart](#quickstart)** — [Build & Run](#build--run) · [CLI Cheatsheet](#cli-cheatsheet) · [`WorkflowBuilder` DSL](#fluent-workflowbuilder-dsl-blood)
+- **[Embedding in Blood Applications](#embedding-in-blood-applications)** — [Standalone `pkg/stategraph`](#1-standalone-cyclic-stategraph-pkgstategraph--ready-via-git) · [Full `pkg/dagblood` Engine](#2-full-dagblood-engine-pkgdagblood--ready-via-git)
+- **[For LLM Agents](#for-llm-agents)** — [Runtime Discovery Order](#recommended-runtime-discovery-order) · [Repository Map](#repository-map) · [HTTP Status & Error Contract](#http-status--error-contract)
+- **Technical & Governance Reference**
+  - [Environment Variables](#environment-variables) · [Worker Protocol v2 & Claim Fence](#worker-protocol-v2-and-claim-fence) · [Authority Kernel](#authority-kernel) · [Opaque Secrets](#opaque-secrets) · [Tool Registry](#tool-registry)
+  - [Policy Middleware & Shared Metering](#policy-middleware--shared-metering) · [Effect Journal](#effect-journal) · [Durable Streams](#durable-streams) · [Snapshots, Blobs & Retention](#snapshots-content-addressed-blobs--retention) · [Per-Run Workspace & Artifacts](#per-run-workspace--artifacts)
+  - [Run Governance](#run-governance) · [Metering & Quotas](#metering--quotas) · [Discovery Catalog & MCP Adapters](#discovery-catalog--mcp-adapters) · [Durable Futures](#durable-futures) · [Prometheus Metrics](#prometheus-governance-metrics) · [Honest Limits](#honest-limits)
+- **[Origins & Inspirations](#origins--inspirations)**
 
 ---
 
@@ -35,17 +48,17 @@ Highlights: compact 4-group 18-link sidebar (collapsible mobile drawer), `⌘K` 
 
 ### Single-File ACID Orchestration on SQLite
 
-Instead of coordinating separate message brokers, key-value stores, schedulers, and audit databases, `dag.blood` stores **every workflow, queue, governance, and observability primitive in one pure-Blood SQLite database (40 tables)**:
+Instead of coordinating separate message brokers, key-value stores, schedulers, and audit databases, `dag.blood` stores **every workflow, queue, governance, and observability primitive in one pure-Blood SQLite database (38 tables)**:
 
 - **Zero split-brain**: Claiming a task, rotating its `claim_epoch` / `dispatch_nonce` write fence, enforcing concurrency/rate limits, and appending to the unified `events` log happen in **one ACID transaction** (`sql.Db.begin(.Immediate)` / savepoint-safe `sql.InTx`).
-- **Tuned for concurrent durability**: WAL mode, `busy_timeout = 5000`, `synchronous = NORMAL`, `temp_store = MEMORY`, and 10 idempotent hot-path indexes.
+- **Tuned for concurrent durability**: WAL mode, `busy_timeout = 5000`, `synchronous = NORMAL`, `temp_store = MEMORY`, and 20 idempotent hot-path indexes.
 - **Trivial operations & backup**: One `0600` database file (plus optional `0600` local blob/workspace directory). Zero broker clusters to provision, monitor, or upgrade.
 - **Deterministic tests**: The exact same engine, schema, and governance kernel run over `:memory:` SQLite with zero mocks.
 
 ### Standalone Server or Embedded in Your Blood Binary
 
 - **Standalone daemon**: Compile once and run `./dagblood serve` for the HTTP/REST API, MCP endpoint, timer/cron scheduler, host tool drainer, and Mission Control console in one process.
-- **In-process, zero external service**: Embed [`pkg/stategraph`](pkg/stategraph/) directly via `.Git` today (`deps: [bsqlite]`), or vendor/compose the full `dagblood` engine (`dagblood.store`, `dagblood.engine`, `dagblood.worker.TaskHandler`, `dagblood.api.DagBloodApp`) inside another Blood binary via a local workspace `.Path` dependency — no separate service required. See [Embedding in Blood Applications](#embedding-in-blood-applications) for compiler-verified setups.
+- **In-process, zero external service**: Embed [`pkg/stategraph`](pkg/stategraph/) (`deps: [bsqlite]`) or the full [`pkg/dagblood`](pkg/dagblood/) engine (`dagblood.store`, `dagblood.engine`, `dagblood.worker.TaskHandler`, `dagblood.api.DagBloodApp`) directly inside another Blood binary via `.Git` — no separate service required. See [Embedding in Blood Applications](#embedding-in-blood-applications) for compiler-verified setups.
 
 ### Built-In AI Agent Governance
 
@@ -81,7 +94,7 @@ flowchart LR
     end
 
     subgraph Storage["Local ACID Storage (0600)"]
-        DB[("SQLite WAL (40 tables)")]
+        DB[("SQLite WAL (38 tables)")]
         BLOBS["BLAKE3 Blobs & Per-Run Workspaces"]
     end
 
@@ -104,7 +117,7 @@ flowchart LR
 | Layer | Technology | Role |
 | --- | --- | --- |
 | Language & Runtime | **Blood `0.0.24`** | Ownership-checked native binary, structured concurrency, typed capability services |
-| Persistence | **`sql` + `sql.sqlite` / `bsqlite`** | Pure-Blood ACID SQLite (WAL, 40 tables, 10 hot-path indexes, savepoint-safe tx) |
+| Persistence | **`sql` + `sql.sqlite` / `bsqlite`** | Pure-Blood ACID SQLite (WAL, 38 tables, 20 hot-path indexes, savepoint-safe tx) |
 | HTTP & Core Libraries | **`http`, `schedule`, `graph`, `metrics`** | Built-in pure-Blood packages (routing, cron/tz, `DiGraph.toposort()`, Prometheus) |
 | Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.7.1`** | Zero-dep (`deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle |
 | Cyclic Graphs | **[`pkg/stategraph`](pkg/stategraph/)** | Standalone embeddable package (`deps: [bsqlite]`, zero HTTP/console/DAG deps) |
@@ -141,6 +154,8 @@ flowchart LR
 | `run_terminal` | Chains workflows on terminal status (`MAX_TRIGGER_DEPTH = 10` cycle guard) |
 | `event` | Reactive wildcard matching (`budget.*`, `quota.exceeded`, `policy.deny`, `run.$status`) with recursion guard |
 
+Trigger firings/failures and subject publishes emit redacted `trigger.fired`, `trigger.failed`, and `subject.published` rows directly into unified `events` (no separate history tables).
+
 ### Core Engine & Reliability Guarantees
 
 - **15 DAG validation rules** enforced fail-fast via `dagblood.dag.validate` (including acyclicity via `graph.DiGraph.toposort()`, task/worker-group charsets, `skip_if`, retry bounds, `on_failure`/`compensate`, `state_graph` reachability, and typed step configs).
@@ -168,7 +183,7 @@ flowchart LR
 blood check
 blood test
 bandage --fail-on warn
-blood build dagblood.main -o ./dagblood
+blood build dagblood_cli.main -o ./dagblood
 
 # Run the zero-config in-memory showcase (all core step types + Saga + triggers)
 ./dagblood demo
@@ -272,9 +287,38 @@ provide { stategraph.SqliteStore("./state.db") } {
 }
 ```
 
-### 2. Full `dagblood` Engine In-Process (Same Binary)
+### 2. Full `dagblood` Engine (`pkg/dagblood`) — Ready via `.Git`
 
-You can run the full DAG engine, SQLite store, and embedded workers inside your own Blood binary — with **no HTTP server and no separate process** — by composing `dagblood.store`, `dagblood.engine`, and a custom `dagblood.worker.TaskHandler` layer (the same pattern used in [`src/demo.blood`](src/demo.blood)):
+You can run the full DAG engine, SQLite store, and embedded workers inside your own Blood binary — with **no HTTP server and no separate process** — by composing `dagblood.store`, `dagblood.engine`, and a custom `dagblood.worker.TaskHandler` layer (the same pattern used in [`cmd/dagblood/src/demo.blood`](cmd/dagblood/src/demo.blood)).
+
+Because `dag.blood` is structured as a 3-member monorepo (`pkg/dagblood`, `pkg/stategraph`, `cmd/dagblood`), Blood `0.0.24` resolves `pkg/stategraph` automatically as a workspace sibling at the exact same commit. Add `dagblood` (plus `sql` / `sql.sqlite`) and the 6 minimal transitive `grants` to your `package.blood` (or root `workspace.blood`):
+
+```blood
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    entry: "my_app.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "dagblood"
+            // Available on main / post-v0.3.0 tags (pkg/stategraph works from v0.3.0).
+            source: .Git { url: "https://github.com/calionauta/dag.blood.git", rev: "<commit-sha>", path: "pkg/dagblood" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["dagblood", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["dagblood", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["dagblood", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["dagblood", "schedule"], caps: [.Clock] }
+        Grant { via: ["dagblood", "stategraph"], caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+```
 
 ```blood
 layer AppWorker: dagblood.worker.TaskHandler {
@@ -283,23 +327,32 @@ layer AppWorker: dagblood.worker.TaskHandler {
     }
 }
 
-provide { sql.sqlite.Open("./app.db", sql.sqlite.OpenOptions { busy_ms: 5_000 }), AppWorker } {
-    dagblood.store.configure_connection_pragmas(false)
-    dagblood.store.migrate()?
-    let t0 = dagblood.store.now_ms()
-    let _ = dagblood.engine.register_workflow(wf_json, "app", t0)?
-    let .Ok(run) = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
-        workflow_name: "release-pipeline",
-        input_json: "{}",
-        actor: "app",
-    }, t0)? else { return 1u8 }
-    let _ = dagblood.worker.drain_all(dagblood.worker.WorkerConfig { worker_id: "inproc-w" }, 20, t0, 50)?
+try {
+    provide { sql.sqlite.Open("./app.db", sql.sqlite.OpenOptions { busy_ms: 5_000 }), AppWorker } {
+        dagblood.store.configure_connection_pragmas(false)
+        dagblood.store.migrate()?
+        let t0 = dagblood.store.now_ms()
+        let _ = dagblood.engine.register_workflow(wf_json, "app", t0)?
+        let run = match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+            workflow_name: "release-pipeline",
+            input_json: "{}",
+            actor: "app",
+        }, t0)? {
+            .Ok(r) => r
+            .Err(e) => {
+                std.sys.Stdio.eprintln("start err: ${e.message}")
+                return 1u8
+            }
+        }
+        let _ = dagblood.worker.drain_all(dagblood.worker.WorkerConfig { worker_id: "inproc-w" }, 20, t0, 50)?
+        std.sys.Stdio.write_out("completed run=${run.id}\n")?
+    }
+} catch {
+    _ => return 1u8
 }
 ```
 
-**Packaging note (Blood `0.0.24`)**:
-- **Local workspace `.Path` dep — verified working**: Include `dagblood` and `pkg/stategraph` in your workspace `members`, keep the `grants` (`http -> tls`, `http -> tls.io`) only in the root `workspace.blood` (Blood allows `grants` only at workspace root), and remove `grants` from the vendored `dagblood/package.blood`.
-- **Direct remote `.Git` dep on root `dag.blood` — not yet supported**: Blood's package loader currently refuses external packages that declare internal `.Path` dependencies (`external package dependencies must use locked names, not paths: stategraph in dagblood`). Use `pkg/stategraph` directly via `.Git`, or vendor `dag.blood` as a workspace `.Path` member for full in-process embedding.
+> **Note**: Both `pkg/stategraph` and `pkg/dagblood` also work as local workspace `.Path` members if you vendor the repository (`grants` live only in the root `workspace.blood`). No `stategraph` direct dependency is required when importing `pkg/dagblood` via `.Git`.
 
 ---
 
@@ -316,14 +369,14 @@ provide { sql.sqlite.Open("./app.db", sql.sqlite.OpenOptions { busy_ms: 5_000 })
 
 | Area | Files |
 | --- | --- |
-| Entrypoint & CLI | `main.blood`, `src/cli.blood`, `src/demo.blood` |
-| DAG model & validation | `src/dag.blood`, `src/dag_validate.blood`, `src/duration.blood`, `src/subject.blood` |
-| Execution engine & triggers | `src/engine.blood`, `src/engine_advance.blood`, `src/engine_timers.blood`, `src/trigger.blood`, `src/cron.blood`, `src/wakeup.blood` |
-| SQLite store & schema | `src/store.blood`, `src/store_schema.blood`, `src/errors.blood` |
-| Worker SDK v2 | `src/worker.blood` |
-| Governance & AI runtime | `src/authority.blood`, `src/secrets.blood`, `src/tools.blood`, `src/policy.blood`, `src/effects.blood`, `src/streams.blood`, `src/snapshots.blood`, `src/workspace.blood`, `src/governance.blood`, `src/sg_bridge.blood`, `src/metering.blood`, `src/catalog.blood`, `src/mcp.blood`, `src/futures.blood` |
-| HTTP API & OpenAPI | `src/api.blood`, `src/api_helpers.blood`, `src/api_runs.blood`, `src/api_gov.blood`, `src/api_workers.blood`, `src/openapi.blood`, `src/metrics_store.blood` |
-| Mission Control console | `src/console.blood`, `src/console_assets.blood`, `src/console_ds.blood`, `src/console_telemetry.blood`, `src/console_pages_{dash,run,gov,ops}.blood`, `src/datastar.blood` |
+| Entrypoint & CLI | `cmd/dagblood/main.blood`, `cmd/dagblood/src/cli.blood`, `cmd/dagblood/src/demo.blood` |
+| DAG model & validation | `pkg/dagblood/src/dag.blood`, `pkg/dagblood/src/dag_validate.blood`, `pkg/dagblood/src/duration.blood`, `pkg/dagblood/src/subject.blood` |
+| Execution engine & triggers | `pkg/dagblood/src/engine.blood`, `pkg/dagblood/src/engine_advance.blood`, `pkg/dagblood/src/engine_timers.blood`, `pkg/dagblood/src/trigger.blood`, `pkg/dagblood/src/cron.blood`, `pkg/dagblood/src/wakeup.blood` |
+| SQLite store & schema | `pkg/dagblood/src/store.blood`, `pkg/dagblood/src/store_schema.blood`, `pkg/dagblood/src/errors.blood` |
+| Worker SDK v2 | `pkg/dagblood/src/worker.blood` |
+| Governance & AI runtime | `pkg/dagblood/src/{authority,secrets,tools,policy,effects,streams,snapshots,workspace,governance,sg_bridge,metering,catalog,mcp,futures}.blood` |
+| HTTP API & OpenAPI | `pkg/dagblood/src/{api,api_helpers,api_runs,api_gov,api_workers,openapi,metrics_store}.blood` |
+| Mission Control console | `pkg/dagblood/src/{console,console_assets,console_ds,console_telemetry,console_pages_dash,console_pages_run,console_pages_gov,console_pages_ops,datastar}.blood` |
 | Standalone cyclic graphs | `pkg/stategraph/src/{stategraph,store,governance_helpers}.blood` |
 | Examples & verification | `examples/*.json`, `scripts/check-readme-surfaces.sh` |
 
@@ -364,14 +417,14 @@ provide { sql.sqlite.Open("./app.db", sql.sqlite.OpenOptions { busy_ms: 5_000 })
 | `DAGBLOOD_MIDDLEWARE` | `[]` | Env-level policy middleware JSON array (validated fail-fast before listen) |
 | `DAGBLOOD_MCP_SERVERS` | `[]` | Env-only HTTP MCP server import JSON array (validated fail-fast before listen) |
 
-**Configuration precedence**: `CLI flags` -> `DAGBLOOD_* env in root main.blood` -> `workflow declarations` -> `tool/step pins` -> `run overrides` (effective quotas/capabilities take the stricter intersection/minimum where applicable).
+**Configuration precedence**: `CLI flags` -> `DAGBLOOD_* env in cmd/dagblood/main.blood` -> `workflow declarations` -> `tool/step pins` -> `run overrides` (effective quotas/capabilities take the stricter intersection/minimum where applicable).
 
 ## Worker Protocol v2 and Claim Fence
 
 - **Version negotiation**: Workers send `protocol_version` on `POST /v1/workers/register` and `POST /v1/tasks/poll` (absent/empty = `v1`, `v2` explicit, unknown = `400`). v2-only routes reject absent/`v1` with a typed `4xx`.
 - **Persisted write fence**: Every task claim and expired-lease reclaim increments `claim_epoch` and rotates `dispatch_nonce` on both `task_queue` and `step_states`. All `POST /v1/tasks/{id}/*` writes must carry both values (heartbeat also carries `queue_id` + `worker_id`; logs include `line`). Missing, empty, malformed, or stale values return `409` with zero side effects (unfenced `v1` logs return `409`).
-- **Schema & auth**: `store_schema.migrate()` is idempotent and guarded (`PRAGMA table_info` / table checks, 10 hot-path indexes, no dropped rows). Worker routes remain open while zero active `worker_tokens` exist and enforce constant-time `Authorization: Bearer <token>` (`401`) once tokens exist. Console telemetry JSON/SSE strips `dispatch_nonce` and `approval_token`.
-- **SDK & aliases**: `src/worker.blood` defaults `WorkerConfig.protocol_version` to `"v2"`, adds `TaskContext.{heartbeat,record_effect,append_stream,report_usage}`, and exposes `poll_once_checked -> Result<bool, EngineError>` (keeping `poll_once` and `drain_all`). Unified aliases: `GET /v1/workflows`, `POST /v1/workflows`, `GET /v1/runs`, `POST /v1/runs`, and `GET /v1/workers`.
+- **Schema & auth**: `store_schema.migrate()` is idempotent and guarded (`PRAGMA table_info` / table checks, 20 hot-path indexes, no dropped rows). Worker routes remain open while zero active `worker_tokens` exist and enforce constant-time `Authorization: Bearer <token>` (`401`) once tokens exist. Console telemetry JSON/SSE strips `dispatch_nonce` and `approval_token`.
+- **SDK & aliases**: `pkg/dagblood/src/worker.blood` defaults `WorkerConfig.protocol_version` to `"v2"`, adds `TaskContext.{heartbeat,record_effect,append_stream,report_usage}`, and exposes `poll_once_checked -> Result<bool, EngineError>` (keeping `poll_once` and `drain_all`). Unified aliases: `GET /v1/workflows`, `POST /v1/workflows`, `GET /v1/runs`, `POST /v1/runs`, and `GET /v1/workers`.
 
 ## Authority Kernel
 
@@ -418,7 +471,7 @@ Versioned, immutable tool registry (`dagblood.tools`, BLAKE3 `revision_hash`) wi
 
 ## Policy Middleware & Shared Metering
 
-Host-enforced declarative middleware (`src/policy.blood`, `src/metering.blood`) evaluated strictly in order **`env -> workflow -> tool`** on both task dispatch and `invoke_tool`:
+Host-enforced declarative middleware (`pkg/dagblood/src/policy.blood`, `pkg/dagblood/src/metering.blood`) evaluated strictly in order **`env -> workflow -> tool`** on both task dispatch and `invoke_tool`:
 
 - **Sources**: `env` (`DAGBLOOD_MIDDLEWARE`, validated before listen), `workflow` (`WorkflowDef.middleware`, validated in `dagblood.dag.validate`), and `tool` (`tools_revisions.middleware`, `400` on invalid).
 - **Built-ins** (`[{ "name", "config", "secret_scopes" }]`):
@@ -436,7 +489,7 @@ Host-enforced declarative middleware (`src/policy.blood`, `src/metering.blood`) 
 
 ## Effect Journal
 
-First-write-wins record-or-replay (`src/effects.blood`) backed by `step_effects` (`PRIMARY KEY (run_id, step_id, iteration, seq, effect_key)`) with host-allocated `seq` and automatic secret redaction.
+First-write-wins record-or-replay (`pkg/dagblood/src/effects.blood`) backed by `step_effects` (`PRIMARY KEY (run_id, step_id, iteration, seq, effect_key)`) with host-allocated `seq` and automatic secret redaction.
 
 - **Surfaces**:
   1. **Worker effects** — `POST /v1/tasks/{id}/effects/{effect_key}` (`v2`-only, `400` on absent/`v1`; claim-fenced, `409` on stale).
@@ -448,7 +501,7 @@ First-write-wins record-or-replay (`src/effects.blood`) backed by `step_effects`
 
 ## Durable Streams
 
-Resumable per-run streams (`src/streams.blood`) directly over unified `events` (`seq AUTOINCREMENT`) — no separate stream or audit table.
+Resumable per-run streams (`pkg/dagblood/src/streams.blood`) directly over unified `events` (`seq AUTOINCREMENT`) — no separate stream or audit table.
 
 - **Catch-up**: `GET /runs/{id}/stream` (cursor: `?after_seq=<N>` -> `Last-Event-ID` -> `0`; invalid/negative = `400`). Supports JSON (default) and one-shot SSE (`Accept: text/event-stream` or `?format=sse`).
 - **Idempotent append (`stream_idempotency`)**: Duplicate `(run_id, idempotency_key)` returns `200` (`duplicate: true`, original `seq`); new append returns `201`.
@@ -459,20 +512,20 @@ Resumable per-run streams (`src/streams.blood`) directly over unified `events` (
 
 ## Snapshots, Content-Addressed Blobs & Retention
 
-BLAKE3 content-addressed blobs, multipart checkpoints, side-effect-free restore, and SQLite-only terminal-run pruning (`src/snapshots.blood`).
+BLAKE3 content-addressed blobs, multipart checkpoints, side-effect-free restore, and SQLite-only terminal-run pruning (`pkg/dagblood/src/snapshots.blood`).
 
 - **Blobs (`blobs`)**: Stored at `<data_dir>/blobs/<first2>/<hash>` with POSIX mode `0600` via atomic temp + rename, deduplicated by BLAKE3 hash, verified against symlinks and hash integrity on read.
 - **Checkpoints (`run_snapshots`, `snapshot_blob_refs`)**: `save_multipart_checkpoint` redacts `state_json`, persists named `0600` blob parts, increments revision, and emits `snapshot.saved`. `restore_run_from_snapshot` restores state without re-running initialization side effects (`snapshot.restored`).
-- **Retention & prune**: Triggers on terminal runs only (`completed`, `failed`, `cancelled`, `timed_out`), saves a `terminal` snapshot first, keeps the last `N` `events` and `task_logs`, advances `runs.retained_min_seq`, increments `app_settings("retention_pruned_events_total")`, and **never deletes `audit_log` or `step_states`**.
+- **Retention & prune**: Triggers on terminal runs only (`completed`, `failed`, `cancelled`, `timed_out`), saves a `terminal` snapshot first, keeps the last `N` `events` and `task_logs`, cleans completed `task_queue` rows, fired `timers`, and consumed `agent_inputs`, advances `runs.retained_min_seq`, increments `app_settings("retention_pruned_events_total")`, and **never deletes `audit_log` or `step_states`**.
 
 | Surface | Endpoints / Commands |
 | --- | --- |
 | Snapshots & blobs | `GET /runs/{id}/snapshots` · `GET /v1/storage/blobs` · `POST /v1/storage/prune` (operator auth, refcount-aware orphan blob GC) |
-| CLI & Console | `dagblood storage stats|prune` · `/console/storage` (40 tables + blob/retention KPIs) |
+| CLI & Console | `dagblood storage stats|prune` · `/console/storage` (38 tables + blob/retention KPIs) |
 
 ## Per-Run Workspace & Artifacts
 
-Isolated per-run workspaces (`src/workspace.blood`) under `<data_dir>/workspaces/<run_id>` with seed validation, quotas, OS-level symlink containment, and bounded artifact serving.
+Isolated per-run workspaces (`pkg/dagblood/src/workspace.blood`) under `<data_dir>/workspaces/<run_id>` with seed validation, quotas, OS-level symlink containment, and bounded artifact serving.
 
 - **Quotas & seeds**: Optional `WorkflowDef.workspace` (`quota_bytes`, `initial_files`), validated fail-fast (`dag_validate`). Precedence: `runs.workspace_quota_bytes` > workflow `workspace.quota_bytes` > `DAGBLOOD_WORKSPACE_QUOTA_BYTES` (`67108864`). Over-quota writes emit `workspace.quota_rejected` and return `413` with zero mutation.
 - **Containment & recovery**: Reuses `dagblood.policy.validate_path_containment` plus segment-by-segment `lstat` (rejects symlinks with `403`), `resolve` containment check, and `read_regular_bounded_nofollow`. Writes are atomic `0600` + BLAKE3 blobs + `workspace` multipart snapshot (`restore_run_workspace`).
@@ -486,7 +539,7 @@ Isolated per-run workspaces (`src/workspace.blood`) under `<data_dir>/workspaces
 
 ## Run Governance
 
-Five operator-authenticated lifecycle primitives (`src/governance.blood`, `src/sg_bridge.blood`) built on `pkg/stategraph` over the unified SQLite database (`readonly` = `403`, unauth = `401`/`503`).
+Five operator-authenticated lifecycle primitives (`pkg/dagblood/src/governance.blood`, `pkg/dagblood/src/sg_bridge.blood`) built on `pkg/stategraph` over the unified SQLite database (`readonly` = `403`, unauth = `401`/`503`).
 
 | Action | Route | CLI | Behavior |
 | --- | --- | --- | --- |
@@ -501,7 +554,7 @@ Console: Run Detail **Governance** tab (paused badge, `def_hash`, lineage table 
 
 ## Metering & Quotas
 
-Shared `usage_ledger` accounting (`src/metering.blood`) with attributed rollups, quotas, and `agent_loop` budget thresholds — no duplicate counters or extra audit table.
+Shared `usage_ledger` accounting (`pkg/dagblood/src/metering.blood`) with attributed rollups, quotas, and `agent_loop` budget thresholds — no duplicate counters or extra audit table.
 
 - **Fuel**: Cumulative `agent_loop` iterations (`step_states.iteration`) plus host model/tool calls (`usage_ledger.calls`) — never CPU or VM instructions.
 - **Attribution**: Host tools (`tool:<name>@<version>`), non-replayed model effects (`effect:model`), and worker reports (`worker`).
@@ -514,16 +567,16 @@ Shared `usage_ledger` accounting (`src/metering.blood`) with attributed rollups,
 
 ## Discovery Catalog & MCP Adapters
 
-SQLite-backed runtime discovery (`src/catalog.blood`) and env-only HTTP MCP import/export (`src/mcp.blood`).
+SQLite-backed runtime discovery (`pkg/dagblood/src/catalog.blood`) and env-only HTTP MCP import/export (`pkg/dagblood/src/mcp.blood`).
 
-- **Env-only MCP import (`DAGBLOOD_MCP_SERVERS`)**: Validated fail-fast in `main.blood` before listen (HTTP/HTTPS only; rejects `command`/`cmd`/`args`/`stdio`/invalid middleware). Projects tools as immutable `<server>.<tool>` (`transport_kind = "mcp"`) routed strictly through `dagblood.tools.invoke_tool`.
+- **Env-only MCP import (`DAGBLOOD_MCP_SERVERS`)**: Validated fail-fast in `cmd/dagblood/main.blood` before listen (HTTP/HTTPS only; rejects `command`/`cmd`/`args`/`stdio`/invalid middleware). Projects tools as immutable `<server>.<tool>` (`transport_kind = "mcp"`) routed strictly through `dagblood.tools.invoke_tool`.
 - **Catalog & task injection**: `GET /v1/catalog` (`ETag` / `304`) lists tools, workflows, and sub-workflows; `enqueue_task_step` injects compact redacted catalog JSON into `TaskContext.catalog_json`. `POST /v1/catalog/invoke` dispatches tools via `invoke_tool` and workflows via `authority.enforce` + `engine.start_run`.
 - **MCP export (`POST /mcp`)**: Thin **JSON-RPC 2.0** adapter enforcing console auth and `authority.enforce` (denied = `-32003` + `policy.deny`). Supports `initialize`, `tools/list`, and `tools/call` for `workflows.list`, `workflows.start`, `runs.list`, `runs.get`, `approvals.resolve`, and catalog tools. Emits redacted `mcp.call` events and operator `audit_log` rows on mutations.
 - **CLI & Console**: `dagblood catalog --json` · `/console/catalog`.
 
 ## Durable Futures
 
-Extends `wait_for_event` (`signals: Vec<str>`) and `sub_workflow` (`workflows: Vec<str>`) with durable `wait_all` and `wait_any` semantics backed by `step_futures` (`src/futures.blood`).
+Extends `wait_for_event` (`signals: Vec<str>`) and `sub_workflow` (`workflows: Vec<str>`) with durable `wait_all` and `wait_any` semantics backed by `step_futures` (`pkg/dagblood/src/futures.blood`).
 
 - **Backward compatible**: Single-target `signal` / `workflow` fields stay unchanged; setting both/neither, blanks, duplicates, or unknown `wait_mode` fails fast (`422`).
 - **Semantics**: `wait_all` completes once every future resolves (survives restarts and early arrivals). `wait_any` completes the parent step exactly once on the first winner without cancelling siblings (late arrivals still record `future.resolved`). Timeouts and cancellations emit `future.timed_out` / `future.cancelled`.

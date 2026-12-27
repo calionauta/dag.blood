@@ -84,20 +84,41 @@ test "wave1 sqlite hot-path indexes, table list, and default_data_dir" {
             "idx_step_states_task_status",
             "idx_runs_parent",
             "idx_runs_status",
+            "idx_runs_created",
+            "idx_wf_revs_name_created",
             "idx_triggers_kind_en",
             "idx_audit_action",
             "idx_futures_run_step_status",
+            "idx_workspace_files_blob",
+            "idx_dlq_active",
+            "idx_leases_expires",
+            "idx_http_idem_expires",
+            "idx_timers_run_fired",
+            "idx_usage_ledger_run_step",
+            "idx_usage_ledger_wf",
+            "idx_agent_inputs_pending",
         ]
         for idx in expected_indexes {
             assert perf_index_exists(idx)?
         }
+        let dropped_indexes = [
+            "idx_sg_checkpoints_run_rev",
+            "idx_secret_revisions_name",
+            "idx_run_snapshots_run_rev",
+            "idx_workspace_files_run",
+        ]
+        for idx in dropped_indexes {
+            assert !perf_index_exists(idx)?
+        }
 
         let tables = dagblood.store.all_table_names()
-        assert tables.len() == 40
+        assert tables.len() == 38
         for tbl in tables {
             let c = dagblood.store.count_table(tbl)?
             assert c == 0
         }
+        assert dagblood.store.count_table("trigger_history")? == 0
+        assert dagblood.store.count_table("subject_events")? == 0
         assert dagblood.store.count_table("nonexistent_table_xyz")? == 0
     }
 }
@@ -398,26 +419,48 @@ test "wave1 incremental sg_bridge record_run_checkpoint preserves full lineage" 
     }
 }
 
-test "wave1 wakeup backoff curve and WakeupHub notification" {
+test "wave1 wakeup backoff curve" {
     assert dagblood.wakeup.next_backoff_ms(0) == 10
     assert dagblood.wakeup.next_backoff_ms(10) == 20
     assert dagblood.wakeup.next_backoff_ms(20) == 40
     assert dagblood.wakeup.next_backoff_ms(40) == 80
     assert dagblood.wakeup.next_backoff_ms(80) == 150
     assert dagblood.wakeup.next_backoff_ms(150) == 150
+}
 
-    provide { std.sys.Clock.Live } {
-        let hub = dagblood.wakeup.WakeupHub.new()
-        let e0 = hub.current_epoch()
-        assert e0 == 0u64
-        let (e_to, woke_to) = hub.wait_since(e0, 0)
-        assert !woke_to
-        assert e_to == 0u64
+test "prune_terminal_run cleans completed task_queue, fired timers, and consumed agent_inputs while preserving audit_log and step_states" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
+        dagblood.store.migrate()?
+        let now = 50_000i64
+        let wf_json = "{\"name\":\"prune_ext_wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"work.one\"}]}"
+        assert dagblood.engine.register_workflow(wf_json, "test", now)? is .Ok(_)
+        let .Ok(run) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "prune_ext_wf" }, now)? else { assert false; return }
+        let .Some(task) = dagblood.store.claim_next_task("pw1", ["work.one"], [], 5_000, now + 10)? else { assert false; return }
+        let _ = sql"INSERT INTO timers (kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired) VALUES (${"step_timeout"}, ${run.id}, ${"s1"}, 1, 0, ${now + 100}, ${"{}"}, 1)".exec()?
+        let _ = sql"INSERT INTO agent_inputs (run_id, step_id, payload_json, consumed_at_ms, created_at_ms) VALUES (${run.id}, ${"s1"}, ${"{\"msg\":\"hi\"}"}, ${now + 15}, ${now + 5})".exec()?
+        assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${run.id}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM timers WHERE run_id = ${run.id} AND fired = 1".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM agent_inputs WHERE run_id = ${run.id}".scalar<i64>()? == 1
 
-        hub.notify()
-        let (e1, woke1) = hub.wait_since(e0, 50)
-        assert woke1
-        assert e1 == 1u64
-        dagblood.wakeup.WakeupHub.release(move hub)
+        assert dagblood.engine.complete_step(run.id, "s1", task.dispatch_nonce, "{\"ok\":true}", now + 20, task.claim_epoch)? is .Ok(())
+        dagblood.store.record_audit("op", "test.keep", "run", run.id, "{}", now + 25)?
+
+        // finalize_run automatically invokes prune_terminal_run on completion.
+        assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${run.id} AND status IN (${"completed"}, ${"cancelled"}, ${"failed"})".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM timers WHERE run_id = ${run.id} AND fired = 1".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM agent_inputs WHERE run_id = ${run.id} AND consumed_at_ms > 0".scalar<i64>()? == 0
+
+        // Manual prune_terminal_run also removes rows added after terminal commit while keeping audit_log and step_states.
+        let _ = sql"INSERT INTO task_queue (run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms) VALUES (${run.id}, ${"s1"}, ${"work.one"}, ${""}, ${""}, 0, 1, 0, ${"n"}, 1, ${"{}"}, ${"completed"}, ${"pw1"}, ${now}, ${now}, ${now}, ${now})".exec()?
+        let _ = sql"INSERT INTO timers (kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired) VALUES (${"step_timeout"}, ${run.id}, ${"s1"}, 1, 0, ${now + 100}, ${"{}"}, 1)".exec()?
+        let _ = sql"INSERT INTO agent_inputs (run_id, step_id, payload_json, consumed_at_ms, created_at_ms) VALUES (${run.id}, ${"s1"}, ${"{\"msg\":\"late\"}"}, ${now + 26}, ${now + 25})".exec()?
+
+        let pruned = dagblood.snapshots.prune_terminal_run(run.id, 1, now + 30)?
+        assert pruned is .Ok(_)
+        assert sql"SELECT count(*) FROM task_queue WHERE run_id = ${run.id} AND status IN (${"completed"}, ${"cancelled"}, ${"failed"})".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM timers WHERE run_id = ${run.id} AND fired = 1".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM agent_inputs WHERE run_id = ${run.id} AND consumed_at_ms > 0".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM step_states WHERE run_id = ${run.id}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM audit_log WHERE target_id = ${run.id}".scalar<i64>()? >= 1
     }
 }

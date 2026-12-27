@@ -280,10 +280,14 @@ test "tools_pinned_version_isolation_and_unknown_fails_fast" {
         assert dagblood.engine.complete_step(leg_task.run_id, leg_task.step_id, leg_task.dispatch_nonce, "{\"ok\":true}", leg_now + 10, leg_task.claim_epoch)? is .Ok(())
         assert sql"SELECT status FROM runs WHERE id = ${leg_task.run_id}".scalar<str>()? == "completed"
 
-        // 9. CLI `tool invoke <name> --version=<v> <args_json>` smoke test (same invoke_tool pipeline).
-        let cli_args: Vec<str> = ["tool", "invoke", "greeter", "--version=1.0.0", "{\"name\":\"grace\"}"]
-        let cli_pos = dagblood.cli.positional_args(cli_args)
-        assert dagblood.cli.run_tool_invoke(cli_args, cli_pos, "", 20_000)? == 0
+        // 9. Direct `invoke_tool` smoke test for pinned version `1.0.0`.
+        let inv9 = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+            name: "greeter",
+            version: "1.0.0",
+            args_json: "{\"name\":\"grace\"}",
+            actor: "cli",
+        }, 20_000)?
+        assert inv9 is .Ok(_)
         assert http.ClientStubCtrl.request_count() == 3
 
         // 10. Console /console/tools markers, labels, accessibility, datastar.lint, and zero canary plaintext.
@@ -457,11 +461,15 @@ test "tool_invoke_single_pipeline_order_and_events" {
         assert !tools_body_str(r_p3).contains(canary)
         assert_c8_stage_order(seq_p3, true, false)?
 
-        // Path 4: CLI `tool invoke <name> --version=<v> <args_json>`.
+        // Path 4: Direct `invoke_tool` with `actor: "cli"` (CLI wrapper tested in cmd/dagblood/src/cli_tests.blood).
         let seq_p4 = sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
-        let cli_args: Vec<str> = ["tool", "invoke", "c8.echo", "--version=1.0.0", "{\"path\":\"cli\"}"]
-        let cli_pos = dagblood.cli.positional_args(cli_args)
-        assert dagblood.cli.run_tool_invoke(cli_args, cli_pos, "", 50_000)? == 0
+        let inv_p4 = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+            name: "c8.echo",
+            version: "1.0.0",
+            args_json: "{\"path\":\"cli\"}",
+            actor: "cli",
+        }, 50_000)?
+        assert inv_p4 is .Ok(_)
         assert_c8_stage_order(seq_p4, true, false)?
 
         // All 4 paths hit the host HTTP stub once each and never leaked canary plaintext.

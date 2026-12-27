@@ -75,19 +75,6 @@ priv fn gov_verify_env_parser() {
     assert dagblood.governance.parse_allow_simulate_crash("1") is .Err(_)
 }
 
-priv fn gov_verify_cli_smoke() {
-    let p_mig = dagblood.cli.positional_args(["--server", "http://127.0.0.1:8080", "run", "migrate", "run_1", "abc123"])
-    assert p_mig.len() == 4 && p_mig[0] == "run" && p_mig[1] == "migrate" && p_mig[2] == "run_1" && p_mig[3] == "abc123"
-    let p_pause = dagblood.cli.positional_args(["run", "pause", "run_1"])
-    assert p_pause.len() == 3 && p_pause[0] == "run" && p_pause[1] == "pause" && p_pause[2] == "run_1"
-    let p_res = dagblood.cli.positional_args(["run", "resume", "run_1"])
-    assert p_res.len() == 3 && p_res[0] == "run" && p_res[1] == "resume" && p_res[2] == "run_1"
-    let p_rev = dagblood.cli.positional_args(["run", "revert", "run_1", "0"])
-    assert p_rev.len() == 4 && p_rev[0] == "run" && p_rev[1] == "revert" && p_rev[2] == "run_1" && p_rev[3] == "0"
-    let p_crash = dagblood.cli.positional_args(["simulate-crash", "run_1", "2", "nonce_x"])
-    assert p_crash.len() == 4 && p_crash[0] == "simulate-crash" && p_crash[1] == "run_1" && p_crash[2] == "2" && p_crash[3] == "nonce_x"
-}
-
 priv fn gov_register_def(json_body: str) -> str needs { http.App } {
     let r = http.call(.Post, "/workflows", "", json_body)
     assert r.status == 201
@@ -292,7 +279,6 @@ priv fn gov_verify_simulate_crash_enabled_fenced() needs { sql.Db, http.App } fa
 
 test "run_governance_table" {
     gov_verify_env_parser()
-    gov_verify_cli_smoke()
 
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovDefaultCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?

@@ -1,4 +1,4 @@
-namespace dagblood
+namespace dagblood_cli
 
 /// Single validated startup configuration combining `ConsoleConfig`, parsed bind address, and auth mode.
 pub struct ServeConfig {
@@ -22,15 +22,15 @@ pub fn main() -> u8 needs {
     std.sys.Signals,
 } {
     let args = std.os.args()
-    let pos = dagblood.cli.positional_args(args)
+    let pos = dagblood_cli.cli.positional_args(args)
     if pos.is_empty() || pos[0] == "help" || pos[0] == "--help" || pos[0] == "-h" {
-        let _ = try dagblood.cli.print_help()
+        let _ = try dagblood_cli.cli.print_help()
         return 0u8
     }
 
     match pos[0] {
         "demo" => {
-            try { dagblood.demo.run_demo()?; 0u8 } catch {
+            try { dagblood_cli.demo.run_demo()?; 0u8 } catch {
                 std.sys.IoError { path, kind, .. } => {
                     std.sys.Stdio.eprintln("demo io error on $path: $kind")
                     1u8
@@ -46,7 +46,7 @@ pub fn main() -> u8 needs {
                 std.sys.Stdio.eprintln("usage: dagblood init <name>")
                 return 1u8
             }
-            try { dagblood.cli.init_project(pos[1])?; 0u8 } catch {
+            try { dagblood_cli.cli.init_project(pos[1])?; 0u8 } catch {
                 e => {
                     std.sys.Stdio.eprintln("init error: $e")
                     1u8
@@ -65,7 +65,7 @@ pub fn main() -> u8 needs {
         }
         "tool" if pos.len() >= 2 && pos[1] == "invoke" => {
             let env_server = (std.sys.Env.var("DAGBLOOD_SERVER") ?? "").trim().clone()
-            if dagblood.cli.has_explicit_flag(args, "--server") || !env_server.is_empty() {
+            if dagblood_cli.cli.has_explicit_flag(args, "--server") || !env_server.is_empty() {
                 run_remote_cli(args, pos)
             } else {
                 run_local_tool_invoke(args, pos)
@@ -86,7 +86,7 @@ priv fn exit_u8(code: i32) -> u8 {
 }
 
 priv fn run_local_tool_invoke(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let db_path = dagblood.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
+    let db_path = dagblood_cli.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
     let env_val = (std.sys.Env.var("DAGBLOOD_ENV") ?? "").trim().clone()
     try {
         dagblood.store.ensure_db_file_mode(db_path.clone())?
@@ -96,7 +96,7 @@ priv fn run_local_tool_invoke(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.s
             dagblood.store.migrate()?
             seed_app_settings()?
             let _ = dagblood.store.ensure_db_file_mode(db_path.clone())?
-            let code = dagblood.cli.run_tool_invoke(args, pos, env_val, dagblood.store.now_ms())?
+            let code = dagblood_cli.cli.run_tool_invoke(args, pos, env_val, dagblood.store.now_ms())?
             exit_u8(code)
         }
     } catch {
@@ -112,8 +112,8 @@ priv fn run_local_tool_invoke(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.s
 }
 
 priv fn build_console_config_raw(args: Vec<str>) -> (dagblood.console.ConsoleConfig, str, str, str, str) needs { std.sys.Env } {
-    let bind_addr = dagblood.cli.flag_or_env(args, "--addr", "DAGBLOOD_HTTP_ADDR", "127.0.0.1:8080")
-    let db_path = dagblood.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
+    let bind_addr = dagblood_cli.cli.flag_or_env(args, "--addr", "DAGBLOOD_HTTP_ADDR", "127.0.0.1:8080")
+    let db_path = dagblood_cli.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
     let password = std.sys.Env.var("DAGBLOOD_CONSOLE_PASSWORD") ?? ""
     let trust_fwd = (std.sys.Env.var("DAGBLOOD_CONSOLE_TRUST_FORWARDED_AUTH") ?? "") == "true"
     let readonly = (std.sys.Env.var("DAGBLOOD_CONSOLE_READONLY") ?? "") == "true"
@@ -141,7 +141,7 @@ priv fn build_console_config_raw(args: Vec<str>) -> (dagblood.console.ConsoleCon
 
 priv fn parse_serve_config(args: Vec<str>) -> Result<ServeConfig, str> needs { std.sys.Env } {
     let (raw_cfg, keep_raw, ws_raw, mw_raw, mcp_raw) = build_console_config_raw(args)
-    let (bind_ip, bind_port) = match dagblood.cli.parse_bind_addr(raw_cfg.bind_addr) {
+    let (bind_ip, bind_port) = match dagblood_cli.cli.parse_bind_addr(raw_cfg.bind_addr) {
         .Ok(pair) => pair
         .Err(msg) => return .Err(msg)
     }
@@ -195,7 +195,7 @@ priv fn run_doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env,
         try {
             provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }) } {
                 dagblood.store.configure_connection_pragmas(is_mem)
-                let cnt = sql"SELECT count(*) FROM sqlite_master WHERE type = ${"table"}".scalar<i64>()?
+                let cnt = sql"SELECT count(*) FROM sqlite_master WHERE type = ${"table"} AND name NOT LIKE ${"sqlite_%"}".scalar<i64>()?
                 let mode = if is_mem { "mode=memory" } else { "wal=ok" }
                 (true, cnt, mode)
             }
@@ -205,7 +205,7 @@ priv fn run_doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env,
     } else {
         (true, 0i64, "not created yet (will initialize on serve)")
     }
-    let code = try { dagblood.cli.run_doctor(cfg, db_ok, tbl_count, db_detail)? } catch {
+    let code = try { dagblood_cli.cli.run_doctor(cfg, db_ok, tbl_count, db_detail)? } catch {
         e => {
             std.sys.Stdio.eprintln("doctor error: $e")
             1
@@ -215,9 +215,9 @@ priv fn run_doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env,
 }
 
 priv fn run_remote_cli(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let server = dagblood.cli.flag_or_env(args, "--server", "DAGBLOOD_SERVER", "http://127.0.0.1:8080")
+    let server = dagblood_cli.cli.flag_or_env(args, "--server", "DAGBLOOD_SERVER", "http://127.0.0.1:8080")
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let code = try { dagblood.cli.run_remote(args, pos, server)? } catch {
+        let code = try { dagblood_cli.cli.run_remote(args, pos, server)? } catch {
             std.sys.IoError { path, kind, .. } => {
                 std.sys.Stdio.eprintln("io error on $path: $kind")
                 1
@@ -231,31 +231,10 @@ priv fn run_remote_cli(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.sys.Stdi
     }
 }
 
-/// Seed validated env-derived app settings after migration using a single `ConsoleConfig`.
-pub fn seed_app_settings_from_config(
-    cfg: dagblood.console.ConsoleConfig,
-) needs { sql.Db } fails { sql.Error } {
-    let eff_dir = if !cfg.data_dir.trim().is_empty() {
-        cfg.data_dir.trim().clone()
-    } else {
-        dagblood.snapshots.default_data_dir(cfg.db_path)
-    }
-    dagblood.store.app_setting_put("env", cfg.env.trim().clone())?
-    dagblood.store.app_setting_put("dagblood_middleware", cfg.middleware.clone())?
-    dagblood.store.app_setting_put("dagblood_mcp_servers", cfg.mcp_servers_json.clone())?
-    dagblood.store.app_setting_put("dagblood_data_dir", eff_dir)?
-    dagblood.store.app_setting_put("dagblood_retention_keep_events", "${cfg.retention_keep_events}")?
-    dagblood.store.app_setting_put("dagblood_workspace_quota_bytes", "${cfg.workspace_quota_bytes}")?
-    dagblood.store.app_setting_put("dagblood_artifact_wait_ms", "${cfg.artifact_wait_ms}")?
-    dagblood.store.app_setting_put("dagblood_allow_simulate_crash", if cfg.allow_simulate_crash { "true" } else { "false" })?
-    let pruned_opt = sql"SELECT value FROM app_settings WHERE key = ${"retention_pruned_events_total"}".scalar_opt<str>()?
-    if pruned_opt is .None {
-        dagblood.store.app_setting_put("retention_pruned_events_total", "0")?
-    }
-}
 
-/// Seed env-derived app settings after migration (kept for CLI/test callers).
-pub fn seed_app_settings(
+
+/// Seed env-derived app settings after migration.
+priv fn seed_app_settings(
     data_dir_override: str = "",
     keep_events_override: i64 = -1,
     workspace_quota_override: i64 = -1,
@@ -318,7 +297,7 @@ pub fn seed_app_settings(
             .Err(_) => false
         }
     }
-    seed_app_settings_from_config(dagblood.console.ConsoleConfig {
+    dagblood.console.seed_app_settings_from_config(dagblood.console.ConsoleConfig {
         db_path: db_env,
         env: env_val,
         middleware: mw_val,
@@ -372,7 +351,7 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
         provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), dagblood.console.LiveConfig(cfg), std.sys.SystemFs, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), dagblood.api.DagBloodApp } {
             dagblood.store.configure_connection_pragmas(is_mem)
             dagblood.store.migrate()?
-            seed_app_settings_from_config(cfg)?
+            dagblood.console.seed_app_settings_from_config(cfg)?
             if dagblood.mcp.sync_mcp_servers_to_tools(cfg.mcp_servers_json, "env:mcp", dagblood.store.now_ms())? is .Err(e) {
                 std.sys.Stdio.eprintln("failed to project DAGBLOOD_MCP_SERVERS: ${e.message}")
                 return 1u8
@@ -452,12 +431,4 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
             1u8
         }
     }
-}
-
-pub fn greet() -> str {
-    "hello from dagblood\n"
-}
-
-test "greets" {
-    assert greet() == "hello from dagblood\n"
 }

@@ -146,12 +146,6 @@ pub fn scrub_stream_json_str_with_index(
     dagblood.store.redact_with_index(idx, scrubbed)
 }
 
-/// Remove fence/token/secret fields recursively and redact stored secret values.
-pub fn scrub_stream_json_str(payload_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let idx = dagblood.store.load_redaction_index()?
-    scrub_stream_json_str_with_index(idx, payload_json)
-}
-
 priv fn has_obj_key(entries: Vec<(str, dagblood.json.JsonVal)>, key: str) -> bool {
     for entry in entries {
         if entry.0 == key {

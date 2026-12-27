@@ -145,16 +145,6 @@ pub struct TriggerRow {
 }
 
 @derive(sql.Row)
-pub struct TriggerHistoryRow {
-    pub id: i64,
-    pub trigger_id: str,
-    pub run_id: str,
-    pub status: str,
-    pub payload_json: str,
-    pub fired_at_ms: i64,
-}
-
-@derive(sql.Row)
 pub struct HttpResponseRow {
     pub run_id: str,
     pub status_code: i64,
@@ -247,14 +237,6 @@ pub struct WorkerTokenRow {
     pub scopes_json: str,
     pub created_at_ms: i64,
     pub revoked_at_ms: i64,
-}
-
-@derive(sql.Row)
-pub struct SubjectEventRow {
-    pub id: i64,
-    pub subject: str,
-    pub payload_json: str,
-    pub created_at_ms: i64,
 }
 
 @derive(sql.Row)
@@ -364,21 +346,6 @@ pub struct PolicyReplayDecisionRow {
     pub reason: str,
     pub approval_id: str,
     pub detail_json: str,
-    pub created_at_ms: i64,
-}
-
-@derive(sql.Row)
-pub struct UsageLedgerRow {
-    pub id: i64,
-    pub run_id: str,
-    pub workflow_name: str,
-    pub step_id: str,
-    pub iteration: i64,
-    pub tokens: i64,
-    pub cost: f64,
-    pub bytes: i64,
-    pub calls: i64,
-    pub source: str,
     pub created_at_ms: i64,
 }
 
@@ -729,11 +696,6 @@ pub fn RedactionIndex.empty() -> RedactionIndex {
 /// Return true when this index holds zero secret needles.
 pub fn RedactionIndex.is_empty(idx: RedactionIndex) -> bool {
     idx.needles.is_empty()
-}
-
-/// Return the number of unique compiled needles (raw + JSON-escaped + HTML-escaped).
-pub fn RedactionIndex.needle_count(idx: RedactionIndex) -> u64 {
-    idx.needles.len()
 }
 
 /// Return the DB generation stamp captured when this index was loaded (`""` when no secrets).
@@ -1108,9 +1070,9 @@ pub fn all_table_names() -> Vec<str> {
     [
         "workflow_defs", "workflow_def_revisions", "runs", "step_states", "events",
         "task_queue", "timers", "signals", "agent_inputs", "triggers",
-        "trigger_history", "http_responses", "http_idempotency", "dlq",
+        "http_responses", "http_idempotency", "dlq",
         "task_logs", "workers", "leases", "audit_log", "worker_tokens",
-        "subject_events", "rate_limit_hits", "app_settings",
+        "rate_limit_hits", "app_settings",
         "authority_cards", "authority_revocations",
         "secrets", "secret_revisions",
         "tools", "tools_revisions",
@@ -1145,15 +1107,6 @@ pub fn is_run_paused(run_id: str) -> bool needs { sql.Db } fails { sql.Error } {
     }
     let opt = sql"SELECT paused FROM runs WHERE id = $run_id".scalar_opt<i64>()?
     (opt ?? 0) != 0
-}
-
-/// Read the timestamp (Unix ms) when a run was paused (`0` if not paused).
-pub fn run_paused_at_ms(run_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    if run_id.is_empty() {
-        return 0
-    }
-    let opt = sql"SELECT paused_at_ms FROM runs WHERE id = $run_id".scalar_opt<i64>()?
-    opt ?? 0
 }
 
 /// List all provisioned worker tokens ordered newest-first.

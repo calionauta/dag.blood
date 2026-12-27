@@ -5,10 +5,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 README="README.md"
-API="src/api.blood"
-CLI="src/cli.blood"
-MAIN="main.blood"
-METRICS="src/metrics_store.blood"
+API="pkg/dagblood/src/api.blood"
+CLI="cmd/dagblood/src/cli.blood"
+MAIN="cmd/dagblood/main.blood"
+METRICS="pkg/dagblood/src/metrics_store.blood"
 
 fail() {
     echo "ERROR: $*" >&2
