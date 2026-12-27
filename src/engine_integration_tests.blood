@@ -1,0 +1,314 @@
+namespace dagblood.tests
+
+layer Wave2aWorkerHandler: dagblood.worker.TaskHandler {
+    fn handle(task_name: str, ctx: dagblood.worker.TaskContext) -> dagblood.worker.TaskOutcome {
+        let _ = ctx
+        if task_name == "sdk.v2" {
+            return .Complete { output_json: "{\"ver\":\"v2\"}" }
+        }
+        .Complete { output_json: "{\"ok\":true}" }
+    }
+}
+
+test "wave2a_dag_lossless_canonical_builder_and_fail_fast" {
+    // 1. Canonical def_hash ignores whitespace and key order
+    let j1 = "{ \"version\": \"2.0\", \"name\": \"canon\", \"steps\": [ { \"task\": \"a.b\", \"id\": \"s1\" } ] }"
+    let j2 = "{\"name\":\"canon\",\"steps\":[{\"id\":\"s1\",\"task\":\"a.b\"}],\"version\":\"2.0\"}"
+    assert dagblood.dag.def_hash(j1) == dagblood.dag.def_hash(j2)
+
+    // 2. Fail-fast validation rejects malformed cancel_on / triggers / depends_on elements
+    let bad_cancel = "{\"name\":\"bc\",\"cancel_on\":[123],\"steps\":[{\"id\":\"a\",\"task\":\"a.b\"}]}"
+    assert (try dagblood.dag.parse_workflow_json(bad_cancel)).is_err()
+    let bad_trig = "{\"name\":\"bt\",\"triggers\":[\"not-an-obj\"],\"steps\":[{\"id\":\"a\",\"task\":\"a.b\"}]}"
+    assert (try dagblood.dag.parse_workflow_json(bad_trig)).is_err()
+    let bad_deps = "{\"name\":\"bd\",\"steps\":[{\"id\":\"a\",\"task\":\"a.b\",\"depends_on\":[42]}]}"
+    assert (try dagblood.dag.parse_workflow_json(bad_deps)).is_err()
+
+    // 3. Lossless WorkflowDef.to_json() round-trip across ALL fields
+    let rich_json = "{\"name\":\"rich\",\"version\":\"3.0\",\"timeout\":\"2m\",\"priority\":5,\"default_retry\":{\"max_attempts\":2,\"strategy\":\"exponential\",\"initial_delay\":\"1s\",\"max_delay\":\"10s\",\"multiplier\":2.0},\"concurrency\":{\"max_runs\":3,\"max_steps\":4},\"cancel_on\":[\"abort\"],\"labels\":{\"team\":\"core\"},\"triggers\":[{\"id\":\"ev1\",\"kind\":\"event\",\"enabled\":true,\"config\":{\"event\":\"budget.*\"}}],\"grants\":[\"tool(a) @ worker : invoke : calc\"],\"middleware\":[{\"name\":\"redaction\"}],\"workspace\":{\"quota_bytes\":1024,\"initial_files\":[{\"path\":\"a.txt\",\"content\":\"hi\"}]},\"quotas\":{\"tokens\":1000,\"cost\":1.5,\"calls\":10,\"bytes\":2048},\"steps\":[{\"id\":\"s1\",\"type\":\"normal\",\"task\":\"a.work\",\"retries\":3,\"timeout\":\"30s\",\"metadata\":{\"k\":\"v\"},\"retry\":{\"max_attempts\":4,\"strategy\":\"linear\",\"initial_delay\":\"500ms\",\"max_delay\":\"5s\"},\"rate_limit\":{\"limit\":5,\"period\":\"1m\"},\"max_task_concurrency\":2,\"singleton\":true,\"sticky\":true,\"priority\":7,\"worker_group\":\"gpu\",\"output_schema\":{\"type\":\"object\",\"required\":[\"ok\"]},\"grants\":[\"tool(a) @ worker : invoke : calc\"],\"required_capabilities\":[\"control-plane\"]},{\"id\":\"s2\",\"type\":\"normal\",\"task\":\"a.next\",\"depends_on\":[\"s1\"],\"skip_if\":{\"step_id\":\"s1\",\"field\":\"skip\",\"op\":\"==\",\"value\":true},\"keyed_rate_limit\":{\"key\":\"tenant\",\"limit\":2,\"period\":\"10s\",\"units\":1}},{\"id\":\"s3\",\"type\":\"state_graph\",\"depends_on\":[\"s2\"],\"config\":{\"graph_name\":\"g1\",\"entry_node\":\"n1\",\"max_steps\":8,\"nodes\":[{\"id\":\"n1\",\"next_node\":\"n2\"},{\"id\":\"n2\",\"terminal\":true}]}}]}"
+    let wf1 = dagblood.dag.parse_workflow_json(rich_json)?
+    let rt_json = wf1.to_json()
+    let wf2 = dagblood.dag.parse_workflow_json(rt_json)?
+    assert wf2.priority == 5
+    assert wf2.default_retry is .Some(_)
+    assert wf2.labels.len() == 1 && wf2.labels[0].0 == "team" && wf2.labels[0].1 == "core"
+    assert wf2.triggers.len() == 1 && wf2.triggers[0].kind == "event"
+    assert wf2.grants.len() == 1
+    assert wf2.quotas is .Some(_)
+    assert wf2.workspace is .Some(_)
+    assert wf2.steps[0].retries == 3
+    assert wf2.steps[0].singleton && wf2.steps[0].sticky
+    assert wf2.steps[0].priority == 7 && wf2.steps[0].max_task_concurrency == 2
+    assert wf2.steps[0].metadata.len() == 1
+    assert wf2.steps[0].retry is .Some(_)
+    assert wf2.steps[0].rate_limit is .Some(_)
+    assert !wf2.steps[0].output_schema_json.is_empty()
+    assert wf2.steps[1].skip_if is .Some(_)
+    assert wf2.steps[1].keyed_rate_limit is .Some(_)
+    assert wf2.steps[2].step_type is .StateGraph
+    assert dagblood.dag.canonical_def_hash(wf1) == dagblood.dag.canonical_def_hash(wf2)
+
+    // 4. Complete fluent WorkflowBuilder DSL
+    let sg_cfg = dagblood.dag.StateGraphStepConfig {
+        graph_name: "demo_g",
+        entry_node: "start",
+        max_steps: 5,
+        nodes: [
+            dagblood.dag.StateGraphNodeSpec { id: "start", next_node: "end" },
+            dagblood.dag.StateGraphNodeSpec { id: "end", terminal: true },
+        ],
+    }
+    let built = dagblood.dag.WorkflowBuilder.new("builder_full", "1.2")
+        .with_grants(["tool(demo) @ worker : invoke : echo"])
+        .with_middleware_json("[{\"name\":\"redaction\"}]")
+        .with_workspace(dagblood.dag.WorkspaceConfig { quota_bytes: 4096, has_quota: true })
+        .with_quotas(dagblood.dag.QuotaConfig { tokens: 500, cost: 2.0, calls: 20, bytes: 8192 })
+        .with_default_retry(dagblood.dag.RetryPolicy { max_attempts: 2, strategy: .Fixed, initial_delay_ms: 100 })
+        .with_cancel_on(["stop"])
+        .with_label("env", "test")
+        .with_trigger(dagblood.dag.TriggerDef { id: "t_ev", kind: "event", config_json: "{\"event\":\"policy.deny\"}" })
+        .task_pinned("p1", "echo.tool", "1.0.0")
+        .sleep("sl", "10ms", ["p1"])
+        .wait_for_event("w1", "go", ["sl"])
+        .wait_all_signals("wa", ["s_a", "s_b"], ["w1"])
+        .wait_any_signals("wo", ["s_x", "s_y"], ["wa"])
+        .sub_workflow("sw", "child_wf", ["wo"])
+        .wait_all_workflows("wwa", ["c1", "c2"], ["sw"])
+        .wait_any_workflows("wwo", ["c3", "c4"], ["wwa"])
+        .approval("ap", "ship?", ["wwo"])
+        .map("mp", "items", "item.proc", ["ap"])
+        .state_graph("sg", move sg_cfg, ["mp"])
+        .respond("rs", 200, ["sg"])
+        .build()?
+    assert built.steps.len() == 12
+    assert built.triggers.len() == 1
+    assert built.labels.len() == 1
+    assert built.has_grants
+    assert built.quotas is .Some(_)
+}
+
+test "wave2a_state_graph_step_and_reactive_event_trigger" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        dagblood.store.migrate()?
+
+        // 1. StateGraph validation fail-fast checks
+        let bad_sg1 = "{\"name\":\"bsg1\",\"steps\":[{\"id\":\"g\",\"type\":\"state_graph\",\"config\":{\"graph_name\":\"\",\"entry_node\":\"a\",\"max_steps\":5,\"nodes\":[{\"id\":\"a\",\"terminal\":true}]}}]}"
+        assert dagblood.engine.register_workflow(bad_sg1, "test", 1_000)? is .Err(_)
+        let bad_sg2 = "{\"name\":\"bsg2\",\"steps\":[{\"id\":\"g\",\"type\":\"state_graph\",\"config\":{\"graph_name\":\"g\",\"entry_node\":\"missing\",\"max_steps\":5,\"nodes\":[{\"id\":\"a\",\"terminal\":true}]}}]}"
+        assert dagblood.engine.register_workflow(bad_sg2, "test", 1_000)? is .Err(_)
+        let bad_sg3 = "{\"name\":\"bsg3\",\"steps\":[{\"id\":\"g\",\"type\":\"state_graph\",\"config\":{\"graph_name\":\"g\",\"entry_node\":\"a\",\"max_steps\":1001,\"nodes\":[{\"id\":\"a\",\"terminal\":true}]}}]}"
+        assert dagblood.engine.register_workflow(bad_sg3, "test", 1_000)? is .Err(_)
+        let bad_sg4 = "{\"name\":\"bsg4\",\"steps\":[{\"id\":\"g\",\"type\":\"state_graph\",\"config\":{\"graph_name\":\"g\",\"entry_node\":\"a\",\"max_steps\":5,\"nodes\":[{\"id\":\"a\",\"next_node\":\"b\"},{\"id\":\"b\",\"next_node\":\"a\"}]}}]}"
+        assert dagblood.engine.register_workflow(bad_sg4, "test", 1_000)? is .Err(_)
+
+        // 2. Inline deterministic state_graph executes to completion and persists sg_checkpoints
+        let inline_sg = "{\"name\":\"sg_inline\",\"steps\":[{\"id\":\"g\",\"type\":\"state_graph\",\"config\":{\"graph_name\":\"inline_g\",\"entry_node\":\"n1\",\"max_steps\":5,\"nodes\":[{\"id\":\"n1\",\"next_node\":\"n2\"},{\"id\":\"n2\",\"terminal\":true}]}}]}"
+        assert dagblood.engine.register_workflow(inline_sg, "test", 1_000)? is .Ok(_)
+        let .Ok(irun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "sg_inline" }, 1_000)? else { assert false; return }
+        assert sql"SELECT status FROM runs WHERE id = ${irun.id}".scalar<str>()? == "completed"
+        let cp_count = sql"SELECT count(*) FROM sg_checkpoints WHERE run_id = ${irun.id} AND branch = ${"state_graph"}".scalar<i64>()?
+        assert cp_count >= 2
+
+        // 3. Multi-node state_graph keeps attempt == 1 on clean hops and trips max_steps guard on dynamic cycle
+        let cyc_sg = "{\"name\":\"sg_cyc\",\"steps\":[{\"id\":\"g\",\"type\":\"state_graph\",\"config\":{\"graph_name\":\"cyc_g\",\"entry_node\":\"a\",\"max_steps\":2,\"nodes\":[{\"id\":\"a\",\"task\":\"sg.step\",\"next_node\":\"b\"},{\"id\":\"b\",\"terminal\":true}]}}]}"
+        assert dagblood.engine.register_workflow(cyc_sg, "test", 2_000)? is .Ok(_)
+        let .Ok(crun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "sg_cyc" }, 2_000)? else { assert false; return }
+        let .Some(t1) = dagblood.store.claim_next_task("w1", ["sg.step"], [], 5_000, 2_000)? else { assert false; return }
+        assert dagblood.engine.complete_step(crun.id, "g", t1.dispatch_nonce, "{\"next_node\":\"a\"}", 2_010, t1.claim_epoch)? is .Ok(())
+        let .Some(t2) = dagblood.store.claim_next_task("w1", ["sg.step"], [], 5_000, 2_020)? else { assert false; return }
+        assert t2.attempt == 1
+        assert dagblood.engine.complete_step(crun.id, "g", t2.dispatch_nonce, "{\"next_node\":\"a\"}", 2_030, t2.claim_epoch)? is .Ok(())
+        let c_status = sql"SELECT status FROM runs WHERE id = ${crun.id}".scalar<str>()?
+        let c_err = sql"SELECT error_text FROM runs WHERE id = ${crun.id}".scalar<str>()?
+        assert c_status == "failed"
+        assert c_err.contains("max_steps")
+
+        // 4. pause_before pauses state_graph cleanly
+        let p_sg = "{\"name\":\"sg_pause\",\"steps\":[{\"id\":\"g\",\"type\":\"state_graph\",\"config\":{\"graph_name\":\"pause_g\",\"entry_node\":\"gate\",\"max_steps\":4,\"nodes\":[{\"id\":\"gate\",\"pause_before\":true,\"terminal\":true}]}}]}"
+        assert dagblood.engine.register_workflow(p_sg, "test", 3_000)? is .Ok(_)
+        let .Ok(prun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "sg_pause" }, 3_000)? else { assert false; return }
+        let p_st = sql"SELECT status FROM step_states WHERE run_id = ${prun.id} AND step_id = ${"g"}".scalar<str>()?
+        let p_wait = sql"SELECT waiting_for_input FROM step_states WHERE run_id = ${prun.id} AND step_id = ${"g"}".scalar<i64>()?
+        assert p_st == "waiting" && p_wait == 1
+
+        // 5. Reactive event trigger validation, wildcard firing, and recursion guards
+        let heal_wf = "{\"name\":\"healer\",\"steps\":[{\"id\":\"r\",\"type\":\"respond\",\"config\":{\"status\":200,\"body\":{\"healed\":true}}}]}"
+        assert dagblood.engine.register_workflow(heal_wf, "test", 4_000)? is .Ok(_)
+        assert dagblood.engine.create_trigger(dagblood.engine.CreateTriggerRequest {
+            id: "bad_ev",
+            workflow_name: "healer",
+            kind: "event",
+            config_json: "{\"event\":\"\"}",
+        }, "test", 4_000)? is .Err(_)
+        assert dagblood.engine.create_trigger(dagblood.engine.CreateTriggerRequest {
+            id: "ev_budget",
+            workflow_name: "healer",
+            kind: "event",
+            config_json: "{\"event\":\"budget.*\"}",
+        }, "test", 4_000)? is .Ok(_)
+        let fired_ids = dagblood.engine.fire_event_triggers("budget.warn", "run_src", "{\"tokens\":99}", 0, 4_010)?
+        assert fired_ids.len() == 1
+        // trigger.* recursion skipped & MAX_TRIGGER_DEPTH enforced
+        let rec_ids = dagblood.engine.fire_event_triggers("trigger.event_fired", "run_src", "{}", 0, 4_020)?
+        assert rec_ids.is_empty()
+        let deep_ids = dagblood.engine.fire_event_triggers("budget.warn", "run_src", "{}", dagblood.engine.MAX_TRIGGER_DEPTH, 4_030)?
+        assert deep_ids.is_empty()
+    }
+}
+
+priv fn assert_saga_and_controlplane(now: i64) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // 1. controlplane_spawn_run must NOT clobber parent normal step on child completion
+    let child_wf = "{\"name\":\"w2a_child\",\"steps\":[{\"id\":\"r\",\"type\":\"respond\",\"config\":{\"status\":200}}]}"
+    let parent_wf = "{\"name\":\"w2a_parent\",\"steps\":[{\"id\":\"p1\",\"task\":\"cp.go\",\"required_capabilities\":[\"control-plane\"]}]}"
+    assert dagblood.engine.register_workflow(child_wf, "test", now)? is .Ok(_)
+    assert dagblood.engine.register_workflow(parent_wf, "test", now)? is .Ok(_)
+    let .Ok(prun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_parent" }, now)? else { assert false; return }
+    let .Some(pt) = dagblood.store.claim_next_task("w1", ["cp.go"], [], 5_000, now)? else { assert false; return }
+    assert dagblood.engine.controlplane_spawn_run(prun.id, "p1", pt.dispatch_nonce, "w2a_child", "{}", now + 1)? is .Ok(_)
+    assert sql"SELECT status FROM step_states WHERE run_id = ${prun.id} AND step_id = ${"p1"}".scalar<str>()? == "running"
+    assert dagblood.engine.complete_step(prun.id, "p1", pt.dispatch_nonce, "{\"ok\":true}", now + 2, pt.claim_epoch)? is .Ok(())
+    // Duplicate completion rejected by CAS check
+    assert dagblood.engine.complete_step(prun.id, "p1", pt.dispatch_nonce, "{\"ok\":true}", now + 3, pt.claim_epoch)? is .Err(_)
+
+    // 2. Saga sequential reverse-topo compensation + deduplication + on_failure own StepStateRow
+    let saga_wf = "{\"name\":\"w2a_saga\",\"steps\":[{\"id\":\"s1\",\"task\":\"sg.s1\",\"compensate\":\"c1\"},{\"id\":\"s2\",\"task\":\"sg.s2\",\"depends_on\":[\"s1\"],\"compensate\":\"c2\"},{\"id\":\"s3\",\"task\":\"sg.s3\",\"depends_on\":[\"s2\"],\"on_failure\":\"hfail\"},{\"id\":\"c1\",\"task\":\"sg.c1\"},{\"id\":\"c2\",\"task\":\"sg.c2\"},{\"id\":\"hfail\",\"task\":\"sg.hfail\"}]}"
+    assert dagblood.engine.register_workflow(saga_wf, "test", now)? is .Ok(_)
+    let .Ok(srun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_saga" }, now)? else { assert false; return }
+    let .Some(t1) = dagblood.store.claim_next_task("w1", ["sg.s1"], [], 5_000, now)? else { assert false; return }
+    assert dagblood.engine.complete_step(srun.id, "s1", t1.dispatch_nonce, "{}", now + 1, t1.claim_epoch)? is .Ok(())
+    let .Some(t2) = dagblood.store.claim_next_task("w1", ["sg.s2"], [], 5_000, now + 2)? else { assert false; return }
+    assert dagblood.engine.complete_step(srun.id, "s2", t2.dispatch_nonce, "{}", now + 3, t2.claim_epoch)? is .Ok(())
+    let .Some(t3) = dagblood.store.claim_next_task("w1", ["sg.s3"], [], 5_000, now + 4)? else { assert false; return }
+    assert dagblood.engine.fail_step(srun.id, "s3", t3.dispatch_nonce, "boom", now + 5, t3.claim_epoch)? is .Ok(())
+    // on_failure handler received its OWN step_state (attempt == 1, task sg.hfail)
+    let hf_att = sql"SELECT attempt FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"hfail"}".scalar<i64>()?
+    assert hf_att == 1
+    // Only c2 is dispatched first (strict reverse-topo sequential!)
+    assert sql"SELECT status FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"c2"}".scalar<str>()? == "running"
+    assert sql"SELECT status FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"c1"}".scalar<str>()? == "pending"
+    let .Some(tc2) = dagblood.store.claim_next_task("w1", ["sg.c2"], [], 5_000, now + 6)? else { assert false; return }
+    assert dagblood.engine.complete_step(srun.id, "c2", tc2.dispatch_nonce, "{}", now + 7, tc2.claim_epoch)? is .Ok(())
+    assert sql"SELECT status FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"c1"}".scalar<str>()? == "running"
+    let .Some(tc1) = dagblood.store.claim_next_task("w1", ["sg.c1"], [], 5_000, now + 8)? else { assert false; return }
+    assert dagblood.engine.complete_step(srun.id, "c1", tc1.dispatch_nonce, "{}", now + 9, tc1.claim_epoch)? is .Ok(())
+    let .Some(thf) = dagblood.store.claim_next_task("w1", ["sg.hfail"], [], 5_000, now + 10)? else { assert false; return }
+    assert dagblood.engine.complete_step(srun.id, "hfail", thf.dispatch_nonce, "{}", now + 11, thf.claim_epoch)? is .Ok(())
+    assert sql"SELECT status FROM runs WHERE id = ${srun.id}".scalar<str>()? == "compensated"
+}
+
+priv fn assert_planner_map_and_futures(now: i64) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // 1. Planner rejects cycle/invalid batch and preserves output_schema + retry on valid batch
+    let plan_wf = "{\"name\":\"w2a_plan\",\"steps\":[{\"id\":\"p\",\"type\":\"planner\",\"task\":\"p.gen\"}]}"
+    assert dagblood.engine.register_workflow(plan_wf, "test", now)? is .Ok(_)
+    let .Ok(pb) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_plan" }, now)? else { assert false; return }
+    let .Some(tpb) = dagblood.store.claim_next_task("w1", ["p.gen"], [], 5_000, now)? else { assert false; return }
+    assert dagblood.engine.complete_step(pb.id, "p", tpb.dispatch_nonce, "{\"steps\":[{\"id\":\"x\",\"task\":\"a.x\",\"depends_on\":[\"y\"]},{\"id\":\"y\",\"task\":\"a.y\",\"depends_on\":[\"x\"]}]}", now + 1, tpb.claim_epoch)? is .Ok(())
+    assert sql"SELECT count(*) FROM events WHERE run_id = ${pb.id} AND event_type = ${"planner.rejected"}".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM step_states WHERE run_id = ${pb.id}".scalar<i64>()? == 1
+
+    let .Ok(pg) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_plan" }, now + 2)? else { assert false; return }
+    let .Some(tpg) = dagblood.store.claim_next_task("w1", ["p.gen"], [], 5_000, now + 2)? else { assert false; return }
+    assert dagblood.engine.complete_step(pg.id, "p", tpg.dispatch_nonce, "{\"steps\":[{\"id\":\"d1\",\"task\":\"d.one\",\"retries\":2,\"output_schema\":{\"type\":\"object\",\"required\":[\"ans\"]}}]}", now + 3, tpg.claim_epoch)? is .Ok(())
+    let .Some(td1) = dagblood.store.claim_next_task("w1", ["d.one"], [], 5_000, now + 4)? else { assert false; return }
+    // Wrong schema triggers retry via step_def_for_run (NOT silent bypass!)
+    assert dagblood.engine.complete_step(pg.id, "d1", td1.dispatch_nonce, "{\"wrong\":1}", now + 5, td1.claim_epoch)? is .Ok(())
+    assert sql"SELECT status FROM step_states WHERE run_id = ${pg.id} AND step_id = ${"d1"}".scalar<str>()? == "retrying"
+
+    // 2. Map children enforce policy/metering/authority and preserve output_schema + retry
+    let map_wf = "{\"name\":\"w2a_map\",\"middleware\":[{\"name\":\"redaction\"}],\"steps\":[{\"id\":\"m\",\"type\":\"map\",\"task\":\"m.item\",\"retries\":1,\"output_schema\":{\"type\":\"object\",\"required\":[\"ok\"]},\"config\":{\"items_path\":\"items\"}}]}"
+    assert dagblood.engine.register_workflow(map_wf, "test", now)? is .Ok(_)
+    let .Ok(mr) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_map", input_json: "{\"items\":[{\"v\":1},{\"v\":2}]}" }, now)? else { assert false; return }
+    let .Some(mt1) = dagblood.store.claim_next_task("w1", ["m.item"], [], 5_000, now)? else { assert false; return }
+    assert sql"SELECT max_attempts FROM step_states WHERE run_id = ${mr.id} AND step_id = ${mt1.step_id}".scalar<i64>()? == 2
+    assert dagblood.engine.complete_step(mr.id, mt1.step_id, mt1.dispatch_nonce, "{\"bad\":true}", now + 1, mt1.claim_epoch)? is .Ok(())
+    assert sql"SELECT status FROM step_states WHERE run_id = ${mr.id} AND step_id = ${mt1.step_id}".scalar<str>()? == "retrying"
+
+    // 3. wait_all child failure cancels siblings as "cancelled" (not "timed_out") and cancels sibling child runs
+    let slow_wf = "{\"name\":\"w2a_slow\",\"steps\":[{\"id\":\"s\",\"task\":\"slow.work\"}]}"
+    let all_wf = "{\"name\":\"w2a_all\",\"steps\":[{\"id\":\"w\",\"type\":\"sub_workflow\",\"config\":{\"workflows\":[\"w2a_slow\",\"w2a_slow\"],\"wait_mode\":\"all\"}}]}"
+    assert dagblood.engine.register_workflow(slow_wf, "test", now)? is .Ok(_)
+    let all_wf2 = "{\"name\":\"w2a_slow2\",\"steps\":[{\"id\":\"s\",\"task\":\"slow2.work\"}]}"
+    assert dagblood.engine.register_workflow(all_wf2, "test", now)? is .Ok(_)
+    let all_ok = "{\"name\":\"w2a_all\",\"steps\":[{\"id\":\"w\",\"type\":\"sub_workflow\",\"config\":{\"workflows\":[\"w2a_slow\",\"w2a_slow2\"],\"wait_mode\":\"all\"}}]}"
+    let _ = all_wf
+    assert dagblood.engine.register_workflow(all_ok, "test", now)? is .Ok(_)
+    let .Ok(ar) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_all" }, now)? else { assert false; return }
+    let .Some(st_s1) = dagblood.store.claim_next_task("w1", ["slow.work"], [], 5_000, now)? else { assert false; return }
+    assert dagblood.engine.fail_step(st_s1.run_id, st_s1.step_id, st_s1.dispatch_nonce, "child boom", now + 1, st_s1.claim_epoch)? is .Ok(())
+    let timed_out_cnt = sql"SELECT count(*) FROM step_futures WHERE run_id = ${ar.id} AND status = ${"timed_out"}".scalar<i64>()?
+    let cancelled_cnt = sql"SELECT count(*) FROM step_futures WHERE run_id = ${ar.id} AND status = ${"cancelled"}".scalar<i64>()?
+    assert timed_out_cnt == 0
+    assert cancelled_cnt >= 1
+}
+
+test "wave2a_engine_integrations_planner_map_saga_controlplane_paused" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Wave2aWorkerHandler } {
+        dagblood.store.migrate()?
+        let now: i64 = 10_000
+        let canary = "SECRET_CANARY_W2A_99"
+        let _ = dagblood.secrets.create_secret("w2a_sec", canary, "admin", now, "test")?
+
+        assert_saga_and_controlplane(now)?
+        assert_planner_map_and_futures(now)?
+
+        // 1. 70 paused-run timers must NOT starve an active run's timer in tick_once
+        let nap_wf = "{\"name\":\"w2a_nap\",\"steps\":[{\"id\":\"sl\",\"type\":\"sleep\",\"config\":{\"duration\":\"10ms\"}}]}"
+        assert dagblood.engine.register_workflow(nap_wf, "test", now)? is .Ok(_)
+        let .Ok(paused_r) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_nap" }, now)? else { assert false; return }
+        let _ = sql"UPDATE runs SET paused = 1, paused_at_ms = $now WHERE id = ${paused_r.id}".exec()?
+        for _i in 0..70 {
+            let _ = sql"INSERT INTO timers (kind, run_id, step_id, attempt, iteration, fire_at_ms, payload_json, fired) VALUES (${"sleep"}, ${paused_r.id}, ${"sl"}, 1, 0, ${now - 100}, ${"{}"}, 0)".exec()?
+        }
+        let .Ok(active_r) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_nap" }, now)? else { assert false; return }
+        let _ = dagblood.engine.tick_once(now + 20)?
+        assert sql"SELECT status FROM runs WHERE id = ${active_r.id}".scalar<str>()? == "completed"
+        assert sql"SELECT status FROM runs WHERE id = ${paused_r.id}".scalar<str>()? == "running"
+
+        // 2. Atomic http_idempotency reservation & legacy redaction & trigger error logging
+        let echo_wf = "{\"name\":\"w2a_echo\",\"steps\":[{\"id\":\"r\",\"type\":\"respond\",\"config\":{\"status\":200,\"body\":{\"ok\":true}}}]}"
+        assert dagblood.engine.register_workflow(echo_wf, "test", now)? is .Ok(_)
+        let .Ok(red_r) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_echo", labels_json: "{\"tok\":\"$canary\"}" }, now)? else { assert false; return }
+        assert !sql"SELECT labels_json FROM runs WHERE id = ${red_r.id}".scalar<str>()?.contains(canary)
+
+        assert dagblood.engine.create_trigger(dagblood.engine.CreateTriggerRequest {
+            id: "w2a_ht",
+            workflow_name: "w2a_echo",
+            kind: "http",
+            config_json: "{\"method\":\"POST\",\"path\":\"w2a-idem\"}",
+        }, "test", now)? is .Ok(_)
+        let m1 = dagblood.engine.start_http_trigger("POST", "/w2a-idem", "", "{\"k\":\"$canary\"}", "w2a-idem-key", now)?
+        let m2 = dagblood.engine.start_http_trigger("POST", "/w2a-idem", "", "{\"k\":\"$canary\"}", "w2a-idem-key", now + 1)?
+        match (m1, m2) {
+            (.Started { run_id: r1, .. }, .Started { run_id: r2, .. }) => assert r1 == r2
+            _ => assert false,
+        }
+        // In-flight placeholder (status_code=0, run_id="") must NOT fall through to start a duplicate run
+        let before_runs = sql"SELECT count(*) FROM runs WHERE workflow_name = ${"w2a_echo"}".scalar<i64>()?
+        let _ = sql"INSERT INTO http_idempotency (idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms) VALUES (${"w2a-inflight"}, ${""}, 0, ${"application/json"}, ${"{}"}, ${""}, ${now + 60_000})".exec()?
+        let m3 = dagblood.engine.start_http_trigger("POST", "/w2a-idem", "", "{}", "w2a-inflight", now + 2)?
+        assert m3 is .NotFound
+        assert sql"SELECT count(*) FROM runs WHERE workflow_name = ${"w2a_echo"}".scalar<i64>()? == before_runs
+        assert sql"SELECT count(*) FROM trigger_history WHERE trigger_id = ${"w2a_ht"} AND payload_json LIKE ${"%$canary%"}".scalar<i64>()? == 0
+        let _ = dagblood.engine.publish_subject_event("w2a.audit", "{\"secret\":\"$canary\"}", now)?
+        assert sql"SELECT count(*) FROM subject_events WHERE payload_json LIKE ${"%$canary%"}".scalar<i64>()? == 0
+
+        // 3. Worker SDK v2 default protocol_version + poll_once_checked + typed TaskContext helpers
+        let sdk_wf = "{\"name\":\"w2a_sdk\",\"steps\":[{\"id\":\"s\",\"task\":\"sdk.v2\"}]}"
+        assert dagblood.engine.register_workflow(sdk_wf, "test", now)? is .Ok(_)
+        let .Ok(wrun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_sdk" }, now)? else { assert false; return }
+        let .Some(wrow) = dagblood.store.claim_next_task("wv2-ctx", ["sdk.v2"], [], 5_000, now + 40)? else { assert false; return }
+        let tctx = dagblood.worker.task_context_from_row(wrow)
+        assert tctx.heartbeat(60_000, now + 45)?
+        assert tctx.record_effect("eff_w2a", "{\"v\":7}", now + 45)? is .Ok(_)
+        assert tctx.append_stream("idem_w2a", "stream.chunk", "{\"n\":1}", now + 45)? is .Ok(_)
+        assert tctx.report_usage(12, 0.01, 64, 1, now + 45)? is .Ok(_)
+        assert dagblood.engine.complete_step(wrun.id, "s", wrow.dispatch_nonce, "{\"done\":true}", now + 46, wrow.claim_epoch)? is .Ok(())
+
+        let .Ok(wrun2) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "w2a_sdk" }, now + 47)? else { assert false; return }
+        let wcfg = dagblood.worker.WorkerConfig { worker_id: "wv2-1", task_names: ["sdk.v2"] }
+        assert wcfg.protocol_version == "v2"
+        assert dagblood.worker.poll_once_checked(wcfg, now + 50)? is .Ok(true)
+        assert sql"SELECT output_json FROM step_states WHERE run_id = ${wrun2.id} AND step_id = ${"s"}".scalar<str>()?.contains("\"ver\":\"v2\"")
+        assert sql"SELECT protocol_version FROM workers WHERE worker_id = ${"wv2-1"}".scalar<str>()? == "v2"
+    }
+}

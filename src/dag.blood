@@ -1,6 +1,6 @@
 namespace dagblood.dag
 
-/// Execution semantics for a DAG step (all 10 dagnats step types).
+/// Execution semantics for a DAG step (all 10 dagnats step types + first-class `state_graph`).
 @derive(Copy, Eq, Show)
 pub enum StepType {
     Normal,
@@ -13,6 +13,7 @@ pub enum StepType {
     Approval,
     Planner,
     Respond,
+    StateGraph,
 }
 
 pub fn StepType.as_str(t: StepType) -> str {
@@ -27,6 +28,7 @@ pub fn StepType.as_str(t: StepType) -> str {
         .Approval => "approval"
         .Planner => "planner"
         .Respond => "respond"
+        .StateGraph => "state_graph"
     }
 }
 
@@ -42,6 +44,7 @@ pub fn StepType.parse(s: str) -> Option<StepType> {
         "approval" => .Some(.Approval)
         "planner" => .Some(.Planner)
         "respond" => .Some(.Respond)
+        "state_graph" => .Some(.StateGraph)
         _ => .None
     }
 }
@@ -50,7 +53,7 @@ pub fn StepType.parse(s: str) -> Option<StepType> {
 pub fn StepType.requires_task(t: StepType) -> bool {
     match t {
         .Normal | .AgentLoop | .Agent | .Map | .Planner => true
-        .Sleep | .WaitForEvent | .Approval | .SubWorkflow | .Respond => false
+        .Sleep | .WaitForEvent | .Approval | .SubWorkflow | .Respond | .StateGraph => false
     }
 }
 
@@ -330,6 +333,85 @@ pub struct RespondConfig {
     pub headers: Vec<(str, str)> = [],
 }
 
+/// One node inside a first-class `state_graph` step definition.
+pub struct StateGraphNodeSpec {
+    pub id: str,
+    pub task: str = "",
+    pub next_node: str = "",
+    pub pause_before: bool = false,
+    pub terminal: bool = false,
+}
+
+pub fn StateGraphNodeSpec.dup(n: StateGraphNodeSpec) -> StateGraphNodeSpec {
+    StateGraphNodeSpec {
+        id: n.id.clone(),
+        task: n.task.clone(),
+        next_node: n.next_node.clone(),
+        pause_before: n.pause_before,
+        terminal: n.terminal,
+    }
+}
+
+/// Config for first-class `state_graph` steps executing checkpointed cyclic graphs over SQLite.
+pub struct StateGraphStepConfig {
+    pub graph_name: str,
+    pub entry_node: str,
+    pub max_steps: i64 = 16,
+    pub nodes: Vec<StateGraphNodeSpec> = [],
+}
+
+pub fn StateGraphStepConfig.dup(c: StateGraphStepConfig) -> StateGraphStepConfig {
+    let nodes: Vec<StateGraphNodeSpec> = []
+    for n in c.nodes { nodes.push(n.dup()) }
+    StateGraphStepConfig {
+        graph_name: c.graph_name.clone(),
+        entry_node: c.entry_node.clone(),
+        max_steps: c.max_steps,
+        nodes: move nodes,
+    }
+}
+
+pub fn StateGraphStepConfig.find_node(c: StateGraphStepConfig, node_id: str) -> Option<StateGraphNodeSpec> {
+    for n in c.nodes {
+        if n.id == node_id {
+            return .Some(n.dup())
+        }
+    }
+    .None
+}
+
+pub fn StateGraphStepConfig.to_json(c: StateGraphStepConfig) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"graph_name\":")
+    out.push_str(dagblood.json.quote(c.graph_name))
+    out.push_str(",\"entry_node\":")
+    out.push_str(dagblood.json.quote(c.entry_node))
+    out.push_str(",\"max_steps\":${c.max_steps},\"nodes\":[")
+    for i in 0..c.nodes.len() {
+        if i > 0 { out.push_byte(',') }
+        let n = c.nodes[i]
+        out.push_str("{\"id\":")
+        out.push_str(dagblood.json.quote(n.id))
+        if !n.task.is_empty() {
+            out.push_str(",\"task\":")
+            out.push_str(dagblood.json.quote(n.task))
+        }
+        if !n.next_node.is_empty() {
+            out.push_str(",\"next_node\":")
+            out.push_str(dagblood.json.quote(n.next_node))
+        }
+        if n.pause_before {
+            out.push_str(",\"pause_before\":true")
+        }
+        if n.terminal {
+            out.push_str(",\"terminal\":true")
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.finish()
+}
+
 /// Inline trigger declaration inside a workflow JSON definition.
 pub struct TriggerDef {
     pub id: str = "",
@@ -563,11 +645,77 @@ pub fn WorkflowDef.find_step(wf: WorkflowDef, step_id: str) -> Option<StepDef> {
     .None
 }
 
+priv fn write_canonical_json(v: dagblood.json.JsonVal, mut out: std.text.Builder) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_str("$n")
+        .Num(f) => out.push_str("$f")
+        .Str(s) => out.push_str(dagblood.json.quote(s))
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_canonical_json(items[i].dup(), mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj(entries) => {
+            let sorted: Vec<(str, dagblood.json.JsonVal)> = []
+            for e in entries {
+                sorted.push((e.0.clone(), e.1.dup()))
+            }
+            let n = sorted.len()
+            let i: u64 = 1
+            while i < n {
+                let cur_k = sorted[i].0.clone()
+                let cur_v = sorted[i].1.dup()
+                let j = i
+                while j > 0 && sorted[j - 1].0 > cur_k {
+                    sorted[j] = (sorted[j - 1].0.clone(), sorted[j - 1].1.dup())
+                    j -= 1
+                }
+                sorted[j] = (cur_k, cur_v)
+                i += 1
+            }
+            out.push_byte('{')
+            for k in 0..n {
+                if k > 0 { out.push_byte(',') }
+                out.push_str(dagblood.json.quote(sorted[k].0))
+                out.push_byte(':')
+                write_canonical_json(sorted[k].1.dup(), mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Produce deterministic compact JSON with lexicographically sorted object keys.
+/// Falls back to the trimmed raw string if input is not valid JSON.
+pub fn canonical_json(raw: str) -> str {
+    let parsed: Option<dagblood.json.JsonVal> = try dagblood.json.parse(raw)
+    match parsed {
+        .Some(v) => {
+            let out = std.text.Builder.new()
+            write_canonical_json(v, mut out)
+            out.finish()
+        }
+        .None => raw.trim().clone(),
+    }
+}
+
 /// Compute a deterministic BLAKE3 hex hash for a workflow definition JSON.
+/// Canonicalizes object key order and whitespace so cosmetic changes do not mint spurious revisions.
 pub fn def_hash(def_json: str) -> str {
-    let raw = std.bytes.of_str(def_json)
+    let canon = canonical_json(def_json)
+    let raw = std.bytes.of_str(canon)
     let digest = std.hash.blake3(raw.view_of())
     dagblood.html.to_hex(digest)
+}
+
+/// Compute a deterministic canonical BLAKE3 hex hash from a parsed `WorkflowDef`.
+pub fn canonical_def_hash(wf: WorkflowDef) -> str {
+    def_hash(wf.to_json())
 }
 
 /// Parse a duration JSON field which may be a Go duration string ("5m") or integer ms.
@@ -714,6 +862,45 @@ pub fn parse_respond_config(config_json: str) -> RespondConfig fails { dagblood.
     }
 }
 
+/// Parse a `StateGraphStepConfig` from JSON text.
+pub fn parse_state_graph_config(config_json: str) -> StateGraphStepConfig fails { dagblood.json.JsonError } {
+    if config_json.trim().is_empty() {
+        fail dagblood.json.JsonError { message: "state_graph config must not be empty" }
+    }
+    let v = dagblood.json.parse(config_json)?
+    if !(v is .Obj(_)) {
+        fail dagblood.json.JsonError { message: "state_graph config must be a JSON object" }
+    }
+    let graph_name = v.str_or("graph_name", "")
+    let entry_node = v.str_or("entry_node", "")
+    let max_steps = v.i64_or("max_steps", 16)
+    let nodes: Vec<StateGraphNodeSpec> = []
+    match v.get("nodes") {
+        .Some(.Arr(items)) => {
+            for item in items {
+                if !(item is .Obj(_)) {
+                    fail dagblood.json.JsonError { message: "state_graph.nodes entries must be objects" }
+                }
+                nodes.push(StateGraphNodeSpec {
+                    id: item.str_or("id", ""),
+                    task: item.str_or("task", ""),
+                    next_node: item.str_or("next_node", ""),
+                    pause_before: item.bool_or("pause_before", false),
+                    terminal: item.bool_or("terminal", false),
+                })
+            }
+        }
+        .None | .Some(.Null) => ()
+        _ => fail dagblood.json.JsonError { message: "state_graph.nodes must be an array" },
+    }
+    StateGraphStepConfig {
+        graph_name,
+        entry_node,
+        max_steps,
+        nodes: move nodes,
+    }
+}
+
 /// Parse a `WorkflowDef` from JSON text.
 // bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
 pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonError } {
@@ -739,12 +926,7 @@ pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonEr
         _ => ConcurrencyLimit {}
     }
 
-    let cancel_on: Vec<str> = []
-    if v.get("cancel_on") is .Some(.Arr(items)) {
-        for item in items {
-            if item is .Str(s) { cancel_on.push(s.clone()) }
-        }
-    }
+    let (cancel_on, _) = parse_opt_str_array_field(v, "cancel_on")?
 
     let labels: Vec<(str, str)> = []
     if v.get("labels") is .Some(.Obj(entries)) {
@@ -757,9 +939,13 @@ pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonEr
     }
 
     let triggers: Vec<TriggerDef> = []
-    if v.get("triggers") is .Some(.Arr(items)) {
-        for item in items {
-            if item is .Obj(_) {
+    match v.get("triggers") {
+        .None | .Some(.Null) => ()
+        .Some(.Arr(items)) => {
+            for item in items {
+                if !(item is .Obj(_)) {
+                    fail dagblood.json.JsonError { message: "each trigger must be a JSON object" }
+                }
                 let kind = item.str_or("kind", item.str_or("type", ""))
                 let id = item.str_or("id", "")
                 let enabled = item.bool_or("enabled", true)
@@ -770,6 +956,7 @@ pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonEr
                 triggers.push(TriggerDef { id, kind, config_json: cfg, enabled })
             }
         }
+        _ => fail dagblood.json.JsonError { message: "field 'triggers' must be an array of objects" },
     }
 
     let steps: Vec<StepDef> = []
@@ -910,12 +1097,7 @@ priv fn parse_step_val(item: dagblood.json.JsonVal) -> StepDef fails { dagblood.
     let .Some(step_type) = StepType.parse(type_str) else {
         fail dagblood.json.JsonError { message: "step '$id': unknown type '$type_str'" }
     }
-    let depends_on: Vec<str> = []
-    if item.get("depends_on") is .Some(.Arr(arr)) {
-        for d in arr {
-            if d is .Str(s) { depends_on.push(s.clone()) }
-        }
-    }
+    let (depends_on, _) = parse_opt_str_array_field(item, "depends_on")?
     let retries = item.i64_or("retries", 0)
     let timeout_ms = parse_duration_field(item, "timeout")?
     let config_json = match item.get("config") {
@@ -1059,21 +1241,290 @@ pub fn WorkflowBuilder.agent_loop(
     move b
 }
 
+pub fn WorkflowBuilder.with_grants(move b: WorkflowBuilder, grants: Vec<str>) -> WorkflowBuilder {
+    b.wf.grants = grants.clone()
+    b.wf.has_grants = true
+    move b
+}
+
+pub fn WorkflowBuilder.with_middleware_json(move b: WorkflowBuilder, middleware_json: str) -> WorkflowBuilder {
+    b.wf.middleware_json = middleware_json.clone()
+    move b
+}
+
+pub fn WorkflowBuilder.with_workspace(move b: WorkflowBuilder, move ws: WorkspaceConfig) -> WorkflowBuilder {
+    b.wf.workspace = .Some(move ws)
+    move b
+}
+
+pub fn WorkflowBuilder.with_quotas(move b: WorkflowBuilder, q: QuotaConfig) -> WorkflowBuilder {
+    b.wf.quotas = .Some(q)
+    move b
+}
+
+pub fn WorkflowBuilder.with_default_retry(move b: WorkflowBuilder, retry: RetryPolicy) -> WorkflowBuilder {
+    b.wf.default_retry = .Some(retry)
+    move b
+}
+
+pub fn WorkflowBuilder.with_cancel_on(move b: WorkflowBuilder, cancel_on: Vec<str>) -> WorkflowBuilder {
+    b.wf.cancel_on = cancel_on.clone()
+    move b
+}
+
+pub fn WorkflowBuilder.with_label(move b: WorkflowBuilder, key: str, value: str) -> WorkflowBuilder {
+    b.wf.labels.push((key.clone(), value.clone()))
+    move b
+}
+
+pub fn WorkflowBuilder.with_trigger(move b: WorkflowBuilder, move trig: TriggerDef) -> WorkflowBuilder {
+    b.wf.triggers.push(move trig)
+    move b
+}
+
+pub fn WorkflowBuilder.task_pinned(
+    move b: WorkflowBuilder,
+    id: str,
+    tool_name: str,
+    tool_version: str,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .Normal,
+        tool: .Some(ToolPin { name: tool_name.clone(), version: tool_version.clone() }),
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.sleep(
+    move b: WorkflowBuilder,
+    id: str,
+    duration: str,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = "{\"duration\":${dagblood.json.quote(duration)}}"
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .Sleep,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.wait_for_event(
+    move b: WorkflowBuilder,
+    id: str,
+    signal: str,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = "{\"signal\":${dagblood.json.quote(signal)}}"
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .WaitForEvent,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.wait_all_signals(
+    move b: WorkflowBuilder,
+    id: str,
+    signals: Vec<str>,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = WaitForEventConfig { signals: signals.clone(), has_signals: true, wait_mode: "all" }.to_json()
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .WaitForEvent,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.wait_any_signals(
+    move b: WorkflowBuilder,
+    id: str,
+    signals: Vec<str>,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = WaitForEventConfig { signals: signals.clone(), has_signals: true, wait_mode: "any" }.to_json()
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .WaitForEvent,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.sub_workflow(
+    move b: WorkflowBuilder,
+    id: str,
+    wf_name: str,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = "{\"workflow\":${dagblood.json.quote(wf_name)}}"
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .SubWorkflow,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.wait_all_workflows(
+    move b: WorkflowBuilder,
+    id: str,
+    workflows: Vec<str>,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = SubWorkflowConfig { workflows: workflows.clone(), has_workflows: true, wait_mode: "all" }.to_json()
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .SubWorkflow,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.wait_any_workflows(
+    move b: WorkflowBuilder,
+    id: str,
+    workflows: Vec<str>,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = SubWorkflowConfig { workflows: workflows.clone(), has_workflows: true, wait_mode: "any" }.to_json()
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .SubWorkflow,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.approval(
+    move b: WorkflowBuilder,
+    id: str,
+    prompt: str,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = "{\"subject\":${dagblood.json.quote(prompt)}}"
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .Approval,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.map(
+    move b: WorkflowBuilder,
+    id: str,
+    items_path: str,
+    task: str,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = "{\"items_path\":${dagblood.json.quote(items_path)}}"
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        task: task.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .Map,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.respond(
+    move b: WorkflowBuilder,
+    id: str,
+    status: i64,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    let cfg = "{\"status\":$status}"
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .Respond,
+        config_json: cfg,
+    })
+    move b
+}
+
+pub fn WorkflowBuilder.state_graph(
+    move b: WorkflowBuilder,
+    id: str,
+    move cfg: StateGraphStepConfig,
+    depends_on: Vec<str> = [],
+) -> WorkflowBuilder {
+    b.wf.steps.push(StepDef {
+        id: id.clone(),
+        depends_on: depends_on.clone(),
+        step_type: .StateGraph,
+        config_json: cfg.to_json(),
+    })
+    move b
+}
+
 pub fn WorkflowBuilder.build(move b: WorkflowBuilder) -> WorkflowDef fails { ValidationError } {
     validate(b.wf)?
     move b.wf
 }
 
-/// Serialize a `WorkflowDef` to canonical JSON (used by builder & API).
-pub fn WorkflowDef.to_json(wf: WorkflowDef) -> str {
-    let out = std.text.Builder.new()
-    out.push_str("{\"name\":")
-    out.push_str(dagblood.json.quote(wf.name))
-    out.push_str(",\"version\":")
-    out.push_str(dagblood.json.quote(wf.version))
+priv fn push_retry_json(mut out: std.text.Builder, r: RetryPolicy) {
+    out.push_str("{\"max_attempts\":${r.max_attempts},\"strategy\":")
+    out.push_str(dagblood.json.quote(r.strategy.as_str()))
+    if r.initial_delay_ms > 0 {
+        out.push_str(",\"initial_delay\":")
+        out.push_str(dagblood.json.quote(dagblood.duration.format_ms(r.initial_delay_ms)))
+    }
+    if r.max_delay_ms > 0 {
+        out.push_str(",\"max_delay\":")
+        out.push_str(dagblood.json.quote(dagblood.duration.format_ms(r.max_delay_ms)))
+    }
+    if r.multiplier != 0.0 {
+        out.push_str(",\"multiplier\":${r.multiplier}")
+    }
+    out.push_byte('}')
+}
+
+priv fn push_triggers_json(mut out: std.text.Builder, triggers: Vec<TriggerDef>) {
+    out.push_byte('[')
+    for i in 0..triggers.len() {
+        if i > 0 { out.push_byte(',') }
+        let t = triggers[i]
+        out.push_str("{\"id\":")
+        out.push_str(dagblood.json.quote(t.id))
+        out.push_str(",\"kind\":")
+        out.push_str(dagblood.json.quote(t.kind))
+        out.push_str(",\"enabled\":${t.enabled},\"config\":")
+        let cfg = if t.config_json.trim().is_empty() { "{}" } else { t.config_json }
+        out.push_str(cfg)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn push_wf_meta_json(mut out: std.text.Builder, wf: WorkflowDef) {
     if wf.timeout_ms > 0 {
         out.push_str(",\"timeout\":")
         out.push_str(dagblood.json.quote(dagblood.duration.format_ms(wf.timeout_ms)))
+    }
+    if wf.priority != 0 {
+        out.push_str(",\"priority\":${wf.priority}")
+    }
+    if wf.default_retry is .Some(dr) {
+        out.push_str(",\"default_retry\":")
+        push_retry_json(mut out, dr)
     }
     if wf.concurrency.max_runs > 0 || wf.concurrency.max_steps > 0 {
         out.push_str(",\"concurrency\":{\"max_runs\":${wf.concurrency.max_runs},\"max_steps\":${wf.concurrency.max_steps}}")
@@ -1082,6 +1533,24 @@ pub fn WorkflowDef.to_json(wf: WorkflowDef) -> str {
         out.push_str(",\"cancel_on\":")
         out.push_str(dagblood.json.str_array_json(wf.cancel_on))
     }
+    if !wf.labels.is_empty() {
+        out.push_str(",\"labels\":")
+        out.push_str(dagblood.json.str_map_json(wf.labels))
+    }
+    if !wf.triggers.is_empty() {
+        out.push_str(",\"triggers\":")
+        push_triggers_json(mut out, wf.triggers)
+    }
+}
+
+/// Serialize a `WorkflowDef` losslessly to compact JSON (used by builder & API).
+pub fn WorkflowDef.to_json(wf: WorkflowDef) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"name\":")
+    out.push_str(dagblood.json.quote(wf.name))
+    out.push_str(",\"version\":")
+    out.push_str(dagblood.json.quote(wf.version))
+    push_wf_meta_json(mut out, wf)
     if wf.has_grants {
         out.push_str(",\"grants\":")
         out.push_str(dagblood.json.str_array_json(wf.grants))
@@ -1130,6 +1599,87 @@ priv fn push_workspace_json(mut out: std.text.Builder, ws: WorkspaceConfig) {
     out.push_byte('}')
 }
 
+priv fn push_skip_if_json(mut out: std.text.Builder, sc: ParentCond) {
+    out.push_str(",\"skip_if\":{\"step_id\":")
+    out.push_str(dagblood.json.quote(sc.step_id))
+    out.push_str(",\"field\":")
+    out.push_str(dagblood.json.quote(sc.field))
+    out.push_str(",\"op\":")
+    out.push_str(dagblood.json.quote(sc.op))
+    out.push_str(",\"value\":")
+    out.push_str(if sc.value_json.trim().is_empty() { "null" } else { sc.value_json })
+    out.push_byte('}')
+}
+
+priv fn push_step_limits_json(mut out: std.text.Builder, st: StepDef) {
+    if st.retries > 0 {
+        out.push_str(",\"retries\":${st.retries}")
+    }
+    if st.retry is .Some(rp) {
+        out.push_str(",\"retry\":")
+        push_retry_json(mut out, rp)
+    }
+    if st.rate_limit is .Some(rl) {
+        out.push_str(",\"rate_limit\":{\"limit\":${rl.limit},\"period\":")
+        out.push_str(dagblood.json.quote(dagblood.duration.format_ms(rl.period_ms)))
+        out.push_byte('}')
+    }
+    if st.keyed_rate_limit is .Some(krl) {
+        out.push_str(",\"keyed_rate_limit\":{\"key\":")
+        out.push_str(dagblood.json.quote(krl.key))
+        out.push_str(",\"limit\":${krl.limit},\"period\":")
+        out.push_str(dagblood.json.quote(dagblood.duration.format_ms(krl.period_ms)))
+        out.push_str(",\"units\":${krl.units}}")
+    }
+    if st.max_task_concurrency > 0 {
+        out.push_str(",\"max_task_concurrency\":${st.max_task_concurrency}")
+    }
+    if st.singleton { out.push_str(",\"singleton\":true") }
+    if st.sticky { out.push_str(",\"sticky\":true") }
+    if st.priority != 0 { out.push_str(",\"priority\":${st.priority}") }
+}
+
+priv fn push_step_governance_json(mut out: std.text.Builder, st: StepDef) {
+    if !st.worker_group.is_empty() {
+        out.push_str(",\"worker_group\":")
+        out.push_str(dagblood.json.quote(st.worker_group))
+    }
+    if !st.on_failure.is_empty() {
+        out.push_str(",\"on_failure\":")
+        out.push_str(dagblood.json.quote(st.on_failure))
+    }
+    if !st.compensate.is_empty() {
+        out.push_str(",\"compensate\":")
+        out.push_str(dagblood.json.quote(st.compensate))
+    }
+    if !st.required_capabilities.is_empty() {
+        out.push_str(",\"required_capabilities\":")
+        out.push_str(dagblood.json.str_array_json(st.required_capabilities))
+    }
+    if st.has_grants {
+        out.push_str(",\"grants\":")
+        out.push_str(dagblood.json.str_array_json(st.grants))
+    }
+    if !st.output_schema_json.is_empty() {
+        out.push_str(",\"output_schema\":")
+        out.push_str(st.output_schema_json)
+    }
+    if st.tool is .Some(tp) {
+        out.push_str(",\"tool\":{\"name\":")
+        out.push_str(dagblood.json.quote(tp.name))
+        out.push_str(",\"version\":")
+        out.push_str(dagblood.json.quote(tp.version))
+        out.push_byte('}')
+    }
+}
+
+/// Serialize a single `StepDef` losslessly to compact JSON.
+pub fn StepDef.to_json(st: StepDef) -> str {
+    let out = std.text.Builder.new()
+    push_step_json(mut out, st)
+    out.finish()
+}
+
 priv fn push_step_json(mut out: std.text.Builder, st: StepDef) {
     out.push_str("{\"id\":")
     out.push_str(dagblood.json.quote(st.id))
@@ -1151,32 +1701,14 @@ priv fn push_step_json(mut out: std.text.Builder, st: StepDef) {
         out.push_str(",\"config\":")
         out.push_str(st.config_json)
     }
-    if !st.worker_group.is_empty() {
-        out.push_str(",\"worker_group\":")
-        out.push_str(dagblood.json.quote(st.worker_group))
+    if st.skip_if is .Some(sc) {
+        push_skip_if_json(mut out, sc)
     }
-    if !st.on_failure.is_empty() {
-        out.push_str(",\"on_failure\":")
-        out.push_str(dagblood.json.quote(st.on_failure))
+    if !st.metadata.is_empty() {
+        out.push_str(",\"metadata\":")
+        out.push_str(dagblood.json.str_map_json(st.metadata))
     }
-    if !st.compensate.is_empty() {
-        out.push_str(",\"compensate\":")
-        out.push_str(dagblood.json.quote(st.compensate))
-    }
-    if !st.required_capabilities.is_empty() {
-        out.push_str(",\"required_capabilities\":")
-        out.push_str(dagblood.json.str_array_json(st.required_capabilities))
-    }
-    if st.has_grants {
-        out.push_str(",\"grants\":")
-        out.push_str(dagblood.json.str_array_json(st.grants))
-    }
-    if st.tool is .Some(tp) {
-        out.push_str(",\"tool\":{\"name\":")
-        out.push_str(dagblood.json.quote(tp.name))
-        out.push_str(",\"version\":")
-        out.push_str(dagblood.json.quote(tp.version))
-        out.push_byte('}')
-    }
+    push_step_limits_json(mut out, st)
+    push_step_governance_json(mut out, st)
     out.push_byte('}')
 }

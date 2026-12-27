@@ -35,7 +35,7 @@ pub fn create_trigger(
         return .Err(dagblood.errors.EngineError.not_found("workflow '${req.workflow_name}' not found"))
     }
     let kind = req.kind.trim()
-    if kind != "cron" && kind != "webhook" && kind != "subject" && kind != "http" && kind != "run_terminal" {
+    if kind != "cron" && kind != "webhook" && kind != "subject" && kind != "http" && kind != "run_terminal" && kind != "event" {
         return .Err(dagblood.errors.EngineError.bad_request("unknown trigger kind '$kind'"))
     }
     let cfg_val = try { dagblood.json.parse(req.config_json)? } catch {
@@ -74,6 +74,12 @@ pub fn create_trigger(
             let src = cfg_val.str_or("source_workflow", cfg_val.str_or("workflow", ""))
             if src.is_empty() {
                 return .Err(dagblood.errors.EngineError.bad_request("run_terminal trigger requires 'source_workflow'"))
+            }
+        }
+        "event" => {
+            let pat = cfg_val.str_or("event", cfg_val.str_or("event_type", cfg_val.str_or("pattern", "")))
+            if pat.trim().is_empty() || !dagblood.subject.is_valid_pattern(pat) {
+                return .Err(dagblood.errors.EngineError.bad_request("event trigger requires a valid non-empty event pattern, got '$pat'"))
             }
         }
         _ => ()
@@ -164,7 +170,17 @@ priv fn record_trigger_history(
     payload_json: str,
     now_ms: i64,
 ) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO trigger_history (trigger_id, run_id, status, payload_json, fired_at_ms) VALUES ($trigger_id, $run_id, $status, $payload_json, $now_ms)".exec()?
+    let safe_payload = dagblood.store.redact_text(payload_json)?
+    let _ = sql"INSERT INTO trigger_history (trigger_id, run_id, status, payload_json, fired_at_ms) VALUES ($trigger_id, $run_id, $status, $safe_payload, $now_ms)".exec()?
+}
+
+priv fn record_trigger_failure(
+    trigger_id: str,
+    err: dagblood.errors.EngineError,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let err_payload = "{\"error\":${dagblood.json.quote(err.message)},\"code\":${dagblood.json.quote(err.code)}}"
+    record_trigger_history(trigger_id, "", "failed", err_payload, now_ms)?
 }
 
 /// Manually fire an existing trigger with an optional JSON payload.
@@ -191,7 +207,10 @@ pub fn fire_trigger_manual(
             dagblood.store.record_audit(actor, "trigger.fire", "trigger", id, "{\"run_id\":${dagblood.json.quote(run.id)}}", now_ms)?
             .Ok(move run)
         }
-        .Err(e) => .Err(e)
+        .Err(e) => {
+            record_trigger_failure(id, e, now_ms)?
+            .Err(e)
+        }
     }
 }
 
@@ -231,7 +250,7 @@ pub fn fire_webhook(
                     record_trigger_history(trg.id, run.id, "fired", body, now_ms)?
                     started.push(run.id)
                 }
-                .Err(_) => ()
+                .Err(e) => record_trigger_failure(trg.id, e, now_ms)?
             }
         }
     }
@@ -248,14 +267,15 @@ pub fn publish_subject_event(
         return .Err(dagblood.errors.EngineError.bad_request("invalid subject '$subject'"))
     }
     let body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
-    let _ = sql"INSERT INTO subject_events (subject, payload_json, created_at_ms) VALUES ($subject, $body, $now_ms)".exec()?
+    let safe_body = dagblood.store.redact_text(body)?
+    let _ = sql"INSERT INTO subject_events (subject, payload_json, created_at_ms) VALUES ($subject, $safe_body, $now_ms)".exec()?
     let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"subject"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
     let started: Vec<str> = []
     for trg in triggers {
         let cfg = try { dagblood.json.parse(trg.config_json)? } catch { _ => continue }
         let pattern = cfg.str_or("subject", cfg.str_or("filter", ""))
         if dagblood.subject.matches(pattern, subject) {
-            let envelope = "{\"subject\":${dagblood.json.quote(subject)},\"payload\":$body}"
+            let envelope = "{\"subject\":${dagblood.json.quote(subject)},\"payload\":$safe_body}"
             match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
                 workflow_name: trg.workflow_name.clone(),
                 input_json: envelope.clone(),
@@ -266,7 +286,7 @@ pub fn publish_subject_event(
                     record_trigger_history(trg.id, run.id, "fired", envelope, now_ms)?
                     started.push(run.id)
                 }
-                .Err(_) => ()
+                .Err(e) => record_trigger_failure(trg.id, e, now_ms)?
             }
         }
     }
@@ -313,9 +333,53 @@ pub fn fire_run_terminal(
                 let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = ${trg.id}".exec()?
                 record_trigger_history(trg.id, child.id, "fired", payload, now_ms)?
             }
-            .Err(_) => ()
+            .Err(e) => record_trigger_failure(trg.id, e, now_ms)?
         }
     }
+}
+
+/// Fire reactive `event` triggers subscribed to unified `events` (`event_type` wildcard via `dagblood.subject.matches`).
+/// Enforces `MAX_TRIGGER_DEPTH` and skips `trigger.*` recursion.
+pub fn fire_event_triggers(
+    event_type: str,
+    run_id: str,
+    payload_json: str,
+    depth: i64,
+    now_ms: i64,
+) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let started: Vec<str> = []
+    if depth >= MAX_TRIGGER_DEPTH || event_type.is_empty() || event_type.starts_with("trigger.") {
+        return move started
+    }
+    let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"event"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
+    if triggers.is_empty() {
+        return move started
+    }
+    let raw_body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
+    let safe_body = dagblood.store.redact_text(raw_body)?
+    let safe_val = dagblood.futures.safe_raw_json(safe_body)
+    let envelope = "{\"event_type\":${dagblood.json.quote(event_type)},\"source_run_id\":${dagblood.json.quote(run_id)},\"payload\":$safe_val}"
+    for trg in triggers {
+        let cfg = try { dagblood.json.parse(trg.config_json)? } catch { _ => continue }
+        let pat = cfg.str_or("event", cfg.str_or("event_type", cfg.str_or("pattern", "")))
+        if pat.is_empty() || !dagblood.subject.matches(pat, event_type) {
+            continue
+        }
+        match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+            workflow_name: trg.workflow_name.clone(),
+            input_json: envelope.clone(),
+            trigger_id: trg.id.clone(),
+            trigger_depth: depth + 1,
+        }, now_ms)? {
+            .Ok(child) => {
+                let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = ${trg.id}".exec()?
+                record_trigger_history(trg.id, child.id, "fired", envelope, now_ms)?
+                started.push(child.id)
+            }
+            .Err(e) => record_trigger_failure(trg.id, e, now_ms)?
+        }
+    }
+    move started
 }
 
 /// Result of matching a synchronous HTTP durable endpoint trigger.
@@ -325,25 +389,10 @@ pub enum HttpTriggerMatch {
     Started { run_id: str, timeout_ms: i64 },
 }
 
-/// Match `(method, /api/{path})` against enabled `http` triggers, honor `Idempotency-Key`,
-/// and start a durable run whose `respond` step populates `http_responses`.
-pub fn start_http_trigger(
+priv fn match_http_trigger_row(
     method: str,
-    path: str,
-    query: str,
-    body: str,
-    idem_key: str,
-    now_ms: i64,
-) -> HttpTriggerMatch needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let target = normalize_path(path)
-    // Check cached idempotent response first
-    if !idem_key.is_empty() {
-        let cached = sql"SELECT idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms FROM http_idempotency WHERE idem_key = $idem_key AND expires_at_ms > $now_ms".query_opt<dagblood.store.HttpIdempotencyRow>()?
-        if cached is .Some(row) {
-            return .Cached(move row)
-        }
-    }
-
+    target: str,
+) -> Option<(dagblood.store.TriggerRow, i64)> needs { sql.Db } fails { sql.Error } {
     let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"http"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
     for trg in triggers {
         let cfg = try { dagblood.json.parse(trg.config_json)? } catch { _ => continue }
@@ -354,29 +403,133 @@ pub fn start_http_trigger(
                 .Some(ts) => dagblood.duration.parse_ms_or(ts, 15_000)
                 .None => cfg.i64_or("timeout_ms", 15_000)
             }
-            let body_json = if body.trim().is_empty() {
-                "null"
-            } else {
-                let parsed = try { dagblood.json.parse(body)? } catch { _ => .Str(body.clone()) }
-                parsed.to_json()
-            }
-            let envelope = "{\"method\":${dagblood.json.quote(method)},\"path\":${dagblood.json.quote(target)},\"query\":${dagblood.json.quote(query)},\"body\":$body_json}"
-            match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+            let owned = dagblood.store.TriggerRow {
+                id: trg.id.clone(),
                 workflow_name: trg.workflow_name.clone(),
-                input_json: envelope.clone(),
-                trigger_id: trg.id.clone(),
-                idempotency_key: idem_key.clone(),
-            }, now_ms)? {
-                .Ok(run) => {
-                    let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = ${trg.id}".exec()?
-                    record_trigger_history(trg.id, run.id, "fired", envelope, now_ms)?
-                    return .Started { run_id: run.id, timeout_ms }
-                }
-                .Err(_) => ()
+                kind: trg.kind.clone(),
+                config_json: trg.config_json.clone(),
+                enabled: trg.enabled,
+                last_fired_ms: trg.last_fired_ms,
+                next_fire_ms: trg.next_fire_ms,
+                created_at_ms: trg.created_at_ms,
             }
+            return .Some((move owned, timeout_ms))
         }
     }
-    .NotFound
+    .None
+}
+
+priv fn try_start_http_trigger_tx(
+    trg: dagblood.store.TriggerRow,
+    timeout_ms: i64,
+    envelope: str,
+    idem_key: str,
+    now_ms: i64,
+) -> (bool, HttpTriggerMatch) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let tx_id = dagblood.store.begin_immediate()?
+    let committed = false
+    defer {
+        if !committed { dagblood.store.rollback_tx_quiet(tx_id) }
+    }
+    let (in_flight, out) = provide { sql.InTx(tx_id) } {
+        if !idem_key.is_empty() {
+            let expires = now_ms + 3_600_000
+            let _ = sql"DELETE FROM http_idempotency WHERE idem_key = $idem_key AND expires_at_ms <= $now_ms".exec()?
+            let inserted = sql"INSERT OR IGNORE INTO http_idempotency (idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms) VALUES ($idem_key, ${""}, 0, ${"application/json"}, ${"{}"}, ${""}, $expires)".exec()?
+            if inserted == 0 {
+                let existing = sql"SELECT idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms FROM http_idempotency WHERE idem_key = $idem_key".query_opt<dagblood.store.HttpIdempotencyRow>()?
+                match existing {
+                    .Some(row) if row.status_code > 0 => (false, HttpTriggerMatch.Cached(move row))
+                    .Some(row) if !row.run_id.is_empty() => (false, HttpTriggerMatch.Started { run_id: row.run_id, timeout_ms })
+                    _ => (true, HttpTriggerMatch.NotFound)
+                }
+            } else {
+                (false, start_http_trigger_reserved(trg, timeout_ms, envelope, idem_key, now_ms)?)
+            }
+        } else {
+            (false, start_http_trigger_reserved(trg, timeout_ms, envelope, idem_key, now_ms)?)
+        }
+    }
+    dagblood.store.commit_tx(tx_id)?
+    committed = true
+    (in_flight, out)
+}
+
+priv fn start_http_trigger_reserved(
+    trg: dagblood.store.TriggerRow,
+    timeout_ms: i64,
+    envelope: str,
+    idem_key: str,
+    now_ms: i64,
+) -> HttpTriggerMatch needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+        workflow_name: trg.workflow_name.clone(),
+        input_json: envelope.clone(),
+        trigger_id: trg.id.clone(),
+        idempotency_key: idem_key.clone(),
+    }, now_ms)? {
+        .Ok(run) => {
+            if !idem_key.is_empty() {
+                let _ = sql"UPDATE http_idempotency SET run_id = ${run.id} WHERE idem_key = $idem_key AND status_code = 0".exec()?
+            }
+            let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = ${trg.id}".exec()?
+            record_trigger_history(trg.id, run.id, "fired", envelope, now_ms)?
+            .Started { run_id: run.id, timeout_ms }
+        }
+        .Err(e) => {
+            if !idem_key.is_empty() {
+                let _ = sql"DELETE FROM http_idempotency WHERE idem_key = $idem_key AND run_id = ${""} AND status_code = 0".exec()?
+            }
+            record_trigger_failure(trg.id, e, now_ms)?
+            .NotFound
+        }
+    }
+}
+
+/// Match `(method, /api/{path})` against enabled `http` triggers, honor `Idempotency-Key` atomically,
+/// and start a durable run whose `respond` step populates `http_responses`.
+pub fn start_http_trigger(
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+    idem_key: str,
+    now_ms: i64,
+) -> HttpTriggerMatch needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let target = normalize_path(path)
+    // Check cached completed idempotent response first even before trigger lookup.
+    if !idem_key.is_empty() {
+        let cached = sql"SELECT idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms FROM http_idempotency WHERE idem_key = $idem_key AND expires_at_ms > $now_ms AND status_code > 0".query_opt<dagblood.store.HttpIdempotencyRow>()?
+        if cached is .Some(row) {
+            return .Cached(move row)
+        }
+    }
+    let .Some((trg, timeout_ms)) = match_http_trigger_row(method, target)? else {
+        return .NotFound
+    }
+    let body_json = if body.trim().is_empty() {
+        "null"
+    } else {
+        let parsed = try { dagblood.json.parse(body)? } catch { _ => .Str(body.clone()) }
+        parsed.to_json()
+    }
+    let envelope = "{\"method\":${dagblood.json.quote(method)},\"path\":${dagblood.json.quote(target)},\"query\":${dagblood.json.quote(query)},\"body\":$body_json}"
+    let remaining: i64 = 500
+    let backoff: i64 = 10
+    loop (tries: u64 = 0) {
+        let (in_flight, out) = try_start_http_trigger_tx(trg, timeout_ms, envelope, idem_key, now_ms)?
+        if !in_flight {
+            return out
+        }
+        // In-flight placeholder with empty run_id: sleep outside the SQLite tx rather than spawning a duplicate.
+        if remaining <= 0 || tries >= 12u64 {
+            return .NotFound
+        }
+        let slept = dagblood.wakeup.sleep_backoff_ms(backoff, remaining)
+        remaining -= slept
+        backoff = dagblood.wakeup.next_backoff_ms(backoff)
+        continue(tries + 1u64)
+    }
 }
 
 /// Cache an HTTP trigger response for an `Idempotency-Key` (1-hour TTL).
@@ -417,7 +570,7 @@ pub fn tick_cron_triggers(now_ms: i64) -> i64 needs { sql.Db, std.sys.Random } f
                     record_trigger_history(trg.id, run.id, "fired", payload, now_ms)?
                     fired += 1
                 }
-                .Err(_) => ()
+                .Err(e) => record_trigger_failure(trg.id, e, now_ms)?
             }
         }
     }

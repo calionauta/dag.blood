@@ -171,6 +171,30 @@ pub fn timeout_step_futures(
     count
 }
 
+/// Mark all pending futures for `(run_id, step_id)` as `cancelled` and return any associated child run IDs.
+pub fn cancel_step_futures_with_children(
+    run_id: str,
+    step_id: str,
+    now_ms: i64,
+) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let pending = sql"SELECT run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms FROM step_futures WHERE run_id = $run_id AND step_id = $step_id AND status = ${"pending"} ORDER BY future_name ASC".query_as<dagblood.store.StepFutureRow>()?
+    let child_ids: Vec<str> = []
+    for row in pending {
+        if mark_future_cancelled(row.run_id, row.step_id, row.future_name, now_ms)? {
+            if !row.child_run_id.is_empty() {
+                child_ids.push(row.child_run_id.clone())
+            }
+        }
+    }
+    move child_ids
+}
+
+/// Mark all pending futures for `(run_id, step_id)` as `cancelled` and emit `future.cancelled`.
+pub fn cancel_step_futures(run_id: str, step_id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let cancelled = cancel_step_futures_with_children(run_id, step_id, now_ms)?
+    cancelled.len().to_i64()
+}
+
 /// Mark all pending futures for `run_id` as `cancelled` and emit `future.cancelled`.
 pub fn cancel_run_futures(run_id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let pending = sql"SELECT run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms FROM step_futures WHERE run_id = $run_id AND status = ${"pending"} ORDER BY step_id ASC, future_name ASC".query_as<dagblood.store.StepFutureRow>()?
