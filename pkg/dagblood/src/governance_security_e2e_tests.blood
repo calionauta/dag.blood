@@ -1,0 +1,682 @@
+namespace dagblood.tests
+
+priv fn gsec_body(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn gsec_poll(worker_id: str, task_name: str) -> (i64, i64, str, str, str) needs { http.App } fails { dagblood.json.JsonError } {
+    let p = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"$worker_id\",\"tasks\":[\"$task_name\"],\"protocol_version\":\"v2\"}")
+    assert p.status == 200
+    let j = dagblood.json.parse(gsec_body(p))?
+    let t = j.get("task") ?? .Null
+    (
+        j.i64_or("queue_id", 0),
+        t.i64_or("claim_epoch", 0),
+        t.str_or("dispatch_nonce", ""),
+        t.str_or("run_id", ""),
+        t.str_or("step_id", ""),
+    )
+}
+
+// base64("op:secret") == "b3A6c2VjcmV0"
+priv const GSEC_BASIC_HDR: str = "Authorization: Basic b3A6c2VjcmV0\r\n"
+
+priv fn gsec_start_run(wf: str, input_json: str = "{}") -> str needs { http.App } fails { dagblood.json.JsonError } {
+    let r = http.call(.Post, "/runs", "", "{\"workflow\":\"$wf\",\"input\":$input_json}")
+    assert r.status == 201
+    dagblood.json.parse(gsec_body(r))?.str_or("id", "")
+}
+
+priv fn gsec_verify_secret_reveal_auth(secret_name: str) needs { sql.Db, std.sys.Random, std.sys.Fs, std.sys.Clock, http.Client, http.HostLookup } fails { sql.Error } {
+    let (tok, tok_hash) = dagblood.store.create_worker_token("gsec-w", "[]", 1_000)?
+    let bearer = "Authorization: Bearer $tok\r\n"
+    let bad_bearer = "Authorization: Bearer invalid-token\r\n"
+    let path = "/v1/secrets/$secret_name/reveal"
+
+    // Non-loopback no-auth -> 503.
+    provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:" }), dagblood.api.DagBloodApp } {
+        assert http.call(.Post, path, "", "{\"revision\":1,\"actor\":\"ops\"}").status == 503
+    }
+    // Basic-auth mode: missing -> 401, bad bearer -> 401, valid worker bearer -> 200, valid basic -> 200.
+    provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: "secret" }), dagblood.api.DagBloodApp } {
+        assert http.call(.Post, path, "", "{\"revision\":1,\"actor\":\"ops\"}").status == 401
+        assert http.call(.Post, path, bad_bearer, "{\"revision\":1,\"actor\":\"ops\"}").status == 401
+        assert http.call(.Post, path, bearer, "{\"revision\":1,\"actor\":\"w1\"}").status == 200
+        assert http.call(.Post, path, GSEC_BASIC_HDR, "{\"revision\":1,\"actor\":\"ops\"}").status == 200
+    }
+    // Readonly mode: disables worker bearer (falls through to operator auth -> 401) and rejects Basic operator auth (403).
+    provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: "secret", readonly: true }), dagblood.api.DagBloodApp } {
+        assert http.call(.Post, path, bearer, "{\"revision\":1,\"actor\":\"w1\"}").status == 401
+        assert http.call(.Post, path, GSEC_BASIC_HDR, "{\"revision\":1,\"actor\":\"ops\"}").status == 403
+    }
+    assert dagblood.store.revoke_worker_token(tok_hash, 1_100)?
+}
+
+priv fn gsec_verify_canary_and_db_mode(
+    tmp_dir: str,
+) needs { sql.Db, http.App, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError, dagblood.json.JsonError } {
+    // Special-char canary covering JSON quote escaping, HTML escaping, and SQLite persistence redaction.
+    let canary = "s\"x<y&z_CANARY_99"
+    assert dagblood.secrets.create_secret("gsec/special", canary, "admin", 1_000)? is .Ok(_)
+    let wf_resp = "{\"name\":\"gsec-resp\",\"steps\":[{\"id\":\"r1\",\"type\":\"respond\",\"config\":{\"status\":200,\"body_from\":\"input.msg\"}}]}"
+    assert http.call(.Post, "/workflows", "", wf_resp).status == 201
+    let trig = http.call(.Post, "/triggers", "", "{\"id\":\"gsec-http\",\"kind\":\"http\",\"workflow\":\"gsec-resp\",\"config\":{\"method\":\"POST\",\"path\":\"gsec-echo\"},\"enabled\":true}")
+    assert trig.status == 201
+    let echo = http.call(.Post, "/api/gsec-echo", "", "{\"msg\":${dagblood.json.quote(canary)}}")
+    assert echo.status == 200
+    assert !gsec_body(echo).contains(canary)
+    assert gsec_body(echo).contains("[REDACTED]")
+    assert !sql"SELECT body_text FROM http_responses ORDER BY rowid DESC LIMIT 1".scalar<str>()?.contains(canary)
+
+    let wf_fail = "{\"name\":\"gsec-redact\",\"steps\":[{\"id\":\"s1\",\"task\":\"gsec.red\",\"retries\":0}]}"
+    assert http.call(.Post, "/workflows", "", wf_fail).status == 201
+    let rid = gsec_start_run("gsec-redact", "{\"secret\":${dagblood.json.quote(canary)}}")?
+    let st_in = sql"SELECT input_json FROM step_states WHERE run_id = $rid AND step_id = ${"s1"}".scalar<str>()?
+    let tq_in = sql"SELECT payload_json FROM task_queue WHERE run_id = $rid AND step_id = ${"s1"}".scalar<str>()?
+    assert !st_in.contains(canary) && st_in.contains("[REDACTED]")
+    assert !tq_in.contains(canary) && tq_in.contains("[REDACTED]")
+    let (_q, ep, nonce, _r, _s) = gsec_poll("w-red", "gsec.red")?
+    assert http.call(.Post, "/v1/tasks/${rid}.s1/resolve", "", "{\"action\":\"fail\",\"claim_epoch\":$ep,\"dispatch_nonce\":\"$nonce\",\"error\":${dagblood.json.quote(canary)}}").status == 200
+    assert !sql"SELECT error_text FROM dlq WHERE run_id = $rid LIMIT 1".scalar<str>()?.contains(canary)
+    assert !sql"SELECT error_text FROM runs WHERE id = $rid".scalar<str>()?.contains(canary)
+    let con_html = gsec_body(http.call(.Get, "/console/runs/$rid"))
+    assert !con_html.contains(canary) && !con_html.contains("x<y&z")
+
+    // ensure_db_file_mode tightens 0644 DB + -wal + -shm sidecars to 0600.
+    let dbp = "$tmp_dir/mode.db"
+    let sides = [dbp.clone(), "${dbp}-wal", "${dbp}-shm"]
+    for sp in sides {
+        std.sys.Fs.write(sp, std.bytes.of_str("x").view_of().to_vec())?
+        let os_p = std.path.OsPath.from_str(sp.clone())
+        let fd = std.sys.Fs.open_mode_os(os_p, .ReadWriteNoFollow, 0o644u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o644u32)?
+    }
+    dagblood.store.ensure_db_file_mode(dbp)?
+    for sp in sides {
+        assert (std.sys.Fs.stat(sp)?.mode & 0o777u16) == 0o600u16
+    }
+}
+
+test "e2e_authority_grants_secret_reveal_auth_redaction_and_db_modes" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-gsec-auth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tmp_dir = std.r#test.TempDir.join(tmp, "data")?
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        dagblood.store.migrate()?
+
+        // Parent -> child grant narrowing on reveal and tool invoke.
+        assert dagblood.secrets.create_secret("prod/narrow", "VAL_NARROW", "admin", 1_000)? is .Ok(_)
+        assert dagblood.secrets.create_secret("prod/blocked", "VAL_BLOCK", "admin", 1_000)? is .Ok(_)
+        assert dagblood.authority.create_card("secret(ops) @ * : reveal : prod/*", "", "admin", 1_000)? is .Ok(_)
+        assert dagblood.authority.create_card("tool(ops) @ * : invoke : *", "", "admin", 1_000)? is .Ok(_)
+
+        let parent_wf = "{\"name\":\"gsec-parent\",\"grants\":[\"secret(ops) @ * : reveal : prod/narrow\",\"tool(ops) @ * : invoke : t.ok\"],\"steps\":[{\"id\":\"sub\",\"type\":\"sub_workflow\",\"config\":{\"workflow\":\"gsec-child\"}}]}"
+        let child_wf = "{\"name\":\"gsec-child\",\"grants\":[\"secret(ops) @ * : reveal : prod/*\",\"tool(ops) @ * : invoke : t.bad\"],\"steps\":[{\"id\":\"s1\",\"task\":\"gsec.ch\"}]}"
+        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:8080", db_path: ":memory:", data_dir: tmp_dir.clone() }), dagblood.api.DagBloodApp } {
+            assert http.call(.Post, "/workflows", "", child_wf).status == 201
+            assert http.call(.Post, "/workflows", "", parent_wf).status == 201
+            let prid = gsec_start_run("gsec-parent")?
+            let crid = sql"SELECT id FROM runs WHERE parent_run_id = $prid LIMIT 1".scalar<str>()?
+            let child_run = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $crid".query_one<dagblood.store.RunRow>()?
+            let cwf_json = sql"SELECT def_json FROM workflow_def_revisions WHERE def_hash = ${child_run.def_hash}".scalar<str>()?
+            let cwf = dagblood.dag.parse_workflow_json(cwf_json)?
+            let eff = dagblood.engine.effective_workflow_grants_for_run(child_run, cwf)?
+            assert eff is .Some(gs) && gs.len() == 0
+
+            // authorize_approval denies agent:* and empty actor.
+            assert dagblood.authority.authorize_approval(prid.clone(), "s1", "gsec-parent", "approve", "agent:bot", true, 1_000)? is .Err(e) && e.status == 403
+            assert dagblood.authority.authorize_approval(prid, "s1", "gsec-parent", "approve", "", true, 1_000)? is .Err(e) && e.status == 403
+
+            // Child secret reveal narrowed out by parent grant -> 403.
+            assert http.call(.Post, "/v1/secrets/prod/narrow/reveal", "", "{\"revision\":1,\"actor\":\"w1\",\"owner\":\"ops\",\"run_id\":\"$crid\",\"step_id\":\"s1\"}").status == 403
+
+            gsec_verify_canary_and_db_mode(tmp_dir)?
+        }
+        gsec_verify_secret_reveal_auth("prod/narrow")?
+    }
+}
+
+test "e2e_policy_middleware_approvals_normalization_and_scopes" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:8080", db_path: ":memory:" }),
+        dagblood.api.DagBloodApp,
+    } {
+        http.ClientStubCtrl.on_post("/gsec/tool", 200, "{\"ok\":true}")
+        dagblood.store.migrate()?
+
+        // 1. path_policy normalization blocks ./secret/key and trailing whitespace/dot-segments.
+        let p_cfg = "{\"root\":\".\",\"denied_prefixes\":[\"secret/\"],\"denied_extensions\":[\".pem\"]}"
+        assert dagblood.policy.check_path_policy_config(p_cfg, "{\"path\":\"./secret/key\"}") is .Err(e) && e.status == 403
+        assert dagblood.policy.check_path_policy_config(p_cfg, "{\"path\":\"public/./a//key.pem \"}") is .Err(e) && e.status == 403
+        assert dagblood.policy.check_path_policy_config(p_cfg, "{\"path\":\"./public/ok.txt\"}") is .Ok(())
+
+        // 2. rate_limit sliding window expires cleanly after window_ms.
+        let rl_ctx = dagblood.policy.PolicyContext {
+            actor: "rl-bot", env_middleware_json: "[]",
+            workflow_middleware_json: "[{\"name\":\"rate_limit\",\"config\":{\"limit\":1,\"window_ms\":500,\"key\":\"gsec-rl\"}}]",
+        }
+        assert dagblood.policy.evaluate_chain(rl_ctx, 1_000)? is .Ok(_)
+        assert dagblood.policy.evaluate_chain(rl_ctx, 1_100)? is .Err(e) && e.status == 429
+        assert dagblood.policy.evaluate_chain(rl_ctx, 1_600)? is .Ok(_)
+
+        // 3. budget deny via evaluate_chain across all 4 dimensions.
+        let wf_b = "{\"name\":\"gsec-bud\",\"steps\":[{\"id\":\"s1\",\"task\":\"gb.t\"}]}"
+        assert http.call(.Post, "/workflows", "", wf_b).status == 201
+        let brid = gsec_start_run("gsec-bud")?
+        dagblood.metering.record_usage(brid, "gsec-bud", "s1", 0, 50, 1.5, 200, 3, "worker", 1_000)?
+        let dim_cfgs = [
+            "{\"max_tokens\":40}",
+            "{\"max_cost\":1.0}",
+            "{\"max_bytes\":100}",
+            "{\"max_calls\":2}",
+        ]
+        for i in 0..dim_cfgs.len() {
+            let b_res = dagblood.policy.evaluate_chain(dagblood.policy.PolicyContext {
+                run_id: brid.clone(), step_id: "s1", seq: i.to_i64() + 1, actor: "bot",
+                env_middleware_json: "[]",
+                workflow_middleware_json: "[{\"name\":\"budget\",\"config\":${dim_cfgs[i]}}]",
+            }, 1_000)?
+            assert b_res is .Err(e) && e.status == 429
+        }
+
+        // 4. secret_scopes with secret_op: "reveal" requires reveal grant (read alone denied).
+        assert dagblood.authority.create_card("secret(ops) @ reader : read : prod/k1", "", "admin", 1_000)? is .Ok(_)
+        assert dagblood.authority.create_card("secret(ops) @ revealer : reveal : prod/k1", "", "admin", 1_000)? is .Ok(_)
+        let r_deny = dagblood.policy.evaluate_chain(dagblood.policy.PolicyContext {
+            actor: "reader", owner: "ops", env_middleware_json: "[]",
+            workflow_middleware_json: "[{\"name\":\"redaction\",\"config\":{\"secret_op\":\"reveal\"},\"secret_scopes\":[\"prod/k1\"]}]",
+        }, 1_000)?
+        assert r_deny is .Err(e) && e.status == 403
+        let r_ok = dagblood.policy.evaluate_chain(dagblood.policy.PolicyContext {
+            actor: "revealer", owner: "ops", env_middleware_json: "[]",
+            workflow_middleware_json: "[{\"name\":\"redaction\",\"config\":{\"secret_op\":\"reveal\"},\"secret_scopes\":[\"prod/k1\"]}]",
+        }, 1_000)?
+        assert r_ok is .Ok(_)
+
+        // 5. Real workflow approval middleware: approve advances step; reject calls handle_permanent_step_failure via REST.
+        let wf_apr = "{\"name\":\"gsec-apr\",\"middleware\":[{\"name\":\"approval\",\"config\":{\"reason\":\"review\"}}],\"steps\":[{\"id\":\"s1\",\"task\":\"gsec.apr\",\"retries\":0}]}"
+        assert http.call(.Post, "/workflows", "", wf_apr).status == 201
+        let ar1 = gsec_start_run("gsec-apr")?
+        assert sql"SELECT status FROM step_states WHERE run_id = $ar1 AND step_id = ${"s1"}".scalar<str>()? == "waiting"
+        let aid1 = sql"SELECT id FROM policy_approvals WHERE run_id = $ar1 LIMIT 1".scalar<str>()?
+        let r_ap = http.call(.Post, "/v1/policies/approvals/$aid1/resolve", "", "{\"approved\":true,\"actor\":\"ops\",\"reason\":\"ok\"}")
+        assert r_ap.status == 200
+        assert dagblood.json.parse(gsec_body(r_ap))?.bool_or("advanced", false)
+        let (_q1, ep1, n1, _r1, _s1) = gsec_poll("w-apr", "gsec.apr")?
+        assert http.call(.Post, "/v1/tasks/${ar1}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$ep1,\"dispatch_nonce\":\"$n1\",\"output\":{\"ok\":true}}").status == 200
+        assert sql"SELECT status FROM runs WHERE id = $ar1".scalar<str>()? == "completed"
+
+        let ar2 = gsec_start_run("gsec-apr")?
+        let aid2 = sql"SELECT id FROM policy_approvals WHERE run_id = $ar2 LIMIT 1".scalar<str>()?
+        let r_rj = http.call(.Post, "/v1/policies/approvals/$aid2/resolve", "", "{\"approved\":false,\"actor\":\"ops\",\"reason\":\"unsafe\"}")
+        assert r_rj.status == 200
+        assert sql"SELECT status FROM step_states WHERE run_id = $ar2 AND step_id = ${"s1"}".scalar<str>()? == "failed"
+        assert sql"SELECT status FROM runs WHERE id = $ar2".scalar<str>()? == "failed"
+        assert sql"SELECT count(*) FROM dlq WHERE run_id = $ar2 AND step_id = ${"s1"}".scalar<i64>()? == 1
+
+        // 6. Standalone tool approval replay: pending deduplicated, approve unblocks, reject denies without failing runs.
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "gsec.apr.tool", version: "1.0.0", transport_kind: "http",
+            commands_json: "{\"url\":\"http://mock.local/gsec/tool\",\"method\":\"POST\"}",
+            middleware_json: "[{\"name\":\"approval\",\"config\":{\"reason\":\"tool check\"}}]",
+        }, 1_000)? is .Ok(_)
+        let t_p1 = http.call(.Post, "/v1/tools/gsec.apr.tool/invoke", "", "{\"version\":\"1.0.0\",\"actor\":\"solo-ok\"}")
+        assert t_p1.status == 409
+        let t_p2 = http.call(.Post, "/v1/tools/gsec.apr.tool/invoke", "", "{\"version\":\"1.0.0\",\"actor\":\"solo-ok\"}")
+        assert t_p2.status == 409
+        assert sql"SELECT count(*) FROM policy_approvals WHERE run_id = ${""}".scalar<i64>()? == 1
+        let said1 = sql"SELECT id FROM policy_approvals WHERE run_id = ${""} LIMIT 1".scalar<str>()?
+        assert http.call(.Post, "/v1/policies/approvals/$said1/resolve", "", "{\"approved\":true,\"actor\":\"ops\"}").status == 200
+        assert http.call(.Post, "/v1/tools/gsec.apr.tool/invoke", "", "{\"version\":\"1.0.0\",\"actor\":\"solo-ok\"}").status == 200
+
+        let t_rej1 = http.call(.Post, "/v1/tools/gsec.apr.tool/invoke", "", "{\"version\":\"1.0.0\",\"actor\":\"solo-no\"}")
+        assert t_rej1.status == 409
+        let said2 = sql"SELECT id FROM policy_approvals WHERE run_id = ${""} AND status = ${"pending"} LIMIT 1".scalar<str>()?
+        assert http.call(.Post, "/v1/policies/approvals/$said2/resolve", "", "{\"approved\":false,\"actor\":\"ops\",\"reason\":\"denied\"}").status == 200
+        assert http.call(.Post, "/v1/tools/gsec.apr.tool/invoke", "", "{\"version\":\"1.0.0\",\"actor\":\"solo-no\"}").status == 403
+    }
+}
+
+test "e2e_effects_transient_mcp_host_tool_and_model_dispatch" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:8080", db_path: ":memory:", allow_simulate_crash: true }),
+        dagblood.api.DagBloodApp,
+    } {
+        http.ClientStubCtrl.on_post("/gsec/host", 200, "{\"ok\":1}")
+        http.ClientStubCtrl.on_post("/gsec/m400", 400, "{\"err\":\"bad\"}")
+        http.ClientStubCtrl.on_post("/gsec/m500", 500, "{\"err\":\"boom\"}")
+        http.ClientStubCtrl.on_post("/gsec/m502", 502, "{\"err\":\"bad gateway\"}")
+        dagblood.store.migrate()?
+
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"gsec-eff\",\"steps\":[{\"id\":\"s1\",\"task\":\"ge.t\"}]}").status == 201
+        let rid = gsec_start_run("gsec-eff")?
+        let (_q, ep, nonce, _r, _s) = gsec_poll("w-eff", "ge.t")?
+
+        // transient -> recorded recovery + usage attribution.
+        let e_tr = dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: rid.clone(), step_id: "s1", iteration: 0, effect_key: "m-rec", surface: "model",
+            is_error: true, status_code: 503, error_message: "retry me", max_retries: 3,
+        }, 1_000)?
+        assert e_tr is .Ok(r1) && r1.row.status == "transient_error" && r1.retryable
+        let e_ok = dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: rid.clone(), step_id: "s1", iteration: 0, effect_key: "m-rec", surface: "model",
+            result_json: "{\"text\":\"done\",\"usage\":{\"total_tokens\":42,\"cost\":0.05}}",
+        }, 1_010)?
+        assert e_ok is .Ok(r2) && r2.row.status == "recorded" && !r2.replayed
+        assert dagblood.metering.run_usage_totals(rid)?.tokens == 42
+
+        // transient -> permanent escalation blocks later recovery.
+        assert dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: rid.clone(), step_id: "s1", iteration: 0, effect_key: "m-perm", surface: "model",
+            is_error: true, status_code: 503, error_message: "temp", max_retries: 3,
+        }, 1_020)? is .Ok(_)
+        assert dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: rid.clone(), step_id: "s1", iteration: 0, effect_key: "m-perm", surface: "model",
+            is_error: true, status_code: 400, error_message: "perm",
+        }, 1_021)? is .Ok(rp) && rp.row.status == "permanent_error" && !rp.retryable
+        let e_after_perm = dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: rid.clone(), step_id: "s1", iteration: 0, effect_key: "m-perm", surface: "model",
+            result_json: "{\"text\":\"should_not_win\"}",
+        }, 1_022)?
+        assert e_after_perm is .Ok(ra) && ra.row.status == "permanent_error" && ra.replayed
+
+        // MCP effect replay.
+        let mcp1 = dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: rid.clone(), step_id: "s1", iteration: 0, effect_key: "mcp:calc", surface: "mcp",
+            result_json: "{\"sum\":9}",
+        }, 1_030)?
+        assert mcp1 is .Ok(m1) && !m1.replayed
+        let mcp2 = dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: rid.clone(), step_id: "s1", iteration: 0, effect_key: "mcp:calc", surface: "mcp",
+            result_json: "{\"sum\":999}",
+        }, 1_031)?
+        assert mcp2 is .Ok(m2) && m2.replayed && m2.row.result_json.contains("9") && !m2.row.result_json.contains("999")
+
+        // Model dispatch: bad URL -> 400, iteration mismatch -> 409, 4xx permanent, 5xx/502 transient.
+        let base_hdr = "{\"protocol_version\":\"v2\",\"claim_epoch\":$ep,\"dispatch_nonce\":\"$nonce\""
+        assert http.call(.Post, "/v1/tasks/${rid}.s1/effects/model", "", "$base_hdr,\"dispatch\":{\"url\":\"ftp://bad\"}}").status == 400
+        assert http.call(.Post, "/v1/tasks/${rid}.s1/effects/model", "", "$base_hdr,\"iteration\":9,\"dispatch\":{\"url\":\"http://mock.local/gsec/m400\"}}").status == 409
+        let d400 = http.call(.Post, "/v1/tasks/${rid}.s1/effects/model", "", "$base_hdr,\"seq\":10,\"dispatch\":{\"url\":\"http://mock.local/gsec/m400\"}}")
+        assert dagblood.json.parse(gsec_body(d400))?.str_or("status", "") == "permanent_error"
+        let d500 = http.call(.Post, "/v1/tasks/${rid}.s1/effects/model", "", "$base_hdr,\"seq\":11,\"dispatch\":{\"url\":\"http://mock.local/gsec/m500\"}}")
+        assert dagblood.json.parse(gsec_body(d500))?.str_or("status", "") == "transient_error"
+        let d502 = http.call(.Post, "/v1/tasks/${rid}.s1/effects/model", "", "$base_hdr,\"seq\":12,\"dispatch\":{\"url\":\"http://mock.local/gsec/m502\"}}")
+        assert d502.status == 200
+        let j502 = dagblood.json.parse(gsec_body(d502))?
+        assert j502.str_or("status", "") == "transient_error"
+        assert j502.bool_or("retryable", false)
+
+        // __host_tool__ crash/reclaim replay hits outbound HTTP stub only once.
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "gsec.ht", version: "1.0.0", transport_kind: "http",
+            commands_json: "{\"url\":\"http://mock.local/gsec/host\",\"method\":\"POST\"}",
+        }, 1_040)? is .Ok(_)
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"gsec-ht\",\"steps\":[{\"id\":\"t1\",\"tool\":{\"name\":\"gsec.ht\",\"version\":\"1.0.0\"}}]}").status == 201
+        let c_before = http.ClientStubCtrl.request_count()
+        let hrid = gsec_start_run("gsec-ht")?
+        // finish_started_run drains __host_tool__ automatically on POST /runs.
+        assert http.ClientStubCtrl.request_count() == c_before + 1
+        let replay_ht = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+            name: "gsec.ht", version: "1.0.0", args_json: "{}", workflow_name: "gsec-ht",
+            run_id: hrid, step_id: "t1", iteration: 0, seq: 1,
+        }, 1_060)?
+        assert replay_ht is .Ok(htr) && htr.replayed
+        assert http.ClientStubCtrl.request_count() == c_before + 1
+    }
+}
+
+test "e2e_streams_scrubbing_isolation_and_blob_recovery" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-gsec-blobs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = std.r#test.TempDir.join(tmp, "data")?
+        std.sys.Fs.make_dir_all(data_dir)?
+        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:8080", db_path: ":memory:", data_dir: data_dir.clone() }), dagblood.api.DagBloodApp } {
+            dagblood.store.migrate()?
+            dagblood.store.app_setting_put("dagblood_data_dir", data_dir)?
+
+            // Empty SSE stream returns 200.
+            assert http.call(.Post, "/workflows", "", "{\"name\":\"gsec-st\",\"steps\":[{\"id\":\"s1\",\"task\":\"gs.t\"}]}").status == 201
+            let prid = gsec_start_run("gsec-st")?
+            let empty_sse = http.call(.Get, "/runs/$prid/stream?after_seq=0", "Accept: text/event-stream\r\n")
+            assert empty_sse.status == 200
+
+            // Stream recursive scrubbing across all 6 sensitive keys + ?limit=1 pagination.
+            let pre_seq = sql"SELECT coalesce(max(seq), 0) FROM events WHERE run_id = $prid".scalar<i64>()?
+            let body_6 = "{\"idempotency_key\":\"k-6keys\",\"event_type\":\"stream.delta\",\"payload\":{\"nested\":{\"dispatch_nonce\":\"N1\",\"approval_token\":\"A1\",\"token\":\"T1\",\"nonce\":\"N2\",\"secret\":\"S1\",\"password\":\"P1\",\"keep\":\"ok\"}}}"
+            assert http.call(.Post, "/runs/$prid/stream/append", "", body_6).status == 201
+            let lim1 = http.call(.Get, "/runs/$prid/stream?after_seq=$pre_seq&limit=1")
+            assert lim1.status == 200
+            let s_text = gsec_body(lim1)
+            for forbidden in ["N1", "A1", "T1", "N2", "S1", "P1"] {
+                assert !s_text.contains(forbidden)
+            }
+            assert s_text.contains("ok")
+
+            // Forked-run stream isolation.
+            let fk = dagblood.governance.fork_run(prid, 0, .None, .None, "ops", 2_000)?
+            let .Ok(forked) = fk else { assert false; return }
+            let crid = forked.run_id
+            assert http.call(.Post, "/runs/$crid/stream/append", "", "{\"idempotency_key\":\"k-child\",\"event_type\":\"stream.delta\",\"payload\":{\"side\":\"child\"}}").status == 201
+            assert http.call(.Post, "/runs/$prid/stream/append", "", "{\"idempotency_key\":\"k-parent\",\"event_type\":\"stream.delta\",\"payload\":{\"side\":\"parent_post\"}}").status == 201
+            let p_stream = gsec_body(http.call(.Get, "/runs/$prid/stream"))
+            let c_stream = gsec_body(http.call(.Get, "/runs/$crid/stream"))
+            assert !p_stream.contains("child")
+            assert !c_stream.contains("parent_post")
+
+            // Blob symlink rejection on get_blob and write_blob_file_0600.
+            let outside = "$data_dir/outside.bin"
+            std.sys.Fs.write(outside, std.bytes.of_str("SECRET").view_of().to_vec())?
+            let b_ok = dagblood.snapshots.put_blob(data_dir, "text/plain", std.bytes.of_str("good-blob"), 1_000)?
+            let .Ok(bmeta) = b_ok else { assert false; return }
+            let blob_path = "$data_dir/${bmeta.rel_path}"
+            std.sys.Fs.remove(blob_path)?
+            std.sys.Fs.symlink(outside, blob_path)?
+            assert dagblood.snapshots.get_blob(data_dir, bmeta.hash)? is .Err(e) && e.status == 500 && e.code == "storage_io_error"
+            let sym_tmp = "$data_dir/sym-target"
+            std.sys.Fs.symlink(outside, sym_tmp)?
+            assert (try { dagblood.snapshots.write_blob_file_0600(sym_tmp, std.bytes.of_str("bad").view_of())? }) is .Ok(())
+            assert std.sys.Fs.read_text(outside)? == "SECRET"
+
+            // restore_run_from_snapshot restores outputs and aborts cleanly on corrupt blob.
+            let snap_r = dagblood.snapshots.save_multipart_checkpoint(data_dir, prid, "s1", "checkpoint", "{\"output\":{\"v\":7}}", [dagblood.snapshots.BlobPart { name: "part.bin", content_type: "text/plain", data: std.bytes.of_str("abc").view_of().to_vec() }], 1_000)?
+            let .Ok(sn) = snap_r else { assert false; return }
+            let res_ok = dagblood.snapshots.restore_run_from_snapshot(data_dir, prid, sn.revision)?
+            assert res_ok is .Ok(_)
+            assert sql"SELECT output_json FROM runs WHERE id = $prid".scalar<str>()?.contains("7")
+            let p_hash = sql"SELECT blob_hash FROM snapshot_blob_refs WHERE snapshot_id = ${sn.id} LIMIT 1".scalar<str>()?
+            let p_rel = sql"SELECT rel_path FROM blobs WHERE hash = $p_hash".scalar<str>()?
+            std.sys.Fs.write("$data_dir/$p_rel", std.bytes.of_str("corrupted").view_of().to_vec())?
+            assert dagblood.snapshots.restore_run_from_snapshot(data_dir, prid, sn.revision)? is .Err(_)
+
+            // POST /v1/storage/prune HTTP GC with min_blob_age_ms + keep_events=0.
+            let fresh = dagblood.snapshots.put_blob(data_dir, "text/plain", std.bytes.of_str("fresh"), dagblood.store.now_ms())?
+            assert fresh is .Ok(_)
+            let old_b = dagblood.snapshots.put_blob(data_dir, "text/plain", std.bytes.of_str("old-gc"), 1_000)?
+            assert old_b is .Ok(_)
+            let (_pq, pep, pn, _pr, _ps) = gsec_poll("w-st", "gs.t")?
+            assert http.call(.Post, "/v1/tasks/${prid}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$pep,\"dispatch_nonce\":\"$pn\",\"output\":{}}").status == 200
+            let prune_r = http.call(.Post, "/v1/storage/prune", "", "{\"keep_events\":0,\"min_blob_age_ms\":60000}")
+            assert prune_r.status == 200
+            assert dagblood.json.parse(gsec_body(prune_r))?.i64_or("pruned_blobs", 0) >= 1
+            assert sql"SELECT count(*) FROM blobs WHERE size_bytes = 5".scalar<i64>()? == 1
+        }
+    }
+}
+
+priv fn gsec_verify_ws_time_travel_and_revert(
+    data_dir: str,
+) needs { sql.Db, http.App, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError, std.Malformed, dagblood.json.JsonError } {
+    // Workspace quota precedence: run > wf > env (and 0 = unlimited).
+    dagblood.store.app_setting_put("dagblood_workspace_quota_bytes", "5")?
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"gsec-ws\",\"workspace\":{\"quota_bytes\":16,\"initial_files\":[{\"path\":\"seed.txt\",\"content\":\"seed\"}]},\"steps\":[{\"id\":\"a\",\"task\":\"gw.a\"},{\"id\":\"b\",\"task\":\"gw.b\",\"depends_on\":[\"a\"]}]}").status == 201
+    let r_unlim = gsec_start_run("gsec-ws", "{}")?
+    assert dagblood.workspace.effective_run_quota_bytes(r_unlim, -1)? == 16
+    let r_ovr = dagblood.json.parse(gsec_body(http.call(.Post, "/runs", "", "{\"workflow\":\"gsec-ws\",\"workspace_quota_bytes\":10}")))?.str_or("id", "")
+    assert dagblood.workspace.effective_run_quota_bytes(r_ovr, -1)? == 10
+    // Overwrite 413 preserves prior committed file bytes.
+    assert dagblood.workspace.write_workspace_file(data_dir, r_ovr, "seed.txt", std.bytes.of_str("01234567890123456789").view_of().to_vec(), "a", -1, 1_000)? is .Err(e) && e.status == 413
+    assert std.sys.Fs.read_text("$data_dir/workspaces/$r_ovr/seed.txt")? == "seed"
+
+    // Intermediate-dir symlink & workspace-root symlink 403 + If-None-Match: * on symlink NOT 304.
+    let outside = "$data_dir/ws-outside.txt"
+    std.sys.Fs.write(outside, std.bytes.of_str("OUT").view_of().to_vec())?
+    let out_dir = "$data_dir/ws-outside-dir"
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.Fs.symlink(out_dir, "$data_dir/workspaces/$r_ovr/sublink")?
+    assert http.call(.Get, "/runs/$r_ovr/workspace/sublink/x.txt").status == 403
+    let seed_path = "$data_dir/workspaces/$r_ovr/seed.txt"
+    std.sys.Fs.remove(seed_path)?
+    std.sys.Fs.symlink(outside, seed_path)?
+    assert http.call(.Get, "/runs/$r_ovr/workspace/seed.txt", "If-None-Match: *\r\n").status == 403
+
+    // Cancel earlier fixture runs so poll targets rid deterministically.
+    assert http.call(.Post, "/runs/$r_unlim/cancel", "", "{\"reason\":\"done\"}").status == 200
+    assert http.call(.Post, "/runs/$r_ovr/cancel", "", "{\"reason\":\"done\"}").status == 200
+
+    // Time-travel fork workspace fidelity & revert orphan cleanup.
+    let rid = gsec_start_run("gsec-ws")?
+    let (qa, ea, na, ra, _sa) = gsec_poll("w-ws", "gw.a")?
+    assert ra == rid
+    let t_v1 = dagblood.store.now_ms()
+    assert dagblood.workspace.write_workspace_file(data_dir, rid, "plan.txt", std.bytes.of_str("v1").view_of().to_vec(), "a", 128, t_v1)? is .Ok(_)
+    assert dagblood.workspace.snapshot_run_workspace(data_dir, rid, "a", t_v1)? is .Ok(_)
+    assert http.call(.Post, "/v1/tasks/${rid}.a/resolve", "", "{\"queue_id\":$qa,\"claim_epoch\":$ea,\"dispatch_nonce\":\"$na\",\"action\":\"complete\",\"output\":{}}").status == 200
+    let ck_rev = 1i64
+    let ck_ts = sql"SELECT created_at_ms FROM sg_checkpoints WHERE run_id = $rid AND revision = $ck_rev".scalar<i64>()?
+
+    assert dagblood.workspace.write_workspace_file(data_dir, rid, "plan.txt", std.bytes.of_str("v2").view_of().to_vec(), "b", 128, ck_ts + 200)? is .Ok(_)
+    assert dagblood.workspace.write_workspace_file(data_dir, rid, "post.txt", std.bytes.of_str("extra").view_of().to_vec(), "b", 128, ck_ts + 200)? is .Ok(_)
+    assert dagblood.workspace.snapshot_run_workspace(data_dir, rid, "b", ck_ts + 200)? is .Ok(_)
+
+    let (qb, eb, nb, _rb, _sb) = gsec_poll("w-ws", "gw.b")?
+    assert http.call(.Post, "/v1/tasks/${rid}.b/resolve", "", "{\"queue_id\":$qb,\"claim_epoch\":$eb,\"dispatch_nonce\":\"$nb\",\"action\":\"complete\",\"output\":{}}").status == 200
+
+    let fk = dagblood.governance.fork_run_with_workspace(data_dir, rid, ck_rev, .None, .None, "op", ck_ts + 400)?
+    let .Ok(forked) = fk else { assert false; return }
+    assert std.sys.Fs.read_text("$data_dir/workspaces/${forked.run_id}/plan.txt")? == "v1"
+    assert http.call(.Get, "/runs/${forked.run_id}/workspace/post.txt").status == 404
+
+    assert dagblood.governance.revert_run_with_workspace(data_dir, rid, ck_rev, "op", dagblood.store.now_ms())? is .Ok(_)
+    assert std.sys.Fs.read_text("$data_dir/workspaces/$rid/plan.txt")? == "v1"
+    assert sql"SELECT count(*) FROM workspace_files WHERE run_id = $rid AND rel_path = ${"post.txt"}".scalar<i64>()? == 0
+    assert !(std.sys.Fs.exists("$data_dir/workspaces/$rid/post.txt")?)
+    dagblood.engine.advance_run(rid, dagblood.store.now_ms())?
+    let (qb2, eb2, nb2, _rb2, _sb2) = gsec_poll("w-ws", "gw.b")?
+    assert http.call(.Post, "/v1/tasks/${rid}.b/resolve", "", "{\"queue_id\":$qb2,\"claim_epoch\":$eb2,\"dispatch_nonce\":\"$nb2\",\"action\":\"complete\",\"output\":{}}").status == 200
+    assert sql"SELECT status FROM runs WHERE id = $rid".scalar<str>()? == "completed"
+    assert http.call(.Get, "/runs/$rid/artifacts/missing.txt").status == 404
+
+    // Revert to before any workspace snapshot keeps seed file and deletes post-checkpoint non-seed file.
+    let no_snap_run = gsec_start_run("gsec-ws")?
+    assert dagblood.workspace.write_workspace_file(data_dir, no_snap_run, "late.txt", std.bytes.of_str("late").view_of().to_vec(), "a", 128, dagblood.store.now_ms() + 1_000)? is .Ok(_)
+    assert http.call(.Post, "/runs/$no_snap_run/cancel", "", "{\"reason\":\"clean boundary\"}").status == 200
+    let r_base = sql"SELECT revision FROM sg_checkpoints WHERE run_id = $no_snap_run ORDER BY revision ASC LIMIT 1".scalar<i64>()?
+    assert dagblood.governance.revert_run_with_workspace(data_dir, no_snap_run, r_base, "op", dagblood.store.now_ms() + 2_000)? is .Ok(_)
+    assert sql"SELECT count(*) FROM workspace_files WHERE run_id = $no_snap_run AND rel_path = ${"seed.txt"}".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM workspace_files WHERE run_id = $no_snap_run AND rel_path = ${"late.txt"}".scalar<i64>()? == 0
+    assert !(std.sys.Fs.exists("$data_dir/workspaces/$no_snap_run/late.txt")?)
+
+    // Quota 0 means unlimited; cancelled and skipped artifact producers return 409.
+    dagblood.store.app_setting_put("dagblood_workspace_quota_bytes", "0")?
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"gsec-unlim\",\"steps\":[{\"id\":\"c1\",\"task\":\"gu.c\"},{\"id\":\"k1\",\"task\":\"gu.k\",\"skip_if\":\"true\"}]}").status == 201
+    let u_run = gsec_start_run("gsec-unlim")?
+    assert dagblood.workspace.effective_run_quota_bytes(u_run, -1)? == 0
+    assert dagblood.workspace.write_workspace_file(data_dir, u_run, "big.txt", std.bytes.of_str("01234567890123456789").view_of().to_vec(), "c1", -1, 2_000)? is .Ok(_)
+    assert dagblood.workspace.write_workspace_file(data_dir, u_run, "skip.txt", std.bytes.of_str("skip").view_of().to_vec(), "k1", -1, 2_000)? is .Ok(_)
+    assert http.call(.Post, "/runs/$u_run/cancel", "", "{\"reason\":\"abort\"}").status == 200
+    assert http.call(.Get, "/runs/$u_run/artifacts/big.txt").status == 409
+    assert http.call(.Get, "/runs/$u_run/artifacts/skip.txt").status == 409
+}
+
+priv fn gsec_verify_pause_migrate_crash_and_auth() needs { sql.Db, http.App, std.sys.Random, std.sys.Clock } fails { sql.Error, dagblood.json.JsonError } {
+    // Pause + wait_for_event signal wakeup on resume_run.
+    let wf_p = "{\"name\":\"gsec-pause\",\"steps\":[{\"id\":\"w1\",\"type\":\"wait_for_event\",\"config\":{\"signal\":\"go\"}},{\"id\":\"s2\",\"task\":\"gp.s2\",\"depends_on\":[\"w1\"]}]}"
+    assert http.call(.Post, "/workflows", "", wf_p).status == 201
+    let prid = gsec_start_run("gsec-pause")?
+    assert http.call(.Post, "/runs/$prid/pause", "", "{}").status == 200
+    assert http.call(.Post, "/runs/$prid/signal/go", "", "{\"ok\":true}").status == 200
+    assert sql"SELECT status FROM step_states WHERE run_id = $prid AND step_id = ${"w1"}".scalar<str>()? == "waiting"
+    assert http.call(.Post, "/runs/$prid/resume", "", "{}").status == 200
+    assert sql"SELECT status FROM step_states WHERE run_id = $prid AND step_id = ${"w1"}".scalar<str>()? == "completed"
+    assert sql"SELECT status FROM step_states WHERE run_id = $prid AND step_id = ${"s2"}".scalar<str>()? == "running"
+
+    // Pause + agent_loop waiting_for_input + sleep + agent_input wakeup on resume_run.
+    let wf_al = "{\"name\":\"gsec-al-pause\",\"steps\":[{\"id\":\"lp\",\"type\":\"agent_loop\",\"task\":\"gal.t\",\"config\":{\"max_iterations\":3}},{\"id\":\"sl\",\"type\":\"sleep\",\"config\":{\"duration\":\"1h\"}}]}"
+    assert http.call(.Post, "/workflows", "", wf_al).status == 201
+    let alrid = gsec_start_run("gsec-al-pause")?
+    let (_qal, eal, nal, _ral, _sal) = gsec_poll("w-al", "gal.t")?
+    assert http.call(.Post, "/v1/tasks/${alrid}.lp/resolve", "", "{\"action\":\"continue\",\"wait_input\":true,\"claim_epoch\":$eal,\"dispatch_nonce\":\"$nal\"}").status == 200
+    assert http.call(.Post, "/runs/$alrid/pause", "", "{}").status == 200
+    assert http.call(.Post, "/runs/$alrid/input/lp", "", "{\"msg\":\"hello\"}").status == 200
+    assert sql"SELECT waiting_for_input FROM step_states WHERE run_id = $alrid AND step_id = ${"lp"}".scalar<i64>()? == 1
+    assert http.call(.Post, "/runs/$alrid/resume", "", "{}").status == 200
+    assert sql"SELECT waiting_for_input FROM step_states WHERE run_id = $alrid AND step_id = ${"lp"}".scalar<i64>()? == 0
+    assert sql"SELECT status FROM step_states WHERE run_id = $alrid AND step_id = ${"sl"}".scalar<str>()? == "waiting"
+
+    // Migrate rejects incompatible input_schema and never loosens quotas.
+    let m1 = "{\"name\":\"gsec-mig\",\"quotas\":{\"calls\":2},\"steps\":[{\"id\":\"s1\",\"task\":\"gm.s1\"},{\"id\":\"s2\",\"task\":\"gm.s2\",\"depends_on\":[\"s1\"]}]}"
+    let m2_bad = "{\"name\":\"gsec-mig\",\"version\":\"2.0\",\"input_schema\":{\"type\":\"object\",\"required\":[\"must_exist\"]},\"steps\":[{\"id\":\"s1\",\"task\":\"gm.s1\"},{\"id\":\"s2\",\"task\":\"gm.s2\",\"depends_on\":[\"s1\"]}]}"
+    let m3_loose = "{\"name\":\"gsec-mig\",\"version\":\"3.0\",\"quotas\":{\"calls\":99},\"steps\":[{\"id\":\"s1\",\"task\":\"gm.s1\"},{\"id\":\"s2\",\"task\":\"gm.s2\",\"depends_on\":[\"s1\"]}]}"
+    assert http.call(.Post, "/workflows", "", m1).status == 201
+    let h_bad = dagblood.json.parse(gsec_body(http.call(.Post, "/workflows", "", m2_bad)))?.str_or("def_hash", "")
+    let h_loose = dagblood.json.parse(gsec_body(http.call(.Post, "/workflows", "", m3_loose)))?.str_or("def_hash", "")
+    assert http.call(.Post, "/workflows", "", m1).status == 201
+    let mrid = gsec_start_run("gsec-mig", "{}")?
+    let (qm, em, nm, _rm, _sm) = gsec_poll("w-m1", "gm.s1")?
+    assert http.call(.Post, "/runs/$mrid/pause", "", "{}").status == 200
+    assert http.call(.Post, "/v1/tasks/${mrid}.s1/resolve", "", "{\"queue_id\":$qm,\"claim_epoch\":$em,\"dispatch_nonce\":\"$nm\",\"action\":\"complete\",\"output\":{}}").status == 200
+    assert dagblood.governance.migrate_run(mrid, h_bad, "op", 2_000)? is .Err(e) && e.status == 409 && e.code == "migration_incompatible_state"
+    assert dagblood.governance.migrate_run(mrid, h_loose, "op", 2_000)? is .Ok(_)
+    assert sql"SELECT quota_calls FROM runs WHERE id = $mrid".scalar<i64>()? == 2
+
+    // simulate_crash with omitted step_id reclaims lease; 2nd worker completes while 1st gets 409.
+    let crid = gsec_start_run("gsec-mig", "{}")?
+    let (_qc1, ec1, nc1, _rc1, _sc1) = gsec_poll("w-crash1", "gm.s1")?
+    let sc_resp = http.call(.Post, "/runs/$crid/simulate-crash", "", "{\"claim_epoch\":$ec1,\"dispatch_nonce\":\"$nc1\"}")
+    assert sc_resp.status == 200
+    assert http.call(.Post, "/v1/tasks/${crid}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$ec1,\"dispatch_nonce\":\"$nc1\",\"output\":{}}").status == 409
+    let (_qc2, ec2, nc2, _rc2, _sc2) = gsec_poll("w-crash2", "gm.s1")?
+    assert ec2 > ec1
+    assert http.call(.Post, "/v1/tasks/${crid}.s1/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$ec2,\"dispatch_nonce\":\"$nc2\",\"output\":{\"done\":true}}").status == 200
+    assert sql"SELECT status FROM step_states WHERE run_id = $crid AND step_id = ${"s1"}".scalar<str>()? == "completed"
+    let (_qcs2, ecs2, ncs2, _rcs2, _scs2) = gsec_poll("w-crash2", "gm.s2")?
+    assert http.call(.Post, "/v1/tasks/${crid}.s2/resolve", "", "{\"action\":\"complete\",\"claim_epoch\":$ecs2,\"dispatch_nonce\":\"$ncs2\",\"output\":{\"done\":true}}").status == 200
+    assert sql"SELECT status FROM runs WHERE id = $crid".scalar<str>()? == "completed"
+}
+
+test "e2e_workspace_time_travel_pause_migrate_crash_and_gov_auth" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-gsec-ws")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = std.r#test.TempDir.join(tmp, "data")?
+        std.sys.Fs.make_dir_all(data_dir)?
+        dagblood.store.migrate()?
+        dagblood.store.app_setting_put("dagblood_data_dir", data_dir)?
+
+        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:8080", db_path: ":memory:", data_dir: data_dir.clone(), allow_simulate_crash: true }), dagblood.api.DagBloodApp } {
+            gsec_verify_ws_time_travel_and_revert(data_dir)?
+            gsec_verify_pause_migrate_crash_and_auth()?
+        }
+
+        // Governance auth matrix across all 6 routes (401/403/503).
+        let gov_routes = [
+            "/runs/r1/migrate",
+            "/runs/r1/pause",
+            "/runs/r1/resume",
+            "/runs/r1/revert",
+            "/runs/r1/fork",
+            "/runs/r1/simulate-crash",
+        ]
+        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:" }), dagblood.api.DagBloodApp } {
+            for rt in gov_routes {
+                assert http.call(.Post, rt, "", "{}").status == 503
+            }
+        }
+        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: "secret" }), dagblood.api.DagBloodApp } {
+            for rt in gov_routes {
+                assert http.call(.Post, rt, "", "{}").status == 401
+            }
+        }
+        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: "secret", readonly: true }), dagblood.api.DagBloodApp } {
+            for rt in gov_routes {
+                assert http.call(.Post, rt, GSEC_BASIC_HDR, "{}").status == 403
+            }
+        }
+
+        // Metering 429 quota_exceeded across all 4 dimensions via /usage + continue_agent_loop/advance_run.
+        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:8080", db_path: ":memory:" }), dagblood.api.DagBloodApp } {
+            let q_defs = [
+                ("gsec-qt", "{\"tokens\":10}", "{\"tokens\":20}"),
+                ("gsec-qc", "{\"cost\":0.5}", "{\"cost\":1.0}"),
+                ("gsec-qn", "{\"calls\":1}", "{\"calls\":2}"),
+                ("gsec-qb", "{\"bytes\":10}", "{\"bytes\":20}"),
+            ]
+            for qd in q_defs {
+                assert http.call(.Post, "/workflows", "", "{\"name\":\"${qd.0}\",\"quotas\":${qd.1},\"steps\":[{\"id\":\"s1\",\"task\":\"${qd.0}.t\"}]}").status == 201
+                let qrid = gsec_start_run(qd.0)?
+                let (_qq, eq, nq, _rq, _sq) = gsec_poll("w-q", "${qd.0}.t")?
+                let body = "{\"protocol_version\":\"v2\",\"claim_epoch\":$eq,\"dispatch_nonce\":\"$nq\",${qd.2[1..qd.2.len() - 1]}}"
+                let ur = http.call(.Post, "/v1/tasks/${qrid}.s1/usage", "", body)
+                assert ur.status == 429
+                assert gsec_body(ur).contains("quota_exceeded")
+            }
+
+            // continue_agent_loop refuses dispatch when quota is already exhausted.
+            assert http.call(.Post, "/workflows", "", "{\"name\":\"gsec-ql\",\"quotas\":{\"calls\":1},\"steps\":[{\"id\":\"lp\",\"type\":\"agent_loop\",\"task\":\"gql.t\",\"config\":{\"max_iterations\":3}}]}").status == 201
+            let qlrid = gsec_start_run("gsec-ql")?
+            let (_qql, eql, nql, _rql, _sql) = gsec_poll("w-ql", "gql.t")?
+            dagblood.metering.record_usage(qlrid, "gsec-ql", "lp", 0, 5, 0.01, 5, 2, "worker", 3_000)?
+            let c_res = dagblood.engine.continue_agent_loop(qlrid, "lp", nql, "{}", .None, 0, 0, false, 3_010, eql)?
+            assert c_res is .Err(e) && e.status == 429 && e.code == "quota_exceeded"
+        }
+    }
+}

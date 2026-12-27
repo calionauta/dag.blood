@@ -271,14 +271,15 @@ pub fn publish_subject_event(
     }
     let body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
     let safe_body = dagblood.store.redact_text(body)?
-    dagblood.store.append_event("", subject, "subject.published", 0, 0, safe_body, now_ms)?
+    let safe_val = dagblood.futures.safe_raw_json(safe_body)
+    dagblood.store.append_event("", subject, "subject.published", 0, 0, safe_val, now_ms)?
     let triggers = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers WHERE kind = ${"subject"} AND enabled = 1".query_as<dagblood.store.TriggerRow>()?
     let started: Vec<str> = []
     for trg in triggers {
         let cfg = try { dagblood.json.parse(trg.config_json)? } catch { _ => continue }
         let pattern = cfg.str_or("subject", cfg.str_or("filter", ""))
         if dagblood.subject.matches(pattern, subject) {
-            let envelope = "{\"subject\":${dagblood.json.quote(subject)},\"payload\":$safe_body}"
+            let envelope = "{\"subject\":${dagblood.json.quote(subject)},\"payload\":$safe_val}"
             match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
                 workflow_name: trg.workflow_name.clone(),
                 input_json: envelope.clone(),
@@ -422,11 +423,24 @@ priv fn match_http_trigger_row(
     .None
 }
 
+priv fn scope_http_idem_key(method: str, path: str, idem_key: str) -> str {
+    if idem_key.is_empty() {
+        return ""
+    }
+    let m = method.trim()
+    let p = normalize_path(path)
+    if m.is_empty() && p.is_empty() {
+        return idem_key.clone()
+    }
+    "http:${m.len()}:$m:${p.len()}:$p:$idem_key"
+}
+
 priv fn try_start_http_trigger_tx(
     trg: dagblood.store.TriggerRow,
     timeout_ms: i64,
     envelope: str,
     idem_key: str,
+    scoped_key: str,
     now_ms: i64,
 ) -> (bool, HttpTriggerMatch) needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let tx_id = dagblood.store.begin_immediate()?
@@ -435,22 +449,22 @@ priv fn try_start_http_trigger_tx(
         if !committed { dagblood.store.rollback_tx_quiet(tx_id) }
     }
     let (in_flight, out) = provide { sql.InTx(tx_id) } {
-        if !idem_key.is_empty() {
+        if !scoped_key.is_empty() {
             let expires = now_ms + 3_600_000
-            let _ = sql"DELETE FROM http_idempotency WHERE idem_key = $idem_key AND expires_at_ms <= $now_ms".exec()?
-            let inserted = sql"INSERT OR IGNORE INTO http_idempotency (idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms) VALUES ($idem_key, ${""}, 0, ${"application/json"}, ${"{}"}, ${""}, $expires)".exec()?
+            let _ = sql"DELETE FROM http_idempotency WHERE idem_key = $scoped_key AND expires_at_ms <= $now_ms".exec()?
+            let inserted = sql"INSERT OR IGNORE INTO http_idempotency (idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms) VALUES ($scoped_key, ${""}, 0, ${"application/json"}, ${"{}"}, ${""}, $expires)".exec()?
             if inserted == 0 {
-                let existing = sql"SELECT idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms FROM http_idempotency WHERE idem_key = $idem_key".query_opt<dagblood.store.HttpIdempotencyRow>()?
+                let existing = sql"SELECT idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms FROM http_idempotency WHERE idem_key = $scoped_key".query_opt<dagblood.store.HttpIdempotencyRow>()?
                 match existing {
                     .Some(row) if row.status_code > 0 => (false, HttpTriggerMatch.Cached(move row))
                     .Some(row) if !row.run_id.is_empty() => (false, HttpTriggerMatch.Started { run_id: row.run_id, timeout_ms })
                     _ => (true, HttpTriggerMatch.NotFound)
                 }
             } else {
-                (false, start_http_trigger_reserved(trg, timeout_ms, envelope, idem_key, now_ms)?)
+                (false, start_http_trigger_reserved(trg, timeout_ms, envelope, idem_key, scoped_key, now_ms)?)
             }
         } else {
-            (false, start_http_trigger_reserved(trg, timeout_ms, envelope, idem_key, now_ms)?)
+            (false, start_http_trigger_reserved(trg, timeout_ms, envelope, idem_key, scoped_key, now_ms)?)
         }
     }
     dagblood.store.commit_tx(tx_id)?
@@ -463,6 +477,7 @@ priv fn start_http_trigger_reserved(
     timeout_ms: i64,
     envelope: str,
     idem_key: str,
+    scoped_key: str,
     now_ms: i64,
 ) -> HttpTriggerMatch needs { sql.Db, std.sys.Random } fails { sql.Error } {
     match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
@@ -472,16 +487,16 @@ priv fn start_http_trigger_reserved(
         idempotency_key: idem_key.clone(),
     }, now_ms)? {
         .Ok(run) => {
-            if !idem_key.is_empty() {
-                let _ = sql"UPDATE http_idempotency SET run_id = ${run.id} WHERE idem_key = $idem_key AND status_code = 0".exec()?
+            if !scoped_key.is_empty() {
+                let _ = sql"UPDATE http_idempotency SET run_id = ${run.id} WHERE idem_key = $scoped_key AND status_code = 0".exec()?
             }
             let _ = sql"UPDATE triggers SET last_fired_ms = $now_ms WHERE id = ${trg.id}".exec()?
             record_trigger_history(trg.id, run.id, "fired", envelope, now_ms)?
             .Started { run_id: run.id, timeout_ms }
         }
         .Err(e) => {
-            if !idem_key.is_empty() {
-                let _ = sql"DELETE FROM http_idempotency WHERE idem_key = $idem_key AND run_id = ${""} AND status_code = 0".exec()?
+            if !scoped_key.is_empty() {
+                let _ = sql"DELETE FROM http_idempotency WHERE idem_key = $scoped_key AND run_id = ${""} AND status_code = 0".exec()?
             }
             record_trigger_failure(trg.id, e, now_ms)?
             .NotFound
@@ -500,9 +515,10 @@ pub fn start_http_trigger(
     now_ms: i64,
 ) -> HttpTriggerMatch needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
     let target = normalize_path(path)
+    let scoped_key = scope_http_idem_key(method, target, idem_key)
     // Check cached completed idempotent response first even before trigger lookup.
-    if !idem_key.is_empty() {
-        let cached = sql"SELECT idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms FROM http_idempotency WHERE idem_key = $idem_key AND expires_at_ms > $now_ms AND status_code > 0".query_opt<dagblood.store.HttpIdempotencyRow>()?
+    if !scoped_key.is_empty() {
+        let cached = sql"SELECT idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms FROM http_idempotency WHERE idem_key = $scoped_key AND expires_at_ms > $now_ms AND status_code > 0".query_opt<dagblood.store.HttpIdempotencyRow>()?
         if cached is .Some(row) {
             return .Cached(move row)
         }
@@ -520,7 +536,7 @@ pub fn start_http_trigger(
     let remaining: i64 = 500
     let backoff: i64 = 10
     loop (tries: u64 = 0) {
-        let (in_flight, out) = try_start_http_trigger_tx(trg, timeout_ms, envelope, idem_key, now_ms)?
+        let (in_flight, out) = try_start_http_trigger_tx(trg, timeout_ms, envelope, idem_key, scoped_key, now_ms)?
         if !in_flight {
             return out
         }
@@ -535,15 +551,18 @@ pub fn start_http_trigger(
     }
 }
 
-/// Cache an HTTP trigger response for an `Idempotency-Key` (1-hour TTL).
+/// Cache an HTTP trigger response for an `Idempotency-Key` (1-hour TTL), scoped by `method` + normalized `path` when provided.
 pub fn store_http_idempotency(
     idem_key: str,
     resp: dagblood.store.HttpResponseRow,
     now_ms: i64,
+    method: str = "",
+    path: str = "",
 ) needs { sql.Db } fails { sql.Error } {
     if idem_key.is_empty() { return }
+    let scoped_key = scope_http_idem_key(method, path, idem_key)
     let expires = now_ms + 3_600_000
-    let _ = sql"INSERT OR REPLACE INTO http_idempotency (idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms) VALUES ($idem_key, ${resp.run_id}, ${resp.status_code}, ${resp.content_type}, ${resp.headers_json}, ${resp.body_text}, $expires)".exec()?
+    let _ = sql"INSERT OR REPLACE INTO http_idempotency (idem_key, run_id, status_code, content_type, headers_json, body_text, expires_at_ms) VALUES ($scoped_key, ${resp.run_id}, ${resp.status_code}, ${resp.content_type}, ${resp.headers_json}, ${resp.body_text}, $expires)".exec()?
 }
 
 /// Fire any due `cron` triggers and advance their `next_fire_ms` atomically.

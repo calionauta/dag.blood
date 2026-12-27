@@ -69,7 +69,7 @@ awk '/^## Environment Variables/,/^## Worker Protocol v2/' "$README" > "$GOV_TMP
 awk '/^## Worker Protocol v2/,0' "$README" >> "$GOV_TMP"
 
 # Build normalized list of METHOD PATH pairs from b.add(...) in src/api.blood
-rg -oN 'b\.add\(\.[A-Za-z]+, "[^"]+"' "$API" | while IFS= read -r line; do
+grep -oE 'b\.add\(\.[A-Za-z]+, "[^"]+"' "$API" | while IFS= read -r line; do
     method="$(printf '%s' "$line" | sed -E 's/b\.add\(\.([A-Za-z]+),.*/\1/' | tr '[:lower:]' '[:upper:]')"
     raw_path="$(printf '%s' "$line" | sed -E 's/.*"([^"]+)"$/\1/')"
     printf '%s %s\n' "$method" "$(norm_route "$raw_path")"

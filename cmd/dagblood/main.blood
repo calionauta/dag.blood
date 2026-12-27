@@ -139,7 +139,7 @@ priv fn build_console_config_raw(args: Vec<str>) -> (dagblood.console.ConsoleCon
     (cfg, keep_raw, ws_raw, mw_raw, mcp_raw)
 }
 
-priv fn parse_serve_config(args: Vec<str>) -> Result<ServeConfig, str> needs { std.sys.Env } {
+pub fn parse_serve_config(args: Vec<str>) -> Result<ServeConfig, str> needs { std.sys.Env } {
     let (raw_cfg, keep_raw, ws_raw, mw_raw, mcp_raw) = build_console_config_raw(args)
     let (bind_ip, bind_port) = match dagblood_cli.cli.parse_bind_addr(raw_cfg.bind_addr) {
         .Ok(pair) => pair

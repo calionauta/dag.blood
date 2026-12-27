@@ -72,6 +72,7 @@ pub struct ResolvePolicyApprovalResult {
     pub approval: PolicyApprovalView,
     pub approved: bool,
     pub should_advance: bool = false,
+    pub should_fail: bool = false,
     pub run_id: str = "",
     pub step_id: str = "",
 }
@@ -436,15 +437,34 @@ priv fn extract_candidate_path(payload_json: str) -> Option<str> {
     .None
 }
 
+priv fn strip_root_prefix(root: str, resolved: str) -> str {
+    let root_base = match validate_path_containment(root, ".") {
+        .Ok(rb) => rb
+        .Err(_) => return resolved.clone()
+    }
+    if resolved == root_base {
+        return ""
+    }
+    let prefix = if root_base == "/" { "/" } else { "$root_base/" }
+    if resolved.starts_with(prefix) {
+        return resolved[prefix.len()..resolved.len()].clone()
+    }
+    if resolved.starts_with("./") {
+        return resolved[2..resolved.len()].clone()
+    }
+    resolved.clone()
+}
+
 priv fn check_path_rules(cfg: dagblood.json.JsonVal, rel_path: str) -> Result<(), dagblood.errors.EngineError> {
     let root = cfg.str_or("root_dir", cfg.str_or("root", "."))
-    let _ = match validate_path_containment(root, rel_path) {
-        .Ok(resolved) => resolved
+    let resolved = match validate_path_containment(root, rel_path) {
+        .Ok(p) => p
         .Err(e) => return .Err(e)
     }
+    let norm_path = strip_root_prefix(root, resolved)
     let denied_prefixes = str_vec_from_cfg(cfg, "denied_prefixes")
     for dp in denied_prefixes {
-        if !dp.is_empty() && rel_path.starts_with(dp) {
+        if !dp.is_empty() && norm_path.starts_with(dp) {
             return .Err(dagblood.errors.EngineError.forbidden("path_policy denied prefix '$dp'"))
         }
     }
@@ -452,7 +472,7 @@ priv fn check_path_rules(cfg: dagblood.json.JsonVal, rel_path: str) -> Result<()
     if !allowed_prefixes.is_empty() {
         let matched = false
         for ap in allowed_prefixes {
-            if rel_path.starts_with(ap) { matched = true }
+            if norm_path.starts_with(ap) { matched = true }
         }
         if !matched {
             return .Err(dagblood.errors.EngineError.forbidden("path_policy path does not match allowed_prefixes"))
@@ -460,7 +480,7 @@ priv fn check_path_rules(cfg: dagblood.json.JsonVal, rel_path: str) -> Result<()
     }
     let denied_exts = str_vec_from_cfg(cfg, "denied_extensions")
     for de in denied_exts {
-        if !de.is_empty() && rel_path.ends_with(de) {
+        if !de.is_empty() && norm_path.ends_with(de) {
             return .Err(dagblood.errors.EngineError.forbidden("path_policy denied extension '$de'"))
         }
     }
@@ -468,7 +488,7 @@ priv fn check_path_rules(cfg: dagblood.json.JsonVal, rel_path: str) -> Result<()
     if !allowed_exts.is_empty() {
         let matched = false
         for ae in allowed_exts {
-            if rel_path.ends_with(ae) { matched = true }
+            if norm_path.ends_with(ae) { matched = true }
         }
         if !matched {
             return .Err(dagblood.errors.EngineError.forbidden("path_policy path does not match allowed_extensions"))
@@ -545,6 +565,29 @@ pub fn list_policy_decisions(
     move rows
 }
 
+priv const STANDALONE_REPLAY_RUN_ID: str = "__standalone__"
+
+priv fn replay_keys(ctx: PolicyContext) -> (str, str) {
+    if !ctx.run_id.is_empty() {
+        return (ctx.run_id.clone(), ctx.step_id.clone())
+    }
+    let base = if !ctx.step_id.is_empty() {
+        ctx.step_id.clone()
+    } else if !ctx.workflow_name.is_empty() {
+        ctx.workflow_name.clone()
+    } else if !ctx.actor.is_empty() {
+        ctx.actor.clone()
+    } else {
+        "default"
+    }
+    let bucket = if ctx.env.is_empty() { base } else { "${ctx.env}:$base" }
+    (STANDALONE_REPLAY_RUN_ID, bucket)
+}
+
+priv fn should_persist_replay(ctx: PolicyContext, mw_name: str) -> bool {
+    !ctx.run_id.is_empty() || mw_name == "approval"
+}
+
 /// Resolve a pending policy approval using a single-use server-side CAS on `approval_token`.
 /// Updates `policy_replay_decisions` so subsequent replay sees `approved`/`rejected` without re-consuming the token.
 pub fn resolve_policy_approval(
@@ -569,12 +612,21 @@ pub fn resolve_policy_approval(
         return .Err(dagblood.errors.EngineError.conflict("policy approval '$approval_id' was already resolved"))
     }
     let should_advance = false
-    if !row.run_id.is_empty() {
+    let should_fail = false
+    let is_run_scoped = !row.run_id.is_empty() && row.run_id != STANDALONE_REPLAY_RUN_ID
+    if is_run_scoped {
         let _ = sql"UPDATE policy_replay_decisions SET decision = $next_status, reason = $why, approval_id = $approval_id WHERE run_id = ${row.run_id} AND step_id = ${row.step_id} AND iteration = ${row.iteration} AND seq = ${row.seq} AND stage = ${row.stage} AND middleware = ${row.middleware}".exec()?
-        if approved && !row.step_id.is_empty() {
-            let unblocked = sql"UPDATE step_states SET status = ${"pending"}, error_text = ${""}, waiting_for_input = 0, dispatch_nonce = ${""}, completed_at_ms = 0 WHERE run_id = ${row.run_id} AND step_id = ${row.step_id} AND status IN (${"waiting"}, ${"paused"}, ${"failed"})".exec()?
-            should_advance = unblocked > 0
+        if !row.step_id.is_empty() {
+            if approved {
+                let unblocked = sql"UPDATE step_states SET status = ${"pending"}, error_text = ${""}, waiting_for_input = 0, dispatch_nonce = ${""}, completed_at_ms = 0 WHERE run_id = ${row.run_id} AND step_id = ${row.step_id} AND status IN (${"waiting"}, ${"paused"}, ${"failed"})".exec()?
+                should_advance = unblocked > 0
+            } else {
+                let cur_st = sql"SELECT status FROM step_states WHERE run_id = ${row.run_id} AND step_id = ${row.step_id}".scalar_opt<str>()?
+                should_fail = cur_st is .Some("waiting")
+            }
         }
+    } else {
+        let _ = sql"UPDATE policy_replay_decisions SET decision = $next_status, reason = $why WHERE approval_id = $approval_id".exec()?
     }
     let ev_type = if approved { "policy.middleware.approved" } else { "policy.middleware.rejected" }
     let pol_ev = if approved { "policy.allow" } else { "policy.deny" }
@@ -587,6 +639,7 @@ pub fn resolve_policy_approval(
         approval: view_from_row(fresh),
         approved,
         should_advance,
+        should_fail,
         run_id: row.run_id.clone(),
         step_id: row.step_id.clone(),
     })
@@ -629,11 +682,12 @@ priv fn record_replay_decision(
     detail_json: str,
     now_ms: i64,
 ) needs { sql.Db } fails { sql.Error } {
-    if ctx.run_id.is_empty() {
+    if !should_persist_replay(ctx, mw_name) {
         return
     }
+    let (r_id, s_id) = replay_keys(ctx)
     let safe_detail = if detail_json.trim().is_empty() { "{}" } else { detail_json }
-    let _ = sql"INSERT OR IGNORE INTO policy_replay_decisions (run_id, step_id, iteration, seq, stage, middleware, decision, reason, approval_id, detail_json, created_at_ms) VALUES (${ctx.run_id}, ${ctx.step_id}, ${ctx.iteration}, ${ctx.seq}, $stage, $mw_name, $decision, $reason, $approval_id, $safe_detail, $now_ms)".exec()?
+    let _ = sql"INSERT OR IGNORE INTO policy_replay_decisions (run_id, step_id, iteration, seq, stage, middleware, decision, reason, approval_id, detail_json, created_at_ms) VALUES ($r_id, $s_id, ${ctx.iteration}, ${ctx.seq}, $stage, $mw_name, $decision, $reason, $approval_id, $safe_detail, $now_ms)".exec()?
 }
 
 priv fn lookup_replay_decision(
@@ -641,10 +695,11 @@ priv fn lookup_replay_decision(
     stage: str,
     mw_name: str,
 ) -> Option<dagblood.store.PolicyReplayDecisionRow> needs { sql.Db } fails { sql.Error } {
-    if ctx.run_id.is_empty() {
+    if !should_persist_replay(ctx, mw_name) {
         return .None
     }
-    sql"SELECT run_id, step_id, iteration, seq, stage, middleware, decision, reason, approval_id, detail_json, created_at_ms FROM policy_replay_decisions WHERE run_id = ${ctx.run_id} AND step_id = ${ctx.step_id} AND iteration = ${ctx.iteration} AND seq = ${ctx.seq} AND stage = $stage AND middleware = $mw_name".query_opt<dagblood.store.PolicyReplayDecisionRow>()?
+    let (r_id, s_id) = replay_keys(ctx)
+    sql"SELECT run_id, step_id, iteration, seq, stage, middleware, decision, reason, approval_id, detail_json, created_at_ms FROM policy_replay_decisions WHERE run_id = $r_id AND step_id = $s_id AND iteration = ${ctx.iteration} AND seq = ${ctx.seq} AND stage = $stage AND middleware = $mw_name".query_opt<dagblood.store.PolicyReplayDecisionRow>()?
 }
 
 priv fn enforce_secret_scopes(

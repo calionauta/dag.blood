@@ -73,24 +73,613 @@ test "cli fail-fast bind addr, flag parsing, formatting, doctor, and governance 
     }
 }
 
-test "cli local tool invoke routes through dagblood.tools.invoke_tool" {
+test "cli local tool invoke routes through dagblood.tools.invoke_tool with flags and errors" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.Memory(), http.Client.Stub(http.ClientStubConfig.empty()) } {
         dagblood.store.migrate()?
-        http.ClientStubCtrl.on_post("/greet", 200, "{\"hello\":\"grace\"}")
-        let reg = dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+        http.ClientStubCtrl.on_post("/greet-v1", 200, "{\"hello\":\"grace-v1\"}")
+        http.ClientStubCtrl.on_post("/greet-v2", 200, "{\"hello\":\"grace-v2\"}")
+        http.ClientStubCtrl.on_post("/boom", 500, "{\"error\":\"upstream_down\"}")
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
             name: "cli.greeter",
             version: "1.0.0",
             transport_kind: "http",
-            commands_json: "{\"url\":\"http://mock.local/greet\",\"method\":\"POST\"}",
+            commands_json: "{\"url\":\"http://mock.local/greet-v1\",\"method\":\"POST\"}",
             actor: "test",
-        }, 10_000)?
-        assert reg is .Ok(_)
+        }, 10_000)? is .Ok(_)
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "cli.greeter",
+            version: "2.0.0",
+            transport_kind: "http",
+            commands_json: "{\"url\":\"http://mock.local/greet-v2\",\"method\":\"POST\"}",
+            actor: "test",
+        }, 10_010)? is .Ok(_)
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "cli.failing",
+            version: "1.0.0",
+            transport_kind: "http",
+            commands_json: "{\"url\":\"http://mock.local/boom\",\"method\":\"POST\"}",
+            actor: "test",
+        }, 10_020)? is .Ok(_)
 
-        let cli_args: Vec<str> = ["tool", "invoke", "cli.greeter", "--version=1.0.0", "{\"name\":\"grace\"}"]
+        // --version selects v1 instead of latest v2, and --actor is recorded in tool.invoked event.
+        let cli_args: Vec<str> = ["tool", "invoke", "cli.greeter", "--version=1.0.0", "--actor", "ops-agent", "{\"name\":\"grace\"}"]
         let cli_pos = dagblood_cli.cli.positional_args(cli_args)
         assert dagblood_cli.cli.run_tool_invoke(cli_args, cli_pos, "", 20_000)? == 0
         assert http.ClientStubCtrl.request_count() == 1
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("grace")
+        assert out.contains("grace-v1")
+        let ev_payload = sql"SELECT payload_json FROM events WHERE event_type = ${"tool.invoked"} ORDER BY seq DESC LIMIT 1".scalar<str>()?
+        assert ev_payload.contains("\"version\":\"1.0.0\"")
+        assert ev_payload.contains("\"actor\":\"ops-agent\"")
+
+        // Missing tool name arg returns exit code 1.
+        let miss_args: Vec<str> = ["tool", "invoke"]
+        let miss_pos = dagblood_cli.cli.positional_args(miss_args)
+        assert dagblood_cli.cli.run_tool_invoke(miss_args, miss_pos, "", 20_010)? == 1
+
+        // Failing tool (HTTP 500) returns exit code 1.
+        let fail_args: Vec<str> = ["tool", "invoke", "cli.failing", "{}"]
+        let fail_pos = dagblood_cli.cli.positional_args(fail_args)
+        assert dagblood_cli.cli.run_tool_invoke(fail_args, fail_pos, "", 20_020)? == 1
+
+        // Unknown tool returns exit code 1.
+        let unk_args: Vec<str> = ["tool", "invoke", "cli.does-not-exist", "{}"]
+        let unk_pos = dagblood_cli.cli.positional_args(unk_args)
+        assert dagblood_cli.cli.run_tool_invoke(unk_args, unk_pos, "", 20_030)? == 1
     }
 }
+
+priv fn read_example(filename: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rel = "examples/$filename"
+    if std.sys.Fs.exists(rel)? {
+        return std.sys.Fs.read_text(rel)?
+    }
+    std.sys.Fs.read_text("../../examples/$filename")?
+}
+
+priv fn parse_json_or_null(raw: str) -> dagblood.json.JsonVal {
+    try { dagblood.json.parse(raw)? } catch { _ => .Null }
+}
+
+priv fn last_stdout_line() -> str needs { std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Stdio.Capture.stdout_text()?
+    text.trim().clone()
+}
+
+priv fn cli_exec(
+    args: Vec<str>,
+    base_url: str,
+) -> (i32, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed, http.ClientError } {
+    std.sys.Stdio.Capture.clear_stdout()
+    let pos = dagblood_cli.cli.positional_args(args)
+    let code = dagblood_cli.cli.run_remote(args, pos, base_url)?
+    let out = last_stdout_line()?
+    (code, out)
+}
+
+test "cli demo showcase runs end-to-end" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        dagblood_cli.demo.run_demo()?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("main status=completed")
+        assert out.contains("autofix=skipped")
+        assert out.contains("respond HTTP=200")
+        assert out.contains("downstream=completed")
+        assert out.contains("status=compensated")
+        assert out.contains("Demo completed successfully!")
+    }
+}
+
+layer CodeReviewSkipWorker: dagblood.worker.TaskHandler {
+    fn handle(task_name: str, ctx: dagblood.worker.TaskContext) -> dagblood.worker.TaskOutcome {
+        match task_name {
+            "git.fetch-diff" => .Complete { output_json: "{\"diff\":\"+line\"}" }
+            "lint.run" => .Complete { output_json: "{\"issues_found\":0}" }
+            "agent.code-review" => {
+                if ctx.iteration == 0 {
+                    .Continue { output_json: "{\"note\":\"iter0\"}", state: .Some("checked") }
+                } else {
+                    .Complete { output_json: "{\"summary\":\"clean\"}" }
+                }
+            }
+            "github.post-comment" => .Complete { output_json: "{\"posted\":true}" }
+            "notify.slack" => .Complete { output_json: "{\"notified\":true}" }
+            _ => .Fail { error: "unexpected task $task_name" }
+        }
+    }
+}
+
+layer CodeReviewFailWorker: dagblood.worker.TaskHandler {
+    fn handle(task_name: str, ctx: dagblood.worker.TaskContext) -> dagblood.worker.TaskOutcome {
+        match task_name {
+            "git.fetch-diff" => .Complete { output_json: "{\"diff\":\"+bug\"}" }
+            "lint.run" => .Complete { output_json: "{\"issues_found\":2}" }
+            "agent.code-review" => .Complete { output_json: "{\"summary\":\"issues\"}" }
+            "github.post-comment" => .Fail { error: "github 502 on attempt ${ctx.attempt}" }
+            "notify.slack" => .Complete { output_json: "{\"notified\":true}" }
+            _ => .Fail { error: "unexpected task $task_name" }
+        }
+    }
+}
+
+layer SagaExampleWorker: dagblood.worker.TaskHandler {
+    fn handle(task_name: str, ctx: dagblood.worker.TaskContext) -> dagblood.worker.TaskOutcome {
+        match task_name {
+            "inventory.reserve" => .Complete { output_json: "{\"reserved\":true}" }
+            "payments.charge-item" => .Complete { output_json: "{\"charged\":${ctx.input_json}}" }
+            "inventory.release" => .Complete { output_json: "{\"released\":true}" }
+            _ => .Fail { error: "unexpected task $task_name" }
+        }
+    }
+}
+
+layer CliLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            env: "dev",
+        }
+    }
+}
+
+test "shipped examples validate, register, and execute end-to-end" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        // 1. examples/code-review.json: skip_if path + retry exhaustion -> on_failure handler path.
+        let cr_raw = read_example("code-review.json")?
+        let cr_wf = try { dagblood.dag.parse_workflow_json(cr_raw)? } catch {
+            e => {
+                std.test.fail_msg("failed to parse examples/code-review.json: ${e.message}")
+                return
+            }
+        }
+        dagblood.dag.validate(cr_wf)?
+        let wcfg_cr = dagblood.worker.WorkerConfig {
+            worker_id: "ex-cr-worker",
+            worker_groups: ["lint-workers"],
+        }
+        provide { sql.sqlite.Memory } {
+            dagblood.store.migrate()?
+            let t0: i64 = 100_000
+            assert dagblood.engine.register_workflow(cr_raw.clone(), "test", t0)? is .Ok(_)
+
+            // Run 1: lint returns issues_found==0 -> post-results skipped, notify-failure untouched.
+            let .Ok(r_skip) = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+                workflow_name: "code-review-pipeline",
+                input_json: "{\"pr\":1}",
+                actor: "test",
+            }, t0)? else {
+                std.test.fail_msg("failed to start code-review skip run")
+                return
+            }
+            provide { CodeReviewSkipWorker } {
+                let _ = dagblood.worker.drain_all(wcfg_cr, 40, t0, 500)?
+            }
+            assert sql"SELECT status FROM runs WHERE id = ${r_skip.id}".scalar<str>()? == "completed"
+            assert sql"SELECT status FROM step_states WHERE run_id = ${r_skip.id} AND step_id = ${"post-results"}".scalar<str>()? == "skipped"
+            assert sql"SELECT status FROM step_states WHERE run_id = ${r_skip.id} AND step_id = ${"notify-failure"}".scalar<str>()? == "pending"
+
+            // Run 2: lint returns issues_found==2 -> post-results fails across retries -> on_failure notify-failure completes.
+            let .Ok(r_fail) = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+                workflow_name: "code-review-pipeline",
+                input_json: "{\"pr\":2}",
+                actor: "test",
+            }, t0 + 10_000)? else {
+                std.test.fail_msg("failed to start code-review fail run")
+                return
+            }
+            provide { CodeReviewFailWorker } {
+                let _ = dagblood.worker.drain_all(wcfg_cr, 60, t0 + 10_000, 5_000)?
+            }
+            assert sql"SELECT status FROM runs WHERE id = ${r_fail.id}".scalar<str>()? == "failed"
+            assert sql"SELECT status FROM step_states WHERE run_id = ${r_fail.id} AND step_id = ${"post-results"}".scalar<str>()? == "failed"
+            assert sql"SELECT status FROM step_states WHERE run_id = ${r_fail.id} AND step_id = ${"notify-failure"}".scalar<str>()? == "completed"
+            assert sql"SELECT count(*) FROM dlq WHERE run_id = ${r_fail.id} AND step_id = ${"post-results"}".scalar<i64>()? == 1
+        }
+
+        // 2. examples/http-respond.json: inline trigger auto-registration + POST /api/echo body_from echo.
+        let echo_raw = read_example("http-respond.json")?
+        let echo_wf = try { dagblood.dag.parse_workflow_json(echo_raw)? } catch {
+            e => {
+                std.test.fail_msg("failed to parse examples/http-respond.json: ${e.message}")
+                return
+            }
+        }
+        dagblood.dag.validate(echo_wf)?
+        provide {
+            std.sys.Dns.Live,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.TlsRoots.Live,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            sql.sqlite.Memory,
+            CliLoopbackCfg,
+            dagblood.api.DagBloodApp,
+        } {
+            dagblood.store.migrate()?
+            assert dagblood.engine.register_workflow(echo_raw, "test", 200_000)? is .Ok(_)
+            let trg_cnt = sql"SELECT count(*) FROM triggers WHERE id = ${"http-echo"} AND kind = ${"http"} AND workflow_name = ${"http-echo-endpoint"} AND enabled = 1".scalar<i64>()?
+            assert trg_cnt == 1
+
+            let payload = "{\"msg\":\"hello-echo\",\"n\":42}"
+            let resp = http.call(.Post, "/api/echo", "", payload)
+            assert resp.status == 200
+            let body_s = match resp.body {
+                .Text(s) => s.clone()
+                .Bytes(v) => {
+                    let b = std.text.Builder.new()
+                    b.push_utf8_lossy(v.view_of())
+                    b.finish()
+                }
+                _ => ""
+            }
+            let got_v = parse_json_or_null(body_s)
+            assert got_v.str_or("msg", "") == "hello-echo"
+            assert got_v.i64_or("n", 0) == 42
+        }
+
+        // 3. examples/saga-approval-map.json: reserve -> map input.items -> sleep -> reject -> release-inventory -> compensated.
+        let saga_raw = read_example("saga-approval-map.json")?
+        let saga_wf = try { dagblood.dag.parse_workflow_json(saga_raw)? } catch {
+            e => {
+                std.test.fail_msg("failed to parse examples/saga-approval-map.json: ${e.message}")
+                return
+            }
+        }
+        dagblood.dag.validate(saga_wf)?
+        provide { sql.sqlite.Memory, SagaExampleWorker } {
+            dagblood.store.migrate()?
+            let t0: i64 = 300_000
+            let wcfg = dagblood.worker.WorkerConfig { worker_id: "ex-saga-worker" }
+            assert dagblood.engine.register_workflow(saga_raw, "test", t0)? is .Ok(_)
+            let .Ok(srun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+                workflow_name: "saga-approval-map",
+                input_json: "{\"items\":[{\"sku\":\"A\"},{\"sku\":\"B\"}]}",
+                actor: "test",
+            }, t0)? else {
+                std.test.fail_msg("failed to start saga-approval-map run")
+                return
+            }
+
+            // Advance until sleep completes and approval step parks in waiting state.
+            let now = t0
+            for _ in 0..30 {
+                let worked = dagblood.worker.poll_once(wcfg, now)?
+                if !worked {
+                    let _ = dagblood.engine.tick_once(now)?
+                    now += 500
+                }
+                if sql"SELECT status FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"approve-ship"}".scalar<str>()? == "waiting" {
+                    break
+                }
+            }
+            assert sql"SELECT status FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"batch-charge[0]"}".scalar<str>()? == "completed"
+            assert sql"SELECT status FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"batch-charge[1]"}".scalar<str>()? == "completed"
+            assert sql"SELECT status FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"approve-ship"}".scalar<str>()? == "waiting"
+
+            let tok = sql"SELECT approval_token FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"approve-ship"}".scalar<str>()?
+            assert !tok.is_empty()
+            assert dagblood.engine.resolve_approval(srun.id, "approve-ship", "reject", tok, "approver", now + 100)? is .Ok(())
+            let _ = dagblood.worker.drain_all(wcfg, 20, now + 200, 100)?
+
+            assert sql"SELECT status FROM step_states WHERE run_id = ${srun.id} AND step_id = ${"release-inventory"}".scalar<str>()? == "completed"
+            assert sql"SELECT status FROM runs WHERE id = ${srun.id}".scalar<str>()? == "compensated"
+        }
+    }
+}
+
+test "cli init_project scaffolds valid workflow and doctor verifies real disk SQLite" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dagblood-cli-init-doc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. init_project generates a valid workflow.json and README.md.
+        let proj = std.r#test.TempDir.join(dir, "starter-wf")?
+        dagblood_cli.cli.init_project(proj.clone())?
+        let wf_json = std.sys.Fs.read_text("$proj/workflow.json")?
+        let parsed_wf = try { dagblood.dag.parse_workflow_json(wf_json)? } catch {
+            e => {
+                std.test.fail_msg("init_project generated invalid workflow.json: ${e.message}")
+                return
+            }
+        }
+        dagblood.dag.validate(parsed_wf)?
+        assert std.sys.Fs.exists("$proj/README.md")?
+
+        // 2. doctor on missing DB path emits WARN.
+        let missing_db = std.r#test.TempDir.join(dir, "missing.db")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let miss_cfg = dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: missing_db,
+            env: "dev",
+            middleware: "[]",
+            mcp_servers_json: "[]",
+        }
+        assert dagblood_cli.cli.run_doctor(miss_cfg, true, 0, "not created yet")? == 0
+        let miss_out = std.sys.Stdio.Capture.stdout_text()?
+        assert miss_out.contains("WARN  db:")
+        assert miss_out.contains("does not exist yet")
+
+        // 3. Real migrated disk SQLite DB with AUTOINCREMENT rows so sqlite_sequence exists.
+        let db_path = std.r#test.TempDir.join(dir, "doctor.db")?
+        let tbl_count: i64 = provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions { busy_ms: 5_000 }) } {
+            dagblood.store.configure_connection_pragmas(false)
+            dagblood.store.migrate()?
+            dagblood.store.append_event("doc-run", "s1", "step.completed", 1, 0, "{}", 1_000)?
+            dagblood.store.record_audit("op", "doctor.test", "db", "doctor.db", "{}", 1_000)?
+            // Confirm sqlite_sequence actually exists and query excludes sqlite_% tables.
+            assert sql"SELECT count(*) FROM sqlite_master WHERE type = ${"table"} AND name = ${"sqlite_sequence"}".scalar<i64>()? == 1
+            sql"SELECT count(*) FROM sqlite_master WHERE type = ${"table"} AND name NOT LIKE ${"sqlite_%"}".scalar<i64>()?
+        }
+        assert tbl_count == 38
+
+        // Mode 0644 emits WARN.
+        let os_p = std.path.OsPath.from_str(db_path.clone())
+        let fd = std.sys.Fs.open_mode_os(os_p, .ReadWrite, 0o644u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o644u32)?
+        std.sys.Stdio.Capture.clear_stdout()
+        let open_cfg = dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: db_path.clone(),
+            env: "dev",
+            middleware: "[]",
+            mcp_servers_json: "[]",
+        }
+        assert dagblood_cli.cli.run_doctor(open_cfg, true, tbl_count, "wal=ok")? == 0
+        let open_out = std.sys.Stdio.Capture.stdout_text()?
+        assert open_out.contains("WARN  db:")
+        assert open_out.contains("too permissive")
+
+        // Mode 0600 emits PASS with exact 38 managed tables.
+        let _ = dagblood.store.ensure_db_file_mode(db_path.clone())?
+        std.sys.Stdio.Capture.clear_stdout()
+        let secure_cfg = dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: db_path,
+            env: "dev",
+            middleware: "[]",
+            mcp_servers_json: "[]",
+        }
+        assert dagblood_cli.cli.run_doctor(secure_cfg, true, tbl_count, "wal=ok")? == 0
+        let sec_out = std.sys.Stdio.Capture.stdout_text()?
+        assert sec_out.contains("PASS  db:")
+        assert sec_out.contains("0600")
+        assert sec_out.contains("PASS  sqlite_schema: healthy (38 managed tables)")
+        assert sec_out.contains("doctor summary: PASS")
+    }
+}
+
+priv fn parse_cfg_with_env(
+    pairs: [(str, str)],
+    args: Vec<str>,
+) -> Result<dagblood_cli.ServeConfig, str> fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(move map) } {
+        dagblood_cli.parse_serve_config(args)
+    }
+}
+
+test "cli parse_serve_config fail-fast validates all 7 env vars and CLI flag precedence" {
+    // Valid baseline with all 7 env vars configured.
+    let .Ok(ok_cfg) = parse_cfg_with_env([
+        ("DAGBLOOD_HTTP_ADDR", "127.0.0.1:9091"),
+        ("DAGBLOOD_DB", "/var/lib/env.db"),
+        ("DAGBLOOD_RETENTION_KEEP_EVENTS", "250"),
+        ("DAGBLOOD_WORKSPACE_QUOTA_BYTES", "1048576"),
+        ("DAGBLOOD_ARTIFACT_WAIT_MS", "2500"),
+        ("DAGBLOOD_ALLOW_SIMULATE_CRASH", "true"),
+        ("DAGBLOOD_MIDDLEWARE", "[{\"name\":\"redaction\",\"secret_scopes\":[\"prod/*\"]}]"),
+        ("DAGBLOOD_MCP_SERVERS", "[]"),
+    ], [])? else {
+        std.test.fail_msg("expected valid parse_serve_config")
+        return
+    }
+    assert ok_cfg.console.bind_addr == "127.0.0.1:9091"
+    assert ok_cfg.bind_port == 9091u16
+    assert ok_cfg.console.db_path == "/var/lib/env.db"
+    assert ok_cfg.console.retention_keep_events == 250
+    assert ok_cfg.console.workspace_quota_bytes == 1_048_576
+    assert ok_cfg.console.artifact_wait_ms == 2_500
+    assert ok_cfg.console.allow_simulate_crash
+    assert ok_cfg.auth_mode == "loopback"
+
+    // CLI --addr and --db flags override env vars (both separate and = forms).
+    let .Ok(ov1) = parse_cfg_with_env([
+        ("DAGBLOOD_HTTP_ADDR", "127.0.0.1:9091"),
+        ("DAGBLOOD_DB", "/var/lib/env.db"),
+    ], ["--addr", "127.0.0.1:9192", "--db", "/tmp/override.db"])? else {
+        std.test.fail_msg("expected flag override 1 to parse")
+        return
+    }
+    assert ov1.console.bind_addr == "127.0.0.1:9192" && ov1.bind_port == 9192u16
+    assert ov1.console.db_path == "/tmp/override.db"
+
+    let .Ok(ov2) = parse_cfg_with_env([
+        ("DAGBLOOD_HTTP_ADDR", "127.0.0.1:9091"),
+        ("DAGBLOOD_DB", "/var/lib/env.db"),
+    ], ["--addr=127.0.0.1:9293", "--db=/tmp/override2.db"])? else {
+        std.test.fail_msg("expected flag override 2 to parse")
+        return
+    }
+    assert ov2.console.bind_addr == "127.0.0.1:9293" && ov2.bind_port == 9293u16
+    assert ov2.console.db_path == "/tmp/override2.db"
+
+    // Fail-fast rejection for all 7 env vars.
+    assert parse_cfg_with_env([("DAGBLOOD_HTTP_ADDR", "127.0.0.1:0")], [])? is .Err(_)
+    let r_keep = parse_cfg_with_env([("DAGBLOOD_RETENTION_KEEP_EVENTS", "-1")], [])?
+    assert r_keep is .Err(m) && m.contains("DAGBLOOD_RETENTION_KEEP_EVENTS")
+    let r_quota = parse_cfg_with_env([("DAGBLOOD_WORKSPACE_QUOTA_BYTES", "not-a-num")], [])?
+    assert r_quota is .Err(m) && m.contains("DAGBLOOD_WORKSPACE_QUOTA_BYTES")
+    let r_wait = parse_cfg_with_env([("DAGBLOOD_ARTIFACT_WAIT_MS", "-5")], [])?
+    assert r_wait is .Err(m) && m.contains("DAGBLOOD_ARTIFACT_WAIT_MS")
+    let r_crash = parse_cfg_with_env([("DAGBLOOD_ALLOW_SIMULATE_CRASH", "yes")], [])?
+    assert r_crash is .Err(m) && m.contains("DAGBLOOD_ALLOW_SIMULATE_CRASH")
+    let r_mw = parse_cfg_with_env([("DAGBLOOD_MIDDLEWARE", "not-json")], [])?
+    assert r_mw is .Err(m) && m.contains("DAGBLOOD_MIDDLEWARE")
+    let r_mcp = parse_cfg_with_env([("DAGBLOOD_MCP_SERVERS", "{}")], [])?
+    assert r_mcp is .Err(m) && m.contains("DAGBLOOD_MCP_SERVERS")
+}
+
+priv fn serve_loopback_task(
+    db_path: str,
+    move port_sink: std.sync.Sink<u16>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let bind_res = try {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let _ = port_sink.try_send(move port)
+        std.sync.Sink.close(port_sink)
+        let serve_res = try {
+            provide {
+                sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }),
+                CliLoopbackCfg,
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                dagblood.api.DagBloodApp,
+            } {
+                dagblood.store.configure_connection_pragmas(false)
+                let opts = http.ServeOptions { addr: http.LOOPBACK, tick_ms: .Some(20) }
+                http.serve_on(listener, opts, { _ =>
+                    let done = std.sync.Shared.with(stop, { f => f.load(std.sync.Ordering.Acquire) })
+                    if done { http.TickAction.Stop } else { http.TickAction.Continue }
+                })?
+            }
+        } catch { _ => () }
+        let _ = serve_res
+    } catch { _ => () }
+    let _ = bind_res
+    std.sync.Sink.close(port_sink)
+    std.sync.Sink.release(move port_sink)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+test "cli run_remote exercises core commands against live loopback server" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let dir = std.r#test.TempDir.with_prefix("dagblood-cli-remote")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "remote.db")?
+        let wf_file = std.r#test.TempDir.join(dir, "remote-wf.json")?
+        let bad_wf_file = std.r#test.TempDir.join(dir, "bad-wf.json")?
+        std.sys.write_text(wf_file.clone(), "{\"name\":\"cli-remote-wf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"s1\",\"task\":\"remote.task\"}]}")?
+        std.sys.write_text(bad_wf_file.clone(), "{invalid-json")?
+
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions { busy_ms: 5_000 }) } {
+            dagblood.store.configure_connection_pragmas(false)
+            dagblood.store.migrate()?
+        }
+
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move port_ch)
+        let port_sink = port_ch.sink()
+        defer std.sync.Sink.release(move port_sink)
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        scope {
+            let srv = fork { serve_loopback_task(db_path, std.sync.Sink.share(port_sink), std.sync.Shared.share(stop_flag)) }
+            defer {
+                std.sync.Shared.with(stop_flag, { f => f.store(true, std.sync.Ordering.Release) })
+                std.tasks.Task.join_ok(move srv)
+            }
+            let port = port_ch.recv()?
+            let base_url = "http://127.0.0.1:$port"
+
+            // status (human and --json)
+            let (c_st, out_st) = cli_exec(["status"], base_url)?
+            assert c_st == 0 && out_st.contains("status: ok")
+            let (c_stj, out_stj) = cli_exec(["status", "--json"], base_url)?
+            assert c_stj == 0 && parse_json_or_null(out_stj).str_or("status", "") == "ok"
+
+            // workflow register / list / bad JSON error exit
+            let (c_bad_wf, _) = cli_exec(["workflow", "register", bad_wf_file], base_url)?
+            assert c_bad_wf == 1
+            let (c_reg, out_reg) = cli_exec(["workflow", "register", wf_file], base_url)?
+            assert c_reg == 0 && out_reg.contains("cli-remote-wf")
+            let (c_wfl, out_wfl) = cli_exec(["workflow", "list"], base_url)?
+            assert c_wfl == 0 && out_wfl.contains("cli-remote-wf@1.0")
+
+            // run start / status / pause / resume / cancel / missing 404 exit
+            let (c_rs, out_rs) = cli_exec(["run", "start", "cli-remote-wf", "{\"k\":\"v\"}", "--json"], base_url)?
+            assert c_rs == 0
+            let run_id = parse_json_or_null(out_rs).str_or("id", "")
+            assert !run_id.is_empty()
+            let (c_get, out_get) = cli_exec(["run", "status", run_id.clone(), "--json"], base_url)?
+            let got_id = match dagblood.json.dotpath_get(out_get, "run.id") {
+                .Some(.Str(s)) => s.clone()
+                _ => ""
+            }
+            assert c_get == 0 && got_id == run_id
+            let (c_pause, _) = cli_exec(["run", "pause", run_id.clone()], base_url)?
+            assert c_pause == 0
+            let (c_res, _) = cli_exec(["run", "resume", run_id.clone()], base_url)?
+            assert c_res == 0
+            let (c_can, _) = cli_exec(["run", "cancel", run_id.clone()], base_url)?
+            assert c_can == 0
+            let (c_404, _) = cli_exec(["run", "status", "nonexistent-run-id"], base_url)?
+            assert c_404 == 1
+
+            // trigger create / list / disable / enable / delete
+            let (c_tc, out_tc) = cli_exec(["trigger", "create", "cli-remote-wf", "--webhook", "cli-hook", "--json"], base_url)?
+            assert c_tc == 0
+            let trg_id = parse_json_or_null(out_tc).str_or("id", "")
+            assert !trg_id.is_empty()
+            let (c_tl, out_tl) = cli_exec(["trigger", "list"], base_url)?
+            assert c_tl == 0 && out_tl.contains(trg_id)
+            assert cli_exec(["trigger", "disable", trg_id.clone()], base_url)?.0 == 0
+            assert cli_exec(["trigger", "enable", trg_id.clone()], base_url)?.0 == 0
+            assert cli_exec(["trigger", "delete", trg_id], base_url)?.0 == 0
+
+            // dlq list
+            let (c_dlq, out_dlq) = cli_exec(["dlq", "list", "--json"], base_url)?
+            assert c_dlq == 0 && out_dlq.starts_with("[")
+
+            // authority grant / list / simulate / revoke
+            let (c_ag, out_ag) = cli_exec(["authority", "grant", "tool(*) @ * : invoke : cli.demo", "--actor", "cli-test", "--json"], base_url)?
+            assert c_ag == 0
+            let card_id = parse_json_or_null(out_ag).str_or("id", "")
+            assert !card_id.is_empty()
+            let (c_al, out_al) = cli_exec(["authority", "list"], base_url)?
+            assert c_al == 0 && out_al.contains(card_id)
+            let (c_as, out_as) = cli_exec(["authority", "simulate", "tool", "invoke", "cli.demo"], base_url)?
+            assert c_as == 0 && out_as.contains("decision: ALLOW")
+            let (c_ar, _) = cli_exec(["authority", "revoke", card_id, "--reason", "done"], base_url)?
+            assert c_ar == 0
+
+            // secret create / list / rotate
+            let (c_sc, _) = cli_exec(["secret", "create", "cli/api_key", "val-1", "--desc", "test"], base_url)?
+            assert c_sc == 0
+            let (c_sl, out_sl) = cli_exec(["secret", "list"], base_url)?
+            assert c_sl == 0 && out_sl.contains("cli/api_key")
+            let (c_sr, _) = cli_exec(["secret", "rotate", "cli/api_key", "val-2"], base_url)?
+            assert c_sr == 0
+
+            // usage & catalog
+            let (c_us, out_us) = cli_exec(["usage", "--json"], base_url)?
+            assert c_us == 0 && out_us.starts_with("{")
+            let (c_cat, out_cat) = cli_exec(["catalog", "--json"], base_url)?
+            assert c_cat == 0 && out_cat.contains("cli-remote-wf")
+
+            // workflow delete (with --force after run existed)
+            assert cli_exec(["workflow", "delete", "cli-remote-wf", "--force"], base_url)?.0 == 0
+        }
+    }
+}
+

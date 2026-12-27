@@ -12,85 +12,220 @@ priv fn metrics_resp_body(r: http.Response) -> str {
     }
 }
 
-priv fn seed_event_n(event_type: str, count: i64) needs { sql.Db } fails { sql.Error } {
-    let i: i64 = 0
-    while i < count {
-        sql"INSERT INTO events (run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms) VALUES (${"r-met"}, ${"s1"}, $event_type, 1, 1, ${"{}"}, ${""}, 1000)".exec()?
-        i += 1
+priv fn assert_metric_line(body: str, name: str, metric_type: str, expected: i64) -> str {
+    let want_type = "# TYPE $name $metric_type"
+    let want_val = "$name $expected"
+    let type_prefix = "# TYPE $name "
+    let val_prefix = "$name "
+    let got_type = ""
+    let got_val = ""
+    for line in body.lines() {
+        if line.starts_with(type_prefix) {
+            got_type = line.clone()
+        } else if line.starts_with(val_prefix) {
+            got_val = line.clone()
+        }
     }
+    if got_type != want_type {
+        return "type mismatch: got='$got_type' want='$want_type'"
+    }
+    if got_val != want_val {
+        return "val mismatch: got='$got_val' want='$want_val'"
+    }
+    ""
 }
 
-test "metrics_exposes_governance_counters" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
-        dagblood.store.migrate()?
+priv fn poll_and_resolve_metrics_task(
+    worker_id: str,
+    task_name: str,
+    action: str,
+    extra_body: str,
+) -> (str, i64, str) needs { http.App } fails { dagblood.json.JsonError } {
+    let p = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"$worker_id\",\"tasks\":[\"$task_name\"],\"protocol_version\":\"v2\"}")
+    assert p.status == 200
+    let j = dagblood.json.parse(metrics_resp_body(p))?
+    let t = j.get("task") ?? .Null
+    let rid = t.str_or("run_id", "")
+    let sid = t.str_or("step_id", "")
+    let ep = t.i64_or("claim_epoch", 0)
+    let nonce = t.str_or("dispatch_nonce", "")
+    let r = http.call(.Post, "/v1/tasks/${rid}.${sid}/resolve", "", "{\"action\":\"$action\",\"claim_epoch\":$ep,\"dispatch_nonce\":\"$nonce\"$extra_body}")
+    assert r.status == 200
+    (rid, ep, nonce)
+}
 
-        // 1. Verify defaults before seeding (0 for retention_pruned_events_total, etc.)
+priv fn drive_core_metric_mutations() -> (str, str) needs { sql.Db, http.App, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { sql.Error, dagblood.json.JsonError } {
+    // Register workflows: ok (with redaction middleware), fail (max_attempts=1), sleep, wait_for_event.
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"m-ok\",\"middleware\":[{\"name\":\"redaction\"}],\"steps\":[{\"id\":\"s1\",\"task\":\"m.ok\"}]}").status == 201
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"m-fail\",\"steps\":[{\"id\":\"s1\",\"task\":\"m.fail\",\"retries\":0}]}").status == 201
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"m-sleep\",\"steps\":[{\"id\":\"sl\",\"type\":\"sleep\",\"config\":{\"duration\":\"1h\"}}]}").status == 201
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"m-wait\",\"steps\":[{\"id\":\"wf\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"go\",\"done\"],\"wait_mode\":\"all\"}}]}").status == 201
+
+    // Register worker and enabled webhook trigger.
+    assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"m-worker\",\"tasks\":[\"m.ok\",\"m.fail\"]}").status == 200
+    assert http.call(.Post, "/triggers", "", "{\"id\":\"m-trig\",\"kind\":\"webhook\",\"workflow\":\"m-ok\",\"config\":{\"path\":\"m-trig\"},\"enabled\":true}").status == 201
+
+    // Start runs: completed, failed (+DLQ), cancelled, claimed task, pending task, sleep timer, wait_for_event future.
+    let ok_run = dagblood.json.parse(metrics_resp_body(http.call(.Post, "/runs", "", "{\"workflow\":\"m-ok\",\"input\":{}}")))?.str_or("id", "")
+    let _ = poll_and_resolve_metrics_task("m-worker", "m.ok", "complete", ",\"output\":{\"ok\":true}")?
+
+    let _fail_run = dagblood.json.parse(metrics_resp_body(http.call(.Post, "/runs", "", "{\"workflow\":\"m-fail\",\"input\":{}}")))?.str_or("id", "")
+    let _ = poll_and_resolve_metrics_task("m-worker", "m.fail", "fail", ",\"error\":\"boom\"")?
+
+    let cancel_run = dagblood.json.parse(metrics_resp_body(http.call(.Post, "/runs", "", "{\"workflow\":\"m-ok\",\"input\":{}}")))?.str_or("id", "")
+    assert http.call(.Post, "/runs/$cancel_run/cancel", "", "{\"reason\":\"test cancel\"}").status == 200
+
+    let claimed_run = dagblood.json.parse(metrics_resp_body(http.call(.Post, "/runs", "", "{\"workflow\":\"m-ok\",\"input\":{}}")))?.str_or("id", "")
+    let p_cl = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"m-worker\",\"tasks\":[\"m.ok\"],\"protocol_version\":\"v2\"}")
+    assert p_cl.status == 200
+    let jc = dagblood.json.parse(metrics_resp_body(p_cl))?
+    let tc = jc.get("task") ?? .Null
+    assert tc.str_or("run_id", "") == claimed_run
+    let _pending_run = dagblood.json.parse(metrics_resp_body(http.call(.Post, "/runs", "", "{\"workflow\":\"m-ok\",\"input\":{}}")))?.str_or("id", "")
+    let cl_ep = tc.i64_or("claim_epoch", 0)
+    let cl_nonce = tc.str_or("dispatch_nonce", "")
+    // Report usage (1 call) and effect + replay on the real claimed task.
+    let u = http.call(.Post, "/v1/tasks/${claimed_run}.s1/usage", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$cl_ep,\"dispatch_nonce\":\"$cl_nonce\",\"tokens\":10,\"calls\":1}")
+    assert u.status == 200
+    let e1 = http.call(.Post, "/v1/tasks/${claimed_run}.s1/effects/k1", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$cl_ep,\"dispatch_nonce\":\"$cl_nonce\",\"result\":{\"v\":1}}")
+    assert e1.status == 201
+    let e2 = http.call(.Post, "/v1/tasks/${claimed_run}.s1/effects/k1", "", "{\"protocol_version\":\"v2\",\"claim_epoch\":$cl_ep,\"dispatch_nonce\":\"$cl_nonce\",\"result\":{\"v\":2}}")
+    assert e2.status == 200
+
+    assert http.call(.Post, "/runs", "", "{\"workflow\":\"m-sleep\",\"input\":{}}").status == 201
+    assert http.call(.Post, "/runs", "", "{\"workflow\":\"m-wait\",\"input\":{}}").status == 201
+
+    (ok_run, claimed_run)
+}
+
+priv fn drive_governance_metric_mutations(
+    data_dir: str,
+    ok_run: str,
+    claimed_run: str,
+) -> (i64, i64, i64) needs { sql.Db, http.App, std.sys.Random, std.sys.Fs, std.sys.Clock, http.Client } fails { sql.Error, dagblood.json.JsonError } {
+    // Policy deny via real path_policy normalization rejection.
+    let deny_res = dagblood.policy.evaluate_chain(dagblood.policy.PolicyContext {
+        run_id: claimed_run.clone(),
+        step_id: "s1",
+        seq: 99,
+        actor: "op",
+        payload_json: "{\"path\":\"./secret/key\"}",
+        env_middleware_json: "[]",
+        workflow_middleware_json: "[{\"name\":\"path_policy\",\"config\":{\"root\":\".\",\"denied_prefixes\":[\"secret/\"]}}]",
+    }, 1000)?
+    assert deny_res is .Err(e) && e.status == 403
+
+    // Tool invocation (records tool.invoked + usage_ledger calls=1).
+    assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+        name: "m-echo",
+        version: "1.0.0",
+        transport_kind: "http",
+        commands_json: "{\"url\":\"http://mock.local/metrics/echo\",\"method\":\"POST\"}",
+    }, 1000)? is .Ok(_)
+    let inv = http.call(.Post, "/v1/tools/m-echo/invoke", "", "{\"version\":\"1.0.0\",\"args\":{},\"actor\":\"op\"}")
+    assert inv.status == 200
+
+    // Secret create + authorized reveal (records secret.revealed).
+    assert dagblood.secrets.create_secret("metrics/key", "VAL_1234", "op", 1000)? is .Ok(_)
+    assert dagblood.authority.create_card("secret(ops) @ op : reveal : metrics/key", "", "admin", 1000)? is .Ok(_)
+    assert http.call(.Post, "/v1/secrets/metrics/key/reveal", "", "{\"revision\":1,\"actor\":\"op\",\"owner\":\"ops\"}").status == 200
+
+    // Workspace write (creates real blob) + quota rejection (413 workspace.quota_rejected) on non-terminal claimed_run.
+    assert dagblood.workspace.write_workspace_file(data_dir, claimed_run, "out.txt", std.bytes.of_str("hello"), "s1", 64, 1000)? is .Ok(_)
+    let rej = dagblood.workspace.write_workspace_file(data_dir, claimed_run, "huge.txt", std.bytes.of_str("0123456789abcdef"), "s1", 8, 1001)?
+    assert rej is .Err(e) && e.status == 413
+
+    // Governance pause + resume actions on claimed_run.
+    assert http.call(.Post, "/runs/$claimed_run/pause", "", "{}").status == 200
+    assert http.call(.Post, "/runs/$claimed_run/resume", "", "{}").status == 200
+
+    // MCP call (records mcp.call).
+    assert http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"runs.list\",\"arguments\":{\"limit\":1}}}").status == 200
+
+    // Stream append + prune terminal ok_run (keep_events=0) -> triggers retention_pruned_events_total & stream.cursor_expired.
+    assert http.call(.Post, "/runs/$ok_run/stream/append", "", "{\"idempotency_key\":\"k-m1\",\"event_type\":\"stream.delta\",\"payload\":{\"n\":1}}").status == 201
+    let prune_resp = http.call(.Post, "/v1/storage/prune", "", "{\"keep_events\":0}")
+    assert prune_resp.status == 200
+    let pruned = dagblood.json.parse(metrics_resp_body(prune_resp))?.i64_or("pruned_events", 0)
+    assert pruned > 0
+    let exp_resp = http.call(.Get, "/runs/$ok_run/stream?after_seq=0")
+    assert exp_resp.status == 410
+
+    let blobs_cnt = sql"SELECT count(*) FROM blobs".scalar<i64>()?
+    let events_cnt = sql"SELECT count(*) FROM events".scalar<i64>()?
+    (pruned, blobs_cnt, events_cnt)
+}
+
+test "metrics_exposes_core_and_governance_counters_from_real_mutations" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        LoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("dagblood-metrics")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = std.r#test.TempDir.join(tmp, "data")?
+        std.sys.Fs.make_dir_all(data_dir)?
+        http.ClientStubCtrl.on_post("/metrics/echo", 200, "{\"ok\":true}")
+        dagblood.store.migrate()?
+        dagblood.store.app_setting_put("dagblood_data_dir", data_dir)?
+
+        // Defaults before mutations.
         let r0 = http.call(.Get, "/metrics")
         assert r0.status == 200
+        assert (r0.header("Content-Type") ?? "") == "text/plain; version=0.0.4; charset=utf-8"
         let b0 = metrics_resp_body(r0)
-        assert b0.contains("dagblood_retention_pruned_events_total 0")
-        assert b0.contains("dagblood_usage_total 0")
+        assert assert_metric_line(b0, "dagblood_retention_pruned_events_total", "counter", 0) == ""
+        assert assert_metric_line(b0, "dagblood_usage_total", "counter", 0) == ""
 
-        // 2. Seed distinct values for all 12 governance metrics
-        // 1) dagblood_policy_decisions_total = 3 (2 allow + 1 deny)
-        seed_event_n("policy.allow", 2)?
-        seed_event_n("policy.deny", 1)?
-        // 2) dagblood_tool_invocations_total = 4
-        seed_event_n("tool.invoked", 4)?
-        // 3) dagblood_secret_reveals_total = 2
-        seed_event_n("secret.revealed", 2)?
-        // 4) dagblood_effect_replays_total = 5
-        seed_event_n("effect.replayed", 5)?
-        // 5) dagblood_stream_expired_total = 6
-        seed_event_n("stream.cursor_expired", 6)?
-        // 6) dagblood_blobs_total = 2
-        sql"INSERT INTO blobs (hash, size_bytes, content_type, rel_path, created_at_ms) VALUES (${"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, 10, ${"application/octet-stream"}, ${"blobs/aa/aa"}, 1000)".exec()?
-        sql"INSERT INTO blobs (hash, size_bytes, content_type, rel_path, created_at_ms) VALUES (${"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, 20, ${"application/octet-stream"}, ${"blobs/bb/bb"}, 1000)".exec()?
-        // 7) dagblood_retention_pruned_events_total = 17
-        dagblood.store.app_setting_put("retention_pruned_events_total", "17")?
-        // 8) dagblood_workspace_quota_rejections_total = 3
-        seed_event_n("workspace.quota_rejected", 3)?
-        // 9) dagblood_governance_actions_total = 2 (non-governance audit row excluded)
-        sql"INSERT INTO audit_log (actor, action, target_type, target_id, details_json, created_at_ms) VALUES (${"op"}, ${"governance.pause"}, ${"run"}, ${"r-met"}, ${"{}"}, 1000)".exec()?
-        sql"INSERT INTO audit_log (actor, action, target_type, target_id, details_json, created_at_ms) VALUES (${"op"}, ${"governance.resume"}, ${"run"}, ${"r-met"}, ${"{}"}, 1000)".exec()?
-        sql"INSERT INTO audit_log (actor, action, target_type, target_id, details_json, created_at_ms) VALUES (${"op"}, ${"workflow.register"}, ${"workflow"}, ${"wf"}, ${"{}"}, 1000)".exec()?
-        // 10) dagblood_usage_total = 9 (SUM of calls: 4 + 5)
-        sql"INSERT INTO usage_ledger (run_id, workflow_name, step_id, iteration, tokens, cost, bytes, calls, source, created_at_ms) VALUES (${"r-met"}, ${"wf"}, ${"s1"}, 1, 100, 0.1, 50, 4, ${"worker"}, 1000)".exec()?
-        sql"INSERT INTO usage_ledger (run_id, workflow_name, step_id, iteration, tokens, cost, bytes, calls, source, created_at_ms) VALUES (${"r-met"}, ${"wf"}, ${"s2"}, 1, 50, 0.05, 25, 5, ${"tool:t@1"}, 1000)".exec()?
-        // 11) dagblood_mcp_calls_total = 7
-        seed_event_n("mcp.call", 7)?
-        // 12) dagblood_futures_total = 3
-        sql"INSERT INTO step_futures (run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms) VALUES (${"r-met"}, ${"w1"}, ${"a"}, ${"signal"}, ${"all"}, ${""}, ${"pending"}, ${""}, 1000, 0)".exec()?
-        sql"INSERT INTO step_futures (run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms) VALUES (${"r-met"}, ${"w1"}, ${"b"}, ${"signal"}, ${"all"}, ${""}, ${"resolved"}, ${"{}"}, 1000, 1001)".exec()?
-        sql"INSERT INTO step_futures (run_id, step_id, future_name, future_kind, wait_mode, child_run_id, status, payload_json, created_at_ms, resolved_at_ms) VALUES (${"r-met"}, ${"w2"}, ${"c"}, ${"sub_workflow"}, ${"any"}, ${"child1"}, ${"pending"}, ${""}, 1000, 0)".exec()?
+        let (ok_run, claimed_run) = drive_core_metric_mutations()?
+        let (pruned, blobs_cnt, events_cnt) = drive_governance_metric_mutations(data_dir, ok_run, claimed_run)?
+        let pol_cnt = sql"SELECT count(*) FROM events WHERE event_type IN (${"policy.allow"}, ${"policy.deny"})".scalar<i64>()?
 
         let resp = http.call(.Get, "/metrics")
         assert resp.status == 200
+        assert (resp.header("Content-Type") ?? "") == "text/plain; version=0.0.4; charset=utf-8"
         let body = metrics_resp_body(resp)
 
-        assert body.contains("# TYPE dagblood_policy_decisions_total counter")
-        assert body.contains("dagblood_policy_decisions_total 3")
-        assert body.contains("# TYPE dagblood_tool_invocations_total counter")
-        assert body.contains("dagblood_tool_invocations_total 4")
-        assert body.contains("# TYPE dagblood_secret_reveals_total counter")
-        assert body.contains("dagblood_secret_reveals_total 2")
-        assert body.contains("# TYPE dagblood_effect_replays_total counter")
-        assert body.contains("dagblood_effect_replays_total 5")
-        assert body.contains("# TYPE dagblood_stream_expired_total counter")
-        assert body.contains("dagblood_stream_expired_total 6")
-        assert body.contains("# TYPE dagblood_blobs_total gauge")
-        assert body.contains("dagblood_blobs_total 2")
-        assert body.contains("# TYPE dagblood_retention_pruned_events_total counter")
-        assert body.contains("dagblood_retention_pruned_events_total 17")
-        assert body.contains("# TYPE dagblood_workspace_quota_rejections_total counter")
-        assert body.contains("dagblood_workspace_quota_rejections_total 3")
-        assert body.contains("# TYPE dagblood_governance_actions_total counter")
-        assert body.contains("dagblood_governance_actions_total 2")
-        assert body.contains("# TYPE dagblood_usage_total counter")
-        assert body.contains("dagblood_usage_total 9")
-        assert body.contains("# TYPE dagblood_mcp_calls_total counter")
-        assert body.contains("dagblood_mcp_calls_total 7")
-        assert body.contains("# TYPE dagblood_futures_total gauge")
-        assert body.contains("dagblood_futures_total 3")
+        // All 13 core metrics.
+        assert assert_metric_line(body, "dagblood_workflows_total", "gauge", 4) == ""
+        assert assert_metric_line(body, "dagblood_runs_total", "gauge", 7) == ""
+        assert assert_metric_line(body, "dagblood_runs_running", "gauge", 4) == ""
+        assert assert_metric_line(body, "dagblood_runs_completed", "gauge", 1) == ""
+        assert assert_metric_line(body, "dagblood_runs_failed", "gauge", 1) == ""
+        assert assert_metric_line(body, "dagblood_runs_cancelled", "gauge", 1) == ""
+        assert assert_metric_line(body, "dagblood_task_queue_pending", "gauge", 1) == ""
+        assert assert_metric_line(body, "dagblood_task_queue_claimed", "gauge", 1) == ""
+        assert assert_metric_line(body, "dagblood_timers_pending", "gauge", 1) == ""
+        assert assert_metric_line(body, "dagblood_dlq_depth", "gauge", 1) == ""
+        assert assert_metric_line(body, "dagblood_triggers_enabled", "gauge", 1) == ""
+        assert assert_metric_line(body, "dagblood_workers_registered", "gauge", 1) == ""
+        assert assert_metric_line(body, "dagblood_events_total", "gauge", events_cnt) == ""
+
+        // All 12 governance metrics.
+        assert assert_metric_line(body, "dagblood_policy_decisions_total", "counter", pol_cnt) == ""
+        assert pol_cnt >= 2
+        assert assert_metric_line(body, "dagblood_tool_invocations_total", "counter", 1) == ""
+        assert assert_metric_line(body, "dagblood_secret_reveals_total", "counter", 1) == ""
+        assert assert_metric_line(body, "dagblood_effect_replays_total", "counter", 1) == ""
+        assert assert_metric_line(body, "dagblood_stream_expired_total", "counter", 1) == ""
+        assert assert_metric_line(body, "dagblood_blobs_total", "gauge", blobs_cnt) == ""
+        assert blobs_cnt >= 1
+        assert assert_metric_line(body, "dagblood_retention_pruned_events_total", "counter", pruned) == ""
+        assert assert_metric_line(body, "dagblood_workspace_quota_rejections_total", "counter", 1) == ""
+        assert assert_metric_line(body, "dagblood_governance_actions_total", "counter", 2) == ""
+        assert assert_metric_line(body, "dagblood_usage_total", "counter", 2) == ""
+        assert assert_metric_line(body, "dagblood_mcp_calls_total", "counter", 1) == ""
+        assert assert_metric_line(body, "dagblood_futures_total", "gauge", 2) == ""
     }
 }

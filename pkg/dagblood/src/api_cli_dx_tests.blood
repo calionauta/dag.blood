@@ -122,9 +122,9 @@ test "wave3_api_fork_simulate_v1_aliases_and_etag" {
             "v1-content",
         )
         assert ws_put1.status == 200
-        assert dagblood.engine.complete_step(run_id, "s1", t1.dispatch_nonce, "{\"ok\":1}", now + 10, t1.claim_epoch)? is .Ok(())
+        assert dagblood.engine.complete_step(run_id, "s1", t1.dispatch_nonce, "{\"ok\":1}", dagblood.store.now_ms(), t1.claim_epoch)? is .Ok(())
         let base_rev = sql"SELECT coalesce(max(revision), 1) FROM sg_checkpoints WHERE run_id = $run_id".scalar<i64>()?
-        let .Some(t2) = dagblood.store.claim_next_task("w3-w1", ["w3.step2"], [], 30_000, now + 20)? else {
+        let .Some(t2) = dagblood.store.claim_next_task("w3-w1", ["w3.step2"], [], 30_000, dagblood.store.now_ms())? else {
             assert false
             return
         }
@@ -135,7 +135,7 @@ test "wave3_api_fork_simulate_v1_aliases_and_etag" {
             "v2-content",
         )
         assert ws_put2.status == 200
-        assert dagblood.engine.complete_step(run_id, "s2", t2.dispatch_nonce, "{\"ok\":2}", now + 30, t2.claim_epoch)? is .Ok(())
+        assert dagblood.engine.complete_step(run_id, "s2", t2.dispatch_nonce, "{\"ok\":2}", dagblood.store.now_ms(), t2.claim_epoch)? is .Ok(())
 
         // 3. POST /runs/{id}/fork creates deterministic child run with zero-copy workspace.
         let r_fork = http.call(.Post, "/runs/$run_id/fork", "", "{\"revision\":$base_rev,\"input\":{\"branch\":\"b\"},\"actor\":\"op\"}")

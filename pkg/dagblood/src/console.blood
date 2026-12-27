@@ -360,7 +360,7 @@ pub fn handle_console(
     cfg: ConsoleConfig,
     actor: str,
     now_ms: i64,
-) -> http.Response needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
     let p = dagblood.engine.normalize_path(subpath)
 
     if method is .Post {
@@ -413,12 +413,17 @@ priv fn handle_console_post_action(
     cfg: ConsoleConfig,
     actor: str,
     now_ms: i64,
-) -> http.Response needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
     if p == "actions/run/start" {
         let wf = dagblood.html.form_get(form, "workflow") ?? ""
         let input = dagblood.html.form_get(form, "input") ?? "{}"
         return match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: wf.clone(), input_json: input, actor: actor.clone() }, now_ms)? {
-            .Ok(r) => ds_action_reply("/console/runs", "Started run ${r.id}", false, is_ds, origin, cfg, now_ms)?
+            .Ok(r) => {
+                let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+                let _ = dagblood.workspace.materialize_run_workspace(data_dir, r.id, now_ms)?
+                let _ = dagblood.engine.drain_host_tool_tasks(now_ms)?
+                ds_action_reply("/console/runs", "Started run ${r.id}", false, is_ds, origin, cfg, now_ms)?
+            }
             .Err(e) => ds_action_reply("/console/workflows/$wf", e.message, true, is_ds, origin, cfg, now_ms)?
         }
     }
@@ -478,7 +483,16 @@ priv fn handle_console_post_action(
         let reason = dagblood.html.form_get(form, "reason") ?? "resolved from console"
         let approved = act == "approve" || act == "true"
         return match dagblood.policy.resolve_policy_approval(aid, approved, actor, reason, now_ms)? {
-            .Ok(res) => ds_action_reply("/console/policies", "Policy approval ${res.approval.id} ${res.approval.status}", false, is_ds, origin, cfg, now_ms)?
+            .Ok(res) => {
+                if res.should_advance && !res.run_id.is_empty() {
+                    dagblood.engine.advance_run(res.run_id, now_ms)?
+                }
+                if res.should_fail && !res.run_id.is_empty() && !res.step_id.is_empty() {
+                    let why = if reason.trim().is_empty() { "rejected" } else { reason.trim().clone() }
+                    dagblood.engine.handle_permanent_step_failure(res.run_id, res.step_id, "policy approval rejected: $why", now_ms)?
+                }
+                ds_action_reply("/console/policies", "Policy approval ${res.approval.id} ${res.approval.status}", false, is_ds, origin, cfg, now_ms)?
+            }
             .Err(e) => ds_action_reply("/console/policies", e.message, true, is_ds, origin, cfg, now_ms)?
         }
     }
@@ -596,12 +610,12 @@ priv fn handle_console_catalog_invoke(
     cfg: ConsoleConfig,
     actor: str,
     now_ms: i64,
-) -> http.Response needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
     let kind = (dagblood.html.form_get(form, "kind") ?? "tool").trim().clone()
     let target_name = (dagblood.html.form_get(form, "name") ?? "").trim().clone()
     let ver = (dagblood.html.form_get(form, "version") ?? "").trim().clone()
     let args_raw = dagblood.html.form_get(form, "args") ?? "{}"
-    let args_json = if args_raw.trim().is_empty() { "{}".clone() } else { args_raw.clone() }
+    let args_json = if args_raw.trim().is_empty() { "{}" } else { args_raw.clone() }
     let (status_s, result_s, is_err) = if kind == "workflow" {
         let exists = sql"SELECT count(*) FROM workflow_defs WHERE name = $target_name".scalar<i64>()?
         if exists == 0 {
@@ -623,6 +637,8 @@ priv fn handle_console_catalog_invoke(
                     actor: "catalog:$actor",
                 }, now_ms)? {
                     .Ok(r) => {
+                        let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+                        let _ = dagblood.workspace.materialize_run_workspace(data_dir, r.id, now_ms)?
                         let _ = dagblood.engine.drain_host_tool_tasks(now_ms)?
                         let fresh = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = ${r.id}".query_one<dagblood.store.RunRow>()?
                         let msg = "{\"run_id\":${dagblood.json.quote(fresh.id)},\"workflow\":${dagblood.json.quote(fresh.workflow_name)},\"status\":${dagblood.json.quote(fresh.status)}}"
@@ -696,17 +712,18 @@ priv fn handle_console_storage_prune(
     cfg: ConsoleConfig,
     actor: str,
     now_ms: i64,
-) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Fs } fails { sql.Error } {
     let raw_keep = dagblood.html.form_get(form, "keep_events") ?? ""
     let keep = match dagblood.snapshots.parse_keep_events(raw_keep) {
         .Ok(n) => n
         .Err(msg) => return ds_action_reply("/console/storage", "Invalid keep_events: $msg", true, is_ds, origin, cfg, now_ms)?
     }
-    match dagblood.snapshots.prune_terminal_runs(keep, now_ms)? {
+    let eff_data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    match dagblood.snapshots.prune_terminal_runs_with_gc(keep, eff_data_dir, now_ms)? {
         .Ok(res) => {
-            let details = "{\"keep_events\":$keep,\"runs_scanned\":${res.runs_scanned},\"pruned_events\":${res.pruned_events},\"pruned_task_logs\":${res.pruned_task_logs},\"snapshots_preserved\":${res.snapshots_preserved}}"
+            let details = "{\"keep_events\":$keep,\"runs_scanned\":${res.runs_scanned},\"pruned_events\":${res.pruned_events},\"pruned_task_logs\":${res.pruned_task_logs},\"snapshots_preserved\":${res.snapshots_preserved},\"pruned_blobs\":${res.pruned_blobs}}"
             dagblood.store.record_audit(actor, "storage.prune", "storage", "retention", details, now_ms)?
-            let msg = "Pruned ${res.pruned_events} event(s) and ${res.pruned_task_logs} log(s) across ${res.runs_scanned} terminal run(s)"
+            let msg = "Pruned ${res.pruned_events} event(s), ${res.pruned_task_logs} log(s), and ${res.pruned_blobs} blob(s) across ${res.runs_scanned} terminal run(s)"
             ds_action_reply("/console/storage", msg, false, is_ds, origin, cfg, now_ms)?
         }
         .Err(e) => ds_action_reply("/console/storage", e.message, true, is_ds, origin, cfg, now_ms)?
@@ -721,7 +738,7 @@ priv fn handle_console_governance_action(
     cfg: ConsoleConfig,
     actor: str,
     now_ms: i64,
-) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let rid = dagblood.html.form_get(form, "run_id") ?? ""
     let dest = "/console/runs/$rid"
     if p == "actions/run/migrate" {
@@ -749,8 +766,9 @@ priv fn handle_console_governance_action(
         let .Some(rev) = rev_opt else {
             return ds_action_reply(dest, "Target revision must be an integer >= 0", true, is_ds, origin, cfg, now_ms)?
         }
+        let eff_data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
         if p == "actions/run/revert" {
-            return match dagblood.governance.revert_run(rid, rev, actor, now_ms)? {
+            return match dagblood.governance.revert_run_with_workspace(eff_data_dir, rid, rev, actor, now_ms)? {
                 .Ok(res) => ds_action_reply(dest, "Reverted $rid from rev ${res.reverted_from_revision} to new head rev ${res.new_revision}", false, is_ds, origin, cfg, now_ms)?
                 .Err(e) => ds_action_reply(dest, e.message, true, is_ds, origin, cfg, now_ms)?
             }
@@ -759,8 +777,7 @@ priv fn handle_console_governance_action(
         let in_ov: Option<str> = if in_ov_raw.is_empty() { .None } else { .Some(in_ov_raw) }
         let hash_ov_raw = (dagblood.html.form_get(form, "def_hash") ?? "").trim().clone()
         let hash_ov: Option<str> = if hash_ov_raw.is_empty() { .None } else { .Some(hash_ov_raw) }
-        // Uses fork_run (no std.sys.Fs required) to preserve handle_console's contract with api.blood:306.
-        return match dagblood.governance.fork_run(rid, rev, in_ov, hash_ov, actor, now_ms)? {
+        return match dagblood.governance.fork_run_with_workspace(eff_data_dir, rid, rev, in_ov, hash_ov, actor, now_ms)? {
             .Ok(res) => ds_action_reply("/console/runs/${res.run_id}", "Forked ${res.parent_run_id} rev ${res.parent_revision} → ${res.run_id}", false, is_ds, origin, cfg, now_ms)?
             .Err(e) => ds_action_reply(dest, e.message, true, is_ds, origin, cfg, now_ms)?
         }

@@ -288,8 +288,11 @@ test "stream_disconnect_reconnect_exactly_once" {
         dagblood.api.DagBloodApp,
     } {
         dagblood.store.migrate()?
-        assert http.call(.Post, "/workflows", "", "{\"name\":\"rosw\",\"steps\":[{\"id\":\"s1\",\"task\":\"s.ro\"}]}").status == 201
-        let rid = dagblood.json.parse(stream_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"rosw\"}")))?.str_or("id", "")
+        assert dagblood.engine.register_workflow("{\"name\":\"rosw\",\"steps\":[{\"id\":\"s1\",\"task\":\"s.ro\"}]}", "test", 1_000)? is .Ok(_)
+        let rid = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "rosw", actor: "test" }, 1_001)? {
+            .Ok(r) => r.id
+            .Err(_) => { assert false; "" }
+        }
         assert http.call(.Post, "/runs/$rid/stream/append", "", "{\"idempotency_key\":\"k-ro\",\"payload\":{\"c\":1}}").status == 403
     }
 
@@ -309,8 +312,11 @@ test "stream_disconnect_reconnect_exactly_once" {
         dagblood.api.DagBloodApp,
     } {
         dagblood.store.migrate()?
-        assert http.call(.Post, "/workflows", "", "{\"name\":\"dissw\",\"steps\":[{\"id\":\"s1\",\"task\":\"s.dis\"}]}").status == 201
-        let rid = dagblood.json.parse(stream_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"dissw\"}")))?.str_or("id", "")
+        assert dagblood.engine.register_workflow("{\"name\":\"dissw\",\"steps\":[{\"id\":\"s1\",\"task\":\"s.dis\"}]}", "test", 1_000)? is .Ok(_)
+        let rid = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "dissw", actor: "test" }, 1_001)? {
+            .Ok(r) => r.id
+            .Err(_) => { assert false; "" }
+        }
         assert http.call(.Post, "/runs/$rid/stream/append", "", "{\"idempotency_key\":\"k-dis\",\"payload\":{\"c\":1}}").status == 503
     }
 
@@ -330,8 +336,11 @@ test "stream_disconnect_reconnect_exactly_once" {
         dagblood.api.DagBloodApp,
     } {
         dagblood.store.migrate()?
-        assert http.call(.Post, "/workflows", "", "{\"name\":\"basicsw\",\"steps\":[{\"id\":\"s1\",\"task\":\"s.bas\"}]}").status == 201
-        let rid = dagblood.json.parse(stream_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"basicsw\"}")))?.str_or("id", "")
+        assert dagblood.engine.register_workflow("{\"name\":\"basicsw\",\"steps\":[{\"id\":\"s1\",\"task\":\"s.bas\"}]}", "test", 1_000)? is .Ok(_)
+        let rid = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "basicsw", actor: "test" }, 1_001)? {
+            .Ok(r) => r.id
+            .Err(_) => { assert false; "" }
+        }
         let unauth = http.call(.Post, "/runs/$rid/stream/append", "", "{\"idempotency_key\":\"k-bas\",\"payload\":{\"c\":1}}")
         assert unauth.status == 401
         assert stream_hdr_str(unauth, "WWW-Authenticate").contains("Basic")

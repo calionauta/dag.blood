@@ -580,10 +580,11 @@ test "run_detail_governance_actions_and_lineage" {
     // Readonly mode: disables governance controls and rejects all 5 governance POST actions with 403!
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
-        assert http.call(.Post, "/workflows", "", "{\"name\":\"cgovro\",\"steps\":[{\"id\":\"s1\",\"task\":\"cgovro.s1\"}]}").status == 201
-        let rr = http.call(.Post, "/runs", "", "{\"workflow\":\"cgovro\",\"input\":{}}")
-        let rj = gov_console_parse_json(resp_body_str(rr))
-        let run_id = rj.str_or("id", "")
+        assert dagblood.engine.register_workflow("{\"name\":\"cgovro\",\"steps\":[{\"id\":\"s1\",\"task\":\"cgovro.s1\"}]}", "test", 1_000)? is .Ok(_)
+        let run_id = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "cgovro", actor: "test" }, 1_001)? {
+            .Ok(r) => r.id
+            .Err(_) => { assert false; "" }
+        }
 
         let ro_page = http.call(.Get, "/console/runs/$run_id")
         assert ro_page.status == 200
@@ -715,7 +716,19 @@ priv fn gov_surface_pages(run_id: str) -> Vec<str> {
 test "openapi_lists_all_new_routes" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
-        let api_src = try { std.sys.Fs.read_text("pkg/dagblood/src/api.blood")? } catch { _ => std.sys.Fs.read_text("src/api.blood")? }
+        let api_src = try {
+            std.sys.Fs.read_text("pkg/dagblood/src/api.blood")?
+        } catch {
+            _ => try {
+                std.sys.Fs.read_text("src/api.blood")?
+            } catch {
+                _ => try {
+                    std.sys.Fs.read_text("../dagblood/src/api.blood")?
+                } catch {
+                    _ => std.sys.Fs.read_text("../../pkg/dagblood/src/api.blood")?
+                }
+            }
+        }
         let routes = extract_b_add_routes(api_src)
         assert routes.len() >= 90
 
@@ -794,10 +807,15 @@ test "openapi_lists_all_new_routes" {
 priv fn seed_console_gov_fixture() -> (str, str, str) needs { sql.Db, std.sys.Random, http.Client, http.App } fails { sql.Error } {
     let canary = "SUPER_SECRET_CANARY_T14_9911"
     assert dagblood.secrets.create_secret("prod/canary", canary, "t14", 1_000, "t14")? is .Ok(_)
-    assert http.call(.Post, "/workflows", "", "{\"name\":\"t14wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"t14.work\"}]}").status == 201
-    let run_r = http.call(.Post, "/runs", "", "{\"workflow\":\"t14wf\",\"input\":{\"note\":\"$canary\"}}")
-    assert run_r.status == 201
-    let run_id = gov_console_parse_json(resp_body_str(run_r)).str_or("id", "")
+    assert dagblood.engine.register_workflow("{\"name\":\"t14wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"t14.work\"}]}", "test", 1_000)? is .Ok(_)
+    let run_id = match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+        workflow_name: "t14wf",
+        input_json: "{\"note\":\"$canary\"}",
+        actor: "test",
+    }, 1_001)? {
+        .Ok(r) => r.id
+        .Err(_) => { assert false; "" }
+    }
     let poll_r = http.call(.Post, "/v1/tasks/poll", "", "{\"worker_id\":\"w-t14\",\"protocol_version\":\"v2\",\"tasks\":[\"t14.work\"],\"groups\":[]}")
     assert poll_r.status == 200
     let nonce = (gov_console_parse_json(resp_body_str(poll_r)).get("task") ?? .Null).str_or("dispatch_nonce", "")
@@ -949,9 +967,11 @@ test "console_governance_accessibility_and_states_table" {
     // Readonly disables controls on form-bearing governance pages
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
-        assert http.call(.Post, "/workflows", "", "{\"name\":\"a11yro\",\"steps\":[{\"id\":\"s1\",\"task\":\"a11y.s1\"}]}").status == 201
-        let rr = http.call(.Post, "/runs", "", "{\"workflow\":\"a11yro\",\"input\":{}}")
-        let run_id = gov_console_parse_json(resp_body_str(rr)).str_or("id", "")
+        assert dagblood.engine.register_workflow("{\"name\":\"a11yro\",\"steps\":[{\"id\":\"s1\",\"task\":\"a11y.s1\"}]}", "test", 1_000)? is .Ok(_)
+        let run_id = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "a11yro", actor: "test" }, 1_001)? {
+            .Ok(r) => r.id
+            .Err(_) => { assert false; "" }
+        }
         let ro_pages = [
             "/console/authority",
             "/console/secrets",

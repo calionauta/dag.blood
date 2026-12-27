@@ -299,7 +299,8 @@ pub fn cancel_run(
     if is_run_terminal(run.status) {
         return .Ok(())
     }
-    let msg = if reason.is_empty() { "cancelled" } else { reason }
+    let raw_msg = if reason.is_empty() { "cancelled" } else { reason }
+    let msg = dagblood.store.redact_text(raw_msg)?
     let _ = sql"UPDATE runs SET status = ${"cancelled"}, error_text = $msg, completed_at_ms = $now_ms WHERE id = $run_id".exec()?
     let _ = sql"UPDATE step_states SET status = ${"cancelled"}, completed_at_ms = $now_ms WHERE run_id = $run_id AND status IN (${"pending"}, ${"running"}, ${"waiting"}, ${"retrying"})".exec()?
     let _ = sql"UPDATE task_queue SET status = ${"cancelled"} WHERE run_id = $run_id AND status IN (${"pending"}, ${"claimed"})".exec()?
@@ -333,6 +334,52 @@ priv struct RunIdOnly {
     id: str,
 }
 
+priv fn wake_waiting_signal_steps(
+    run_id: str,
+    wf: dagblood.dag.WorkflowDef,
+    sig_id: i64,
+    name: str,
+    body: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let waiting = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_type = ${"wait_for_event"} AND status = ${"waiting"}".query_as<dagblood.store.StepStateRow>()?
+    for st in waiting {
+        let .Some(sdef) = step_def_for_run(wf, st) else { continue }
+        let wcfg = try { dagblood.dag.parse_wait_for_event_config(sdef.config_json)? } catch { dagblood.json.JsonError { .. } => continue }
+        if !wcfg.signal.is_empty() && wcfg.signal == name {
+            let _ = sql"UPDATE signals SET consumed_by_step = ${st.step_id} WHERE id = $sig_id AND consumed_by_step = ${""}".exec()?
+            let _ = sql"UPDATE step_states SET status = ${"completed"}, output_json = $body, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = ${st.step_id} AND status = ${"waiting"}".exec()?
+            let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND step_id = ${st.step_id} AND fired = 0".exec()?
+            dagblood.store.append_event(run_id, st.step_id, "step.completed", st.attempt, st.iteration, body, now_ms)?
+        }
+    }
+}
+
+priv fn apply_signal_to_run(
+    run: dagblood.store.RunRow,
+    sig_id: i64,
+    name: str,
+    body: str,
+    now_ms: i64,
+) -> Result<bool, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let run_id = run.id
+    if load_pinned_workflow(run.def_hash)? is .Some(wf) {
+        for sig_name in wf.cancel_on {
+            if sig_name == name {
+                match cancel_run(run_id, "cancel_on signal '$name'", "signal", now_ms)? {
+                    .Ok(()) => return .Ok(true)
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        wake_waiting_signal_steps(run_id, wf, sig_id, name, body, now_ms)?
+    }
+    if resolve_signal_futures_for_run(run_id, name, body, now_ms)? is .Some(consumed_sid) {
+        let _ = sql"UPDATE signals SET consumed_by_step = $consumed_sid WHERE id = $sig_id AND consumed_by_step = ${""}".exec()?
+    }
+    .Ok(false)
+}
+
 /// Send an external signal to a run (checks `cancel_on` rules and wakes `wait_for_event` steps).
 pub fn send_signal(
     run_id: str,
@@ -358,31 +405,11 @@ pub fn send_signal(
         return .Ok(())
     }
 
-    // Check cancel_on rules
-    if load_pinned_workflow(run.def_hash)? is .Some(wf) {
-        for sig_name in wf.cancel_on {
-            if sig_name == name {
-                return cancel_run(run_id, "cancel_on signal '$name'", "signal", now_ms)?
-            }
-        }
-        // Wake matching wait_for_event steps
-        let waiting = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_type = ${"wait_for_event"} AND status = ${"waiting"}".query_as<dagblood.store.StepStateRow>()?
-        for st in waiting {
-            if step_def_for_run(wf, st) is .Some(sdef) {
-                let wcfg = try { dagblood.dag.parse_wait_for_event_config(sdef.config_json)? } catch { _ => continue }
-                if !wcfg.signal.is_empty() && wcfg.signal == name {
-                    let _ = sql"UPDATE signals SET consumed_by_step = ${st.step_id} WHERE id = $sig_id AND consumed_by_step = ${""}".exec()?
-                    let _ = sql"UPDATE step_states SET status = ${"completed"}, output_json = $body, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = ${st.step_id} AND status = ${"waiting"}".exec()?
-                    let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND step_id = ${st.step_id} AND fired = 0".exec()?
-                    dagblood.store.append_event(run_id, st.step_id, "step.completed", st.attempt, st.iteration, body, now_ms)?
-                }
-            }
-        }
+    match apply_signal_to_run(run, sig_id, name, body, now_ms)? {
+        .Err(e) => return .Err(e.clone())
+        .Ok(true) => return .Ok(())
+        .Ok(false) => ()
     }
-    if resolve_signal_futures_for_run(run_id, name, body, now_ms)? is .Some(consumed_sid) {
-        let _ = sql"UPDATE signals SET consumed_by_step = $consumed_sid WHERE id = $sig_id AND consumed_by_step = ${""}".exec()?
-    }
-
     advance_run(run_id, now_ms)?
     .Ok(())
 }
@@ -417,7 +444,27 @@ priv fn resolve_signal_futures_for_run(
     first_consumed
 }
 
-/// Queue an agent input message and wake a parked `agent_loop` step waiting for input (ADR-027).
+priv fn wake_step_for_agent_input(
+    run_id: str,
+    step_id: str,
+    step_type: str,
+    now_ms: i64,
+) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if step_type == "state_graph" {
+        let changed = sql"UPDATE step_states SET status = ${"running"}, waiting_for_input = 0 WHERE run_id = $run_id AND step_id = $step_id AND status = ${"waiting"} AND waiting_for_input = 1".exec()?
+        if changed > 0 {
+            resume_state_graph_step(run_id, step_id, now_ms)?
+        }
+        return
+    }
+    let changed = sql"UPDATE step_states SET waiting_for_input = 0 WHERE run_id = $run_id AND step_id = $step_id AND status = ${"waiting"} AND waiting_for_input = 1".exec()?
+    if changed > 0 {
+        let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND step_id = $step_id AND kind = ${"loop_delay"} AND fired = 0".exec()?
+        redispatch_agent_loop(run_id, step_id, now_ms)?
+    }
+}
+
+/// Queue an agent input message and wake a parked `agent_loop` or `state_graph` step waiting for input (ADR-027).
 pub fn send_agent_input(
     run_id: str,
     step_id: str,
@@ -439,11 +486,37 @@ pub fn send_agent_input(
     }
 
     if st.waiting_for_input == 1 && st.status == "waiting" {
-        let _ = sql"UPDATE step_states SET waiting_for_input = 0 WHERE run_id = $run_id AND step_id = $step_id".exec()?
-        let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND step_id = $step_id AND kind = ${"loop_delay"} AND fired = 0".exec()?
-        redispatch_agent_loop(run_id, step_id, now_ms)?
+        wake_step_for_agent_input(run_id, step_id, st.step_type, now_ms)?
     }
     .Ok(())
+}
+
+/// Replay unconsumed `signals` (against `cancel_on`, single- and multi-signal `wait_for_event` steps)
+/// and unconsumed `agent_inputs` (against waiting `agent_loop` and `state_graph` steps) after resuming a paused run.
+pub fn replay_paused_signals_and_inputs(
+    run_id: str,
+    now_ms: i64,
+) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let run_opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
+    let .Some(run) = run_opt else { return }
+    if is_run_terminal(run.status) || dagblood.store.is_run_paused(run_id)? {
+        return
+    }
+    let pending_sigs = sql"SELECT id, run_id, name, payload_json, consumed_by_step, created_at_ms FROM signals WHERE run_id = $run_id AND consumed_by_step = ${""} ORDER BY id ASC".query_as<dagblood.store.SignalRow>()?
+    for sig in pending_sigs {
+        match apply_signal_to_run(run, sig.id, sig.name, sig.payload_json, now_ms)? {
+            .Ok(true) => return
+            .Ok(false) => ()
+            .Err(_) => return
+        }
+    }
+    let waiting_steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND status = ${"waiting"} AND waiting_for_input = 1 AND step_type IN (${"agent_loop"}, ${"state_graph"}) ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
+    for st in waiting_steps {
+        let has_input = sql"SELECT count(*) FROM agent_inputs WHERE run_id = $run_id AND step_id = ${st.step_id} AND consumed_at_ms = 0".scalar<i64>()?
+        if has_input > 0 {
+            wake_step_for_agent_input(run_id, st.step_id, st.step_type, now_ms)?
+        }
+    }
 }
 
 /// Approve or reject a waiting human `approval` step using single-use CAS token validation.
@@ -542,6 +615,7 @@ pub fn complete_step(
     if validate_step_output_schema(run_id, st, out)? is .Err(e) {
         return fail_step(run_id, step_id, nonce, "output schema validation failed: $e", now_ms, claim_epoch)?
     }
+    record_step_worker(run_id, step_id, nonce)?
 
     // First-class state_graph steps advance their cursor and enqueue/pause next node until terminal.
     if st.step_type == "state_graph" {
@@ -600,6 +674,7 @@ pub fn continue_agent_loop(
     if claim_epoch >= 0 && st.claim_epoch != claim_epoch {
         return .Err(dagblood.errors.EngineError.conflict("stale claim_epoch for agent_loop step '$step_id'"))
     }
+    record_step_worker(run_id, step_id, nonce)?
     let next_state = match state_opt {
         .Some(s) => {
             if s.len() > dagblood.dag.LOOP_STATE_MAX_BYTES_DEFAULT {
@@ -697,6 +772,7 @@ pub fn fail_step(
     if claim_epoch >= 0 && st.claim_epoch != claim_epoch {
         return .Err(dagblood.errors.EngineError.conflict("stale claim_epoch for step '$step_id'"))
     }
+    record_step_worker(run_id, step_id, nonce)?
     let _ = sql"UPDATE task_queue SET status = ${"failed"} WHERE run_id = $run_id AND step_id = $step_id AND status IN (${"pending"}, ${"claimed"})".exec()?
     let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND step_id = $step_id AND kind = ${"step_timeout"} AND fired = 0".exec()?
     dagblood.store.release_lease("singleton:${st.task_name}", "$run_id:$step_id")?

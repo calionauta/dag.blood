@@ -29,7 +29,7 @@ priv fn render_json_chips(raw_json: str, empty_label: str) -> str {
 }
 
 pub fn render_workflows(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
-    let _ = cfg
+    let dis = if cfg.readonly { " disabled" } else { "" }
     let rows = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs ORDER BY name ASC".query_as<dagblood.store.WorkflowRow>()?
     let b = std.text.Builder.new()
     b.push_str("<div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Name</th><th>Version</th><th>Hash</th><th>Steps</th><th>Action</th></tr></thead><tbody>")
@@ -44,7 +44,7 @@ pub fn render_workflows(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } 
             }
             let short_hash = short_id(w.def_hash, 12)
             let link = ds_link("/console/workflows/${w.name}", "<b>${dagblood.html.esc(w.name)}</b>")
-            b.push_str("<tr><td>$link</td><td>${dagblood.html.esc(w.version)}</td><td><code title=\"${dagblood.html.esc(w.def_hash)}\">${dagblood.html.esc(short_hash)}</code></td><td>$step_count</td><td><form class=\"inline\" method=\"post\" action=\"/console/actions/run/start\" data-on:submit=\"@post('/console/actions/run/start', {contentType:'form'})\"><input type=\"hidden\" name=\"workflow\" value=\"${dagblood.html.esc(w.name)}\"><input type=\"hidden\" name=\"input\" value=\"{}\"><button class=\"btn-ok btn-sm\" type=\"submit\">Start Run</button></form></td></tr>")
+            b.push_str("<tr><td>$link</td><td>${dagblood.html.esc(w.version)}</td><td><code title=\"${dagblood.html.esc(w.def_hash)}\">${dagblood.html.esc(short_hash)}</code></td><td>$step_count</td><td><form class=\"inline\" method=\"post\" action=\"/console/actions/run/start\" data-on:submit=\"@post('/console/actions/run/start', {contentType:'form'})\"><input type=\"hidden\" name=\"workflow\" value=\"${dagblood.html.esc(w.name)}\"><input type=\"hidden\" name=\"input\" value=\"{}\"><button class=\"btn-ok btn-sm\" type=\"submit\"$dis>Start Run</button></form></td></tr>")
         }
     }
     b.push_str("</tbody></table></div></div>")

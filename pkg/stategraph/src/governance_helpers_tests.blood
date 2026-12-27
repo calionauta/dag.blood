@@ -102,10 +102,11 @@ priv fn assert_chain_pairs(chain: Vec<stategraph.RevisionNode>, expected_runs: V
 }
 
 test "governance_fork_helpers_standalone" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Empty } {
         let ts = std.sys.Clock.now()
-        let db_path = "/tmp/stategraph-gov-fork-$ts.db"
-        defer { let _ = try std.sys.Fs.remove(db_path) }
+        let dir = std.r#test.TempDir.with_prefix("stategraph-gov-fork")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "gov-fork.db")?
         provide { stategraph.SqliteStore(db_path) } {
             let g = build_gov_graph()?
             let rid = "gov-run-$ts"
@@ -223,10 +224,11 @@ test "governance_fork_helpers_standalone" {
 }
 
 test "governance boundary validation enforces non-paused and head rules" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Empty } {
         let ts = std.sys.Clock.now()
-        let db_path = "/tmp/stategraph-gov-boundary-$ts.db"
-        defer { let _ = try std.sys.Fs.remove(db_path) }
+        let dir = std.r#test.TempDir.with_prefix("stategraph-gov-boundary")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "gov-boundary.db")?
         provide { stategraph.SqliteStore(db_path) } {
             let g = build_gov_graph()?
             let rid = "gov-pause-run-$ts"
@@ -279,10 +281,10 @@ test "governance boundary validation enforces non-paused and head rules" {
 }
 
 test "governance raw revert multi-hop lineage and file persistence" {
-    provide { std.sys.Host } {
-        let ts = std.sys.Clock.now()
-        let db_path = "/tmp/stategraph-gov-lineage-$ts.db"
-        defer { let _ = try std.sys.Fs.remove(db_path) }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Empty } {
+        let dir = std.r#test.TempDir.with_prefix("stategraph-gov-lineage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "gov-lineage.db")?
 
         provide { stategraph.SqliteStore(db_path) } {
             let g = build_gov_graph()?

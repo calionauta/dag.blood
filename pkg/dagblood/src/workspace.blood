@@ -296,7 +296,7 @@ priv fn ensure_run_ws_root(
     workspace_root_dir(data_dir, run_id)
 }
 
-priv fn ensure_ws_dir_ready(
+priv fn ensure_checked_ws_root(
     data_dir: str,
     run_id: str,
 ) -> Result<str, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
@@ -306,6 +306,17 @@ priv fn ensure_ws_dir_ready(
     }
     if check_lstat_root(ws_root) is .Err(e) {
         return .Err(e)
+    }
+    .Ok(ws_root)
+}
+
+priv fn ensure_ws_dir_ready(
+    data_dir: str,
+    run_id: str,
+) -> Result<str, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ws_root = match ensure_checked_ws_root(data_dir, run_id)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
     }
     let mk_res: Result<(), std.sys.IoError> = try {
         std.sys.Fs.make_dir_all(ws_root)?
@@ -690,12 +701,99 @@ pub fn snapshot_run_workspace(
 
 /// Zero-copy share all committed `workspace_files` rows (`blob_hash` references) from
 /// `source_run_id` into `dest_run_id` without re-hashing or duplicating blobs.
+// bandage-ignore-next-line unused-export -- preserved backward-compatible API; governance.fork_run uses fork_workspace_files_at_ts
 pub fn fork_workspace_files_db(
     source_run_id: str,
     dest_run_id: str,
     now_ms: i64,
 ) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"INSERT OR REPLACE INTO workspace_files (run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms) SELECT $dest_run_id, rel_path, size_bytes, blob_hash, producing_step_id, 1, seed_content, $now_ms FROM workspace_files WHERE run_id = $source_run_id AND committed = 1".exec()?
+}
+
+@derive(sql.Row)
+priv struct SnapRevStateRow {
+    id: i64,
+    revision: i64,
+    step_id: str,
+    state_json: str,
+}
+
+priv fn pending_steps_at_checkpoint(
+    run_id: str,
+    target_rev: i64,
+) -> Set<str> needs { sql.Db } fails { sql.Error } {
+    let out = Set.new<str>()
+    if target_rev < 0 {
+        return move out
+    }
+    let state_opt = sql"SELECT state_json FROM sg_checkpoints WHERE run_id = $run_id AND revision = $target_rev".scalar_opt<str>()?
+    let .Some(state_json) = state_opt else {
+        return move out
+    }
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(state_json)
+    if parsed_opt is .Some(parsed) {
+        if parsed.get("step_states") is .Some(.Arr(step_vals)) {
+            for sv in step_vals {
+                let sid = sv.str_or("step_id", "")
+                if !sid.is_empty() && sv.str_or("status", "") == "pending" {
+                    out.insert(sid)
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn select_ws_snap_at_ts(
+    run_id: str,
+    max_ts_ms: i64,
+    pending: Set<str>,
+) -> Option<(i64, i64, str)> needs { sql.Db } fails { sql.Error } {
+    let snaps = sql"SELECT id, revision, step_id, state_json FROM run_snapshots WHERE run_id = $run_id AND kind = ${"workspace"} AND created_at_ms <= $max_ts_ms ORDER BY revision DESC".query_as<SnapRevStateRow>()?
+    for sn in snaps {
+        if sn.step_id.is_empty() || !pending.contains(sn.step_id) {
+            return .Some((sn.id, sn.revision, sn.state_json.clone()))
+        }
+    }
+    .None
+}
+
+/// Zero-copy share committed workspace files from `src_run_id` into `dst_run_id` as of `max_ts_ms`:
+/// uses the latest `"workspace"` snapshot with `created_at_ms <= max_ts_ms` (skipping snapshots
+/// created by steps still `"pending"` at `target_rev` when provided) if one exists,
+/// otherwise copies `workspace_files` rows with `updated_at_ms <= max_ts_ms`.
+pub fn fork_workspace_files_at_ts(
+    src_run_id: str,
+    dst_run_id: str,
+    max_ts_ms: i64,
+    now_ms: i64,
+    target_rev: i64 = -1,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let pending = pending_steps_at_checkpoint(src_run_id, target_rev)?
+    let snap_opt = select_ws_snap_at_ts(src_run_id, max_ts_ms, pending)?
+    let .Some((snap_id, _snap_rev, state_json)) = snap_opt else {
+        let rows = sql"SELECT run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms FROM workspace_files WHERE run_id = $src_run_id AND committed = 1 AND updated_at_ms <= $max_ts_ms".query_as<WorkspaceFileRow>()?
+        let copied_fb: i64 = 0
+        for row in rows {
+            if !row.producing_step_id.is_empty() && pending.contains(row.producing_step_id) {
+                continue
+            }
+            let _ = sql"INSERT OR REPLACE INTO workspace_files (run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms) VALUES ($dst_run_id, ${row.rel_path}, ${row.size_bytes}, ${row.blob_hash}, ${row.producing_step_id}, 1, ${row.seed_content}, $now_ms)".exec()?
+            copied_fb += 1
+        }
+        return copied_fb
+    }
+    let producers = parse_producer_map(state_json)
+    let refs = sql"SELECT snapshot_id, part_name, blob_hash FROM snapshot_blob_refs WHERE snapshot_id = $snap_id ORDER BY part_name ASC".query_as<dagblood.snapshots.SnapshotBlobRefRow>()?
+    let copied: i64 = 0
+    for r in refs {
+        let .Ok(norm) = normalize_rel_path(r.part_name) else { continue }
+        let prod = producers.get(norm) ?? ""
+        let sz = sql"SELECT size_bytes FROM blobs WHERE hash = ${r.blob_hash}".scalar_opt<i64>()? ?? 0
+        let _ = sql"INSERT OR REPLACE INTO workspace_files (run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms) VALUES ($dst_run_id, $norm, $sz, ${r.blob_hash}, $prod, 1, ${""}, $now_ms)".exec()?
+        copied += 1
+    }
+    copied
 }
 
 /// Materialize committed `workspace_files` rows onto disk under `<data_dir>/workspaces/<dest_run_id>`
@@ -730,6 +828,11 @@ pub fn materialize_forked_workspace(
     .Ok(written)
 }
 
+@derive(sql.Row)
+priv struct RelPathOnly {
+    rel_path: str,
+}
+
 priv fn parse_producer_map(state_json: str) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(state_json)
@@ -747,8 +850,88 @@ priv fn parse_producer_map(state_json: str) -> Map<str, str> {
     move out
 }
 
+priv fn remove_ws_file_checked(
+    ws_root: str,
+    rel_path: str,
+) -> Result<(), dagblood.errors.EngineError> needs { std.sys.Fs } {
+    let (_norm, full_path) = match check_path_and_symlinks(ws_root, rel_path) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(full_path)
+    let exists = match exists_res {
+        .Ok(v) => v
+        .Err(io_err) => return .Err(dagblood.errors.EngineError.internal("workspace_io_error", "failed to stat orphan workspace file '$rel_path': $io_err"))
+    }
+    if exists {
+        let rm_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.remove(full_path)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if rm_res is .Err(io_err) {
+            return .Err(dagblood.errors.EngineError.internal("workspace_io_error", "failed to remove orphan workspace file '$rel_path': $io_err"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn cleanup_untracked_disk_files(
+    ws_root: str,
+    dir: str,
+    rel_prefix: str,
+    keep_paths: Set<str>,
+) needs { std.sys.Fs } {
+    let entries: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let .Ok(list) = entries else { return }
+    for ent in list {
+        if ent.name == "." || ent.name == ".." || ent.name.is_empty() { continue }
+        let child_rel = if rel_prefix.is_empty() { ent.name.clone() } else { "$rel_prefix/${ent.name}" }
+        let child_path = join_path(dir, ent.name)
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(child_path)
+        let .Ok(st) = st_res else { continue }
+        if st.kind is .Symlink {
+            continue
+        }
+        if st.kind is .Dir {
+            cleanup_untracked_disk_files(ws_root, child_path, child_rel, keep_paths)
+            let _ = try std.sys.Fs.remove(child_path)
+        } else if !keep_paths.contains(child_rel) {
+            if verify_resolved_inside(ws_root, child_path) is .Ok(()) {
+                let _ = try std.sys.Fs.remove(child_path)
+            }
+        }
+    }
+}
+
+priv fn delete_orphan_workspace_rows(
+    ws_root: str,
+    run_id: str,
+    keep_paths: Set<str>,
+    ws_exists: bool,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let existing_rows = sql"SELECT rel_path FROM workspace_files WHERE run_id = $run_id".query_as<RelPathOnly>()?
+    for row in existing_rows {
+        if keep_paths.contains(row.rel_path) {
+            continue
+        }
+        if ws_exists {
+            if remove_ws_file_checked(ws_root, row.rel_path) is .Err(e) {
+                return .Err(e)
+            }
+        }
+        let _ = sql"DELETE FROM workspace_files WHERE run_id = $run_id AND rel_path = ${row.rel_path}".exec()?
+    }
+    if ws_exists {
+        cleanup_untracked_disk_files(ws_root, ws_root, "", keep_paths)
+    }
+    .Ok(())
+}
+
 /// Restore the latest `"workspace"` snapshot with `revision <= max_revision` if one exists.
 /// Returns `.Ok(0)` cleanly when no matching workspace snapshot exists.
+// bandage-ignore-next-line unused-export -- preserved backward-compatible API; governance.revert_run_with_workspace uses _ts variant
 pub fn restore_latest_workspace_at_or_before(
     data_dir: str,
     run_id: str,
@@ -762,8 +945,41 @@ pub fn restore_latest_workspace_at_or_before(
     restore_run_workspace(data_dir, run_id, rev, now_ms)?
 }
 
+/// Restore the latest `"workspace"` snapshot with `created_at_ms <= max_ts_ms` (skipping snapshots
+/// created by steps still `"pending"` at `target_rev` when provided), or
+/// prune non-seed / post-timestamp workspace rows and files safely when no snapshot exists.
+pub fn restore_latest_workspace_at_or_before_ts(
+    data_dir: str,
+    run_id: str,
+    max_ts_ms: i64,
+    now_ms: i64 = 0,
+    target_rev: i64 = -1,
+) -> Result<i64, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let pending = pending_steps_at_checkpoint(run_id, target_rev)?
+    if select_ws_snap_at_ts(run_id, max_ts_ms, pending)? is .Some((_snap_id, rev, _state)) {
+        return restore_run_workspace(data_dir, run_id, rev, now_ms)?
+    }
+    let ws_root = match ensure_checked_ws_root(data_dir, run_id)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let rows = sql"SELECT run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms FROM workspace_files WHERE run_id = $run_id".query_as<WorkspaceFileRow>()?
+    let keep_paths = Set.new<str>()
+    for row in rows {
+        if row.producing_step_id.is_empty() && row.updated_at_ms <= max_ts_ms {
+            keep_paths.insert(row.rel_path.clone())
+        }
+    }
+    let ws_exists = try { std.sys.Fs.exists(ws_root)? } catch { _ => false }
+    if delete_orphan_workspace_rows(ws_root, run_id, keep_paths, ws_exists)? is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(0)
+}
+
 /// Restore workspace files onto `<data_dir>/workspaces/<run_id>` from a `"workspace"` snapshot
 /// (latest revision when `revision <= 0`) without altering `runs.output_json` or `step_states`.
+/// Removes orphan `workspace_files` rows and files not present in the restored snapshot.
 pub fn restore_run_workspace(
     data_dir: str,
     run_id: str,
@@ -775,7 +991,7 @@ pub fn restore_run_workspace(
         .Err(e) => return .Err(e)
     }
     let snap_opt: Option<SnapIdStateRow> = if revision > 0 {
-        sql"SELECT id, state_json FROM run_snapshots WHERE run_id = $run_id AND revision = $revision".query_opt<SnapIdStateRow>()?
+        sql"SELECT id, state_json FROM run_snapshots WHERE run_id = $run_id AND kind = ${"workspace"} AND revision = $revision".query_opt<SnapIdStateRow>()?
     } else {
         sql"SELECT id, state_json FROM run_snapshots WHERE run_id = $run_id AND kind = ${"workspace"} ORDER BY revision DESC LIMIT 1".query_opt<SnapIdStateRow>()?
     }
@@ -786,6 +1002,7 @@ pub fn restore_run_workspace(
     let refs = sql"SELECT snapshot_id, part_name, blob_hash FROM snapshot_blob_refs WHERE snapshot_id = ${snap.id} ORDER BY part_name ASC".query_as<dagblood.snapshots.SnapshotBlobRefRow>()?
     let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
     let restored: i64 = 0
+    let keep_paths = Set.new<str>()
     for r in refs {
         let bytes = match dagblood.snapshots.get_blob(data_dir, r.blob_hash)? {
             .Ok(b) => b
@@ -798,7 +1015,11 @@ pub fn restore_run_workspace(
         let prod = producers.get(norm) ?? ""
         let sz = bytes.len().to_i64()
         let _ = sql"INSERT OR REPLACE INTO workspace_files (run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms) VALUES ($run_id, $norm, $sz, ${r.blob_hash}, $prod, 1, ${""}, $ts)".exec()?
+        keep_paths.insert(norm)
         restored += 1
+    }
+    if delete_orphan_workspace_rows(ws_root, run_id, keep_paths, true)? is .Err(e) {
+        return .Err(e)
     }
     let ev = "{\"snapshot_id\":${snap.id},\"restored_files\":$restored}"
     dagblood.store.append_event(run_id, "", "workspace.restored", 0, 0, ev, ts)?

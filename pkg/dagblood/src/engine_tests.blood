@@ -1,6 +1,6 @@
 namespace dagblood.tests
 
-test "engine normal dag skip_if retry dlq and replay" {
+test "engine normal dag skip_if retry and fencing" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         dagblood.store.migrate()?
         let def = "{\"name\":\"ci\",\"version\":\"1.0\",\"steps\":[{\"id\":\"lint\",\"task\":\"ci.lint\",\"retry\":{\"max_attempts\":1,\"strategy\":\"fixed\",\"initial_delay\":\"10ms\"}},{\"id\":\"fix\",\"task\":\"ci.fix\",\"depends_on\":[\"lint\"],\"skip_if\":{\"step_id\":\"lint\",\"field\":\"issues\",\"op\":\"==\",\"value\":0}},{\"id\":\"notify\",\"task\":\"ci.notify\",\"depends_on\":[\"lint\",\"fix\"]}]}"
@@ -87,7 +87,7 @@ test "engine agent_loop checkpoint map sleep approval sub_workflow planner respo
         assert dagblood.engine.complete_step(prun.id, "dyn1", dt.dispatch_nonce, "{\"dyn\":true}", 5_030)? is .Ok(())
         assert sql"SELECT status FROM runs WHERE id = ${prun.id}".scalar<str>()? == "completed"
 
-        // 5. Saga compensation + DLQ replay
+        // 5. Saga compensation (records DLQ entry)
         let saga_wf = "{\"name\":\"sagawf\",\"steps\":[{\"id\":\"charge\",\"task\":\"pay.charge\",\"compensate\":\"refund\"},{\"id\":\"ship\",\"task\":\"pay.ship\",\"depends_on\":[\"charge\"]},{\"id\":\"refund\",\"task\":\"pay.refund\"}]}"
         assert dagblood.engine.register_workflow(saga_wf, "test", 6_000)? is .Ok(_)
         let .Ok(srun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "sagawf" }, 6_000)? else { assert false; return }

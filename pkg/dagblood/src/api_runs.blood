@@ -112,7 +112,11 @@ pub fn handle_run_create(
 }
 
 /// `POST /runs/bulk`.
-pub fn handle_run_bulk(body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+pub fn handle_run_bulk(
+    body: str,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
     let parsed = match parse_json_object(body) {
         .Ok(v) => v
         .Err(r) => return r
@@ -122,7 +126,8 @@ pub fn handle_run_bulk(body: str, now: i64) -> http.Response needs { sql.Db, std
     if parsed.get("inputs") is .Some(.Arr(arr)) {
         for item in arr {
             if dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: wf_name.clone(), input_json: item.to_json(), actor: "api" }, now)? is .Ok(r) {
-                started.push(r.id)
+                let final_r = finish_started_run(r, cfg, now)?
+                started.push(final_r.id)
             }
         }
     }
@@ -369,6 +374,30 @@ pub fn handle_run_workspace_list(
     }
 }
 
+priv fn verify_workspace_file_on_disk(
+    data_dir: str,
+    run_id: str,
+    rel_path: str,
+) -> Result<(), dagblood.errors.EngineError> needs { std.sys.Fs } {
+    let ws_root = match dagblood.workspace.workspace_root_dir(data_dir, run_id) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let full_path = match dagblood.workspace.check_path_and_symlinks(ws_root, rel_path) {
+        .Ok((_, fp)) => fp
+        .Err(e) => return .Err(e)
+    }
+    let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(full_path)
+    let exists = match exists_res {
+        .Ok(v) => v
+        .Err(io_err) => return .Err(dagblood.errors.EngineError.internal("workspace_io_error", "failed to stat workspace file '$rel_path': $io_err"))
+    }
+    if !exists {
+        return .Err(dagblood.errors.EngineError.not_found("workspace file not present on disk: $rel_path"))
+    }
+    .Ok(())
+}
+
 /// `GET /runs/{id}/workspace/*path`.
 pub fn handle_run_workspace_file(
     run_id: str,
@@ -376,16 +405,19 @@ pub fn handle_run_workspace_file(
     if_none_match: Option<str>,
     cfg: dagblood.console.ConsoleConfig,
 ) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
     if if_none_match is .Some(_) {
         match dagblood.workspace.lookup_workspace_file_meta(run_id, rel_path)? {
             .Ok(.Some(meta)) if etag_matches(if_none_match.clone(), meta.blob_hash) => {
+                if verify_workspace_file_on_disk(data_dir.clone(), run_id, rel_path) is .Err(e) {
+                    return err_resp(e)
+                }
                 return not_modified_response(meta.blob_hash)
             }
             .Err(e) => return err_resp(e)
             _ => ()
         }
     }
-    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
     match dagblood.workspace.read_workspace_file(data_dir, run_id, rel_path)? {
         .Ok((row, data)) => workspace_bytes_response(move data, row.blob_hash)
         .Err(e) => err_resp(e)
@@ -621,9 +653,17 @@ pub fn handle_trigger_set_enabled(id: str, enabled: bool, now: i64) -> http.Resp
 }
 
 /// `POST /triggers/{id}/fire`.
-pub fn handle_trigger_fire(id: str, body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+pub fn handle_trigger_fire(
+    id: str,
+    body: str,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
     match dagblood.engine.fire_trigger_manual(id, body, "api", now)? {
-        .Ok(r) => json_resp(201, run_to_json(r))
+        .Ok(r) => {
+            let final_r = finish_started_run(r, cfg, now)?
+            json_resp(201, run_to_json(final_r))
+        }
         .Err(e) => err_resp(e)
     }
 }
@@ -702,6 +742,34 @@ priv fn http_method_name(m: http.Method) -> str {
     }
 }
 
+priv fn is_content_type_header(name: str) -> bool {
+    let raw = std.bytes.of_str(name)
+    if raw.len() != 12 { return false }
+    let target = std.bytes.of_str("content-type")
+    for i in 0..12 {
+        let b = raw.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lo != target.byte(i) { return false }
+    }
+    true
+}
+
+priv fn http_trigger_response(
+    status_code: i64,
+    content_type: str,
+    headers_json: str,
+    body_text: str,
+) -> http.Response {
+    let resp = http.Response.text(status_code.to_u16(), body_text.clone()).with_content_type(content_type)
+    for (k, v) in dagblood.json.parse_str_map(headers_json) {
+        let tk = k.trim()
+        if !tk.is_empty() && !is_content_type_header(tk) && !tk.contains("\r") && !tk.contains("\n") && !v.contains("\r") && !v.contains("\n") {
+            resp = resp.with_header(tk, v)
+        }
+    }
+    resp
+}
+
 /// Synchronous durable HTTP trigger endpoint (`/api/*path`) with adaptive backoff
 /// via `dagblood.wakeup.sleep_backoff_ms` and bounded host-tool task draining.
 pub fn handle_api_http_trigger(
@@ -715,21 +783,21 @@ pub fn handle_api_http_trigger(
     let method_str = http_method_name(method)
     match dagblood.engine.start_http_trigger(method_str, path, query, body, idem, now)? {
         .NotFound => err_resp(dagblood.errors.EngineError.not_found("no matching http trigger"))
-        .Cached(row) => http.Response.text(row.status_code.to_u16(), row.body_text).with_content_type(row.content_type)
+        .Cached(row) => http_trigger_response(row.status_code, row.content_type, row.headers_json, row.body_text)
         .Started { run_id, timeout_ms } => {
             let deadline = now + timeout_ms
             loop (cur: i64 = now, backoff: i64 = dagblood.wakeup.BACKOFF_MIN_MS) {
                 let resp_opt = sql"SELECT run_id, status_code, content_type, headers_json, body_text, created_at_ms FROM http_responses WHERE run_id = $run_id".query_opt<dagblood.store.HttpResponseRow>()?
                 if resp_opt is .Some(resp) {
-                    dagblood.engine.store_http_idempotency(idem, resp, cur)?
-                    break http.Response.text(resp.status_code.to_u16(), resp.body_text).with_content_type(resp.content_type)
+                    dagblood.engine.store_http_idempotency(idem, resp, cur, method_str, path)?
+                    break http_trigger_response(resp.status_code, resp.content_type, resp.headers_json, resp.body_text)
                 }
                 let _ = dagblood.engine.tick_once(cur)?
                 let _ = dagblood.engine.drain_host_tool_tasks(cur, 4)?
                 let resp_after = sql"SELECT run_id, status_code, content_type, headers_json, body_text, created_at_ms FROM http_responses WHERE run_id = $run_id".query_opt<dagblood.store.HttpResponseRow>()?
                 if resp_after is .Some(resp) {
-                    dagblood.engine.store_http_idempotency(idem, resp, cur)?
-                    break http.Response.text(resp.status_code.to_u16(), resp.body_text).with_content_type(resp.content_type)
+                    dagblood.engine.store_http_idempotency(idem, resp, cur, method_str, path)?
+                    break http_trigger_response(resp.status_code, resp.content_type, resp.headers_json, resp.body_text)
                 }
                 if cur >= deadline {
                     break json_resp(504, "{\"error\":\"timeout\",\"run_id\":${dagblood.json.quote(run_id)}}")
