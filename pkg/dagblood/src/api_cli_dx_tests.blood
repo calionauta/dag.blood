@@ -305,3 +305,76 @@ test "wave3_auth_mode_and_http_echo_trigger" {
         assert w3_resp_str(http_r).contains("pong")
     }
 }
+
+test "workflow summary projection ndjson exports and strict bad_json diagnostics" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+
+        // Duplicate key and unknown key return 400 with actionable diagnostics.
+        let r_dup = http.call(.Post, "/workflows", "", "{\"name\":\"dup\",\"name\":\"dup2\",\"steps\":[{\"id\":\"s1\",\"task\":\"t\"}]}")
+        assert r_dup.status == 400
+        assert w3_resp_str(r_dup).contains("line ") && w3_resp_str(r_dup).contains("col ")
+        let r_unk = http.call(.Post, "/workflows", "", "{\"name\":\"unk\",\"steps\":[{\"id\":\"s1\",\"task\":\"t\",\"dependsOn\":[]}]}")
+        assert r_unk.status == 400
+        assert w3_resp_str(r_unk).contains("dependsOn")
+
+        // Register workflow with heavy workspace seed, metadata, and output_schema.
+        let rich = "{\"name\":\"proj-wf\",\"version\":\"1.0\",\"workspace\":{\"quota_bytes\":1024,\"initial_files\":[{\"path\":\"notes.txt\",\"content\":\"0123456789abcdefghijklmnopqrstuvwxyz0123456789\"}]},\"steps\":[{\"id\":\"s1\",\"task\":\"p.one\",\"metadata\":{\"owner\":\"team-alpha\"},\"output_schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}]}"
+        assert http.call(.Post, "/workflows", "", rich).status == 201
+        let full_r = http.call(.Get, "/workflows/proj-wf?view=full")
+        let sum_r = http.call(.Get, "/workflows/proj-wf?view=summary")
+        assert full_r.status == 200 && sum_r.status == 200
+        let full_body = w3_resp_str(full_r)
+        let sum_body = w3_resp_str(sum_r)
+        assert sum_body.len() < full_body.len()
+        assert !sum_body.contains("notes.txt") && !sum_body.contains("team-alpha")
+        let sum_v = w3_parse_json(sum_body)
+        assert sum_v.i64_or("step_count", 0) == 1
+        assert http.call(.Get, "/workflows/proj-wf?view=bogus").status == 400
+
+        // NDJSON / JSONL export on events, logs, and dlq.
+        let run_r = http.call(.Post, "/runs", "", "{\"workflow\":\"proj-wf\",\"input\":{}}")
+        let run_id = w3_parse_json(w3_resp_str(run_r)).str_or("id", "")
+        let .Some(t1) = dagblood.store.claim_next_task("proj-w1", ["p.one"], [], 5_000, dagblood.store.now_ms())? else { assert false; return }
+        let _ = http.call(.Post, "/v1/tasks/${run_id}.s1/logs", "", "{\"queue_id\":${t1.id},\"worker_id\":\"proj-w1\",\"claim_epoch\":${t1.claim_epoch},\"dispatch_nonce\":\"${t1.dispatch_nonce}\",\"stream\":\"stdout\",\"line\":\"hello ndjson\"}")
+        assert http.call(.Post, "/v1/tasks/${run_id}.s1/resolve", "", "{\"queue_id\":${t1.id},\"claim_epoch\":${t1.claim_epoch},\"dispatch_nonce\":\"${t1.dispatch_nonce}\",\"action\":\"fail\",\"error\":\"boom\"}").status == 200
+
+        let ev_nd = http.call(.Get, "/runs/$run_id/events?format=ndjson")
+        assert ev_nd.status == 200
+        assert ev_nd.content_type.contains("application/x-ndjson")
+        let ev_lines = w3_resp_str(ev_nd).trim().split("\n")
+        assert !ev_lines.is_empty()
+        for ln in ev_lines {
+            assert (try dagblood.json.parse_strict(ln)).is_ok()
+        }
+
+        let lg_nd = http.call(.Get, "/runs/$run_id/logs", "Accept: application/x-ndjson\r\n", "")
+        assert lg_nd.status == 200
+        assert lg_nd.content_type.contains("application/x-ndjson")
+        assert w3_resp_str(lg_nd).contains("hello ndjson")
+
+        let dlq_nd = http.call(.Get, "/dlq?format=jsonl")
+        assert dlq_nd.status == 200
+        assert dlq_nd.content_type.contains("application/x-ndjson")
+        let dlq_lines = w3_resp_str(dlq_nd).trim().split("\n")
+        assert !dlq_lines.is_empty()
+        for ln in dlq_lines {
+            assert (try dagblood.json.parse_strict(ln)).is_ok()
+        }
+
+        assert http.call(.Get, "/runs/$run_id/events?format=xml").status == 400
+        assert http.call(.Get, "/runs/$run_id/events?limit=0").status == 400
+        assert http.call(.Get, "/runs/$run_id/events?after_seq=-1").status == 400
+
+        // Explicit ?format=json overrides Accept: application/x-ndjson, and format is case-insensitive.
+        let ev_override = http.call(.Get, "/runs/$run_id/events?format=json", "Accept: application/x-ndjson\r\n", "")
+        assert ev_override.status == 200 && ev_override.content_type.contains("application/json")
+        let ev_upper = http.call(.Get, "/runs/$run_id/events?format=NDJSON&limit=1")
+        assert ev_upper.status == 200 && ev_upper.content_type.contains("application/x-ndjson")
+        assert w3_resp_str(ev_upper).trim().split("\n").len() == 1
+
+        // Object endpoints reject non-object JSON roots (e.g. arrays) with 400.
+        assert http.call(.Post, "/runs", "", "[]").status == 400
+    }
+}
+

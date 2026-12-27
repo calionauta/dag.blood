@@ -18,13 +18,23 @@ pub fn handle_wf_create(body: str, now: i64) -> http.Response needs { sql.Db, st
     }
 }
 
-/// `GET /workflows/{name}`.
-pub fn handle_wf_get(name: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// `GET /workflows/{name}` (`?view=full|summary`).
+pub fn handle_wf_get(name: str, query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let view = (dagblood.html.query_param(query, "view") ?? "full").trim().clone()
     let opt = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs WHERE name = $name".query_opt<dagblood.store.WorkflowRow>()?
-    match opt {
-        .Some(w) => json_resp(200, w.def_json)
-        .None => err_resp(dagblood.errors.EngineError.not_found("workflow not found"))
+    let .Some(w) = opt else {
+        return err_resp(dagblood.errors.EngineError.not_found("workflow not found"))
     }
+    if view.is_empty() || view == "full" {
+        return json_resp(200, w.def_json)
+    }
+    if view == "summary" {
+        let wf = try { dagblood.dag.parse_workflow_json(w.def_json)? } catch {
+            dagblood.json.JsonError { message } => return err_resp(dagblood.errors.EngineError.bad_request("stored workflow invalid: $message"))
+        }
+        return json_resp(200, dagblood.dag.workflow_summary_json(wf, w.def_hash))
+    }
+    err_resp(dagblood.errors.EngineError.bad_request("invalid view '$view': expected 'full' or 'summary'"))
 }
 
 /// `DELETE /workflows/{name}`.
@@ -178,28 +188,50 @@ pub fn handle_run_get(run_id: str) -> http.Response needs { sql.Db } fails { sql
     json_resp(200, "{\"run\":${run_to_json(r)},\"steps\":${dagblood.json.raw_array_json(s_items)}}")
 }
 
-/// `GET /runs/{id}/events`.
-pub fn handle_run_events(run_id: str, query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// `GET /runs/{id}/events` (`?type=&step=&after_seq=&limit=&format=json|ndjson|jsonl` or `Accept: application/x-ndjson`).
+pub fn handle_run_events(
+    run_id: str,
+    query: str,
+    accept_header: Option<str>,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let want_ndjson = match parse_list_format(query, accept_header) {
+        .Ok(b) => b
+        .Err(e) => return err_resp(e),
+    }
+    let (limit, after_seq) = match parse_list_bounds(query, "after_seq", 1000, 5000) {
+        .Ok(b) => b
+        .Err(e) => return err_resp(e),
+    }
     let type_f = dagblood.html.query_param(query, "type") ?? ""
     let step_f = dagblood.html.query_param(query, "step") ?? ""
-    let rows = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE run_id = $run_id ORDER BY seq ASC".query_as<dagblood.store.EventRow>()?
+    let rows = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE run_id = $run_id AND seq > $after_seq AND ($type_f = '' OR event_type = $type_f) AND ($step_f = '' OR step_id = $step_f) ORDER BY seq ASC LIMIT $limit".query_as<dagblood.store.EventRow>()?
     let items: Vec<str> = []
     for e in rows {
-        if !type_f.is_empty() && e.event_type != type_f { continue }
-        if !step_f.is_empty() && e.step_id != step_f { continue }
         items.push("{\"seq\":${e.seq},\"step_id\":${dagblood.json.quote(e.step_id)},\"type\":${dagblood.json.quote(e.event_type)},\"attempt\":${e.attempt},\"iteration\":${e.iteration},\"payload\":${if e.payload_json.is_empty() { "null" } else { e.payload_json }},\"created_at_ms\":${e.created_at_ms}}")
     }
-    json_resp(200, dagblood.json.raw_array_json(items))
+    if want_ndjson { ndjson_resp(200, items) } else { json_resp(200, dagblood.json.raw_array_json(items)) }
 }
 
-/// `GET /runs/{id}/logs`.
-pub fn handle_run_logs(run_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT id, run_id, step_id, attempt, stream, line, created_at_ms FROM task_logs WHERE run_id = $run_id ORDER BY id ASC".query_as<dagblood.store.TaskLogRow>()?
+/// `GET /runs/{id}/logs` (`?after_id=&limit=&format=json|ndjson|jsonl` or `Accept: application/x-ndjson`).
+pub fn handle_run_logs(
+    run_id: str,
+    query: str,
+    accept_header: Option<str>,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let want_ndjson = match parse_list_format(query, accept_header) {
+        .Ok(b) => b
+        .Err(e) => return err_resp(e),
+    }
+    let (limit, after_id) = match parse_list_bounds(query, "after_id", 1000, 5000) {
+        .Ok(b) => b
+        .Err(e) => return err_resp(e),
+    }
+    let rows = sql"SELECT id, run_id, step_id, attempt, stream, line, created_at_ms FROM task_logs WHERE run_id = $run_id AND id > $after_id ORDER BY id ASC LIMIT $limit".query_as<dagblood.store.TaskLogRow>()?
     let items: Vec<str> = []
     for l in rows {
         items.push("{\"id\":${l.id},\"step_id\":${dagblood.json.quote(l.step_id)},\"attempt\":${l.attempt},\"stream\":${dagblood.json.quote(l.stream)},\"line\":${dagblood.json.quote(l.line)},\"created_at_ms\":${l.created_at_ms}}")
     }
-    json_resp(200, dagblood.json.raw_array_json(items))
+    if want_ndjson { ndjson_resp(200, items) } else { json_resp(200, dagblood.json.raw_array_json(items)) }
 }
 
 /// `POST /runs/{id}/cancel`.
@@ -668,8 +700,15 @@ pub fn handle_trigger_fire(
     }
 }
 
-/// `GET /dlq`.
-pub fn handle_dlq_list(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// `GET /dlq` (`?run=&format=json|ndjson|jsonl` or `Accept: application/x-ndjson`).
+pub fn handle_dlq_list(
+    query: str,
+    accept_header: Option<str>,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let want_ndjson = match parse_list_format(query, accept_header) {
+        .Ok(b) => b
+        .Err(e) => return err_resp(e),
+    }
     let run_f = dagblood.html.query_param(query, "run") ?? ""
     let rows = sql"SELECT seq, run_id, step_id, task_name, error_text, payload_json, discarded_at_ms, soft_discarded_at_ms, replayed_at_ms, created_at_ms FROM dlq ORDER BY seq DESC LIMIT 200".query_as<dagblood.store.DlqRow>()?
     let items: Vec<str> = []
@@ -677,7 +716,7 @@ pub fn handle_dlq_list(query: str) -> http.Response needs { sql.Db } fails { sql
         if !run_f.is_empty() && d.run_id != run_f { continue }
         items.push(dlq_to_json(d))
     }
-    json_resp(200, dagblood.json.raw_array_json(items))
+    if want_ndjson { ndjson_resp(200, items) } else { json_resp(200, dagblood.json.raw_array_json(items)) }
 }
 
 /// `POST /dlq/replay`.

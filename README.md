@@ -395,6 +395,14 @@ try {
 | `503` | Non-loopback console bind without auth configured |
 | `504` | Bounded artifact wait timeout (`DAGBLOOD_ARTIFACT_WAIT_MS`) |
 
+### Workflow JSON, Projections & NDJSON Exports
+
+- **Strict RFC 8259 validation**: Workflow definitions, step configs, MCP server configs, JSON-RPC envelopes, trigger configs, middleware specs, and REST JSON object bodies reject duplicate object keys, non-finite numbers, leading zeros, unescaped control characters, unpaired surrogates, negative durations, non-string map values (`labels`, `metadata`, `respond.headers`), non-object roots on object endpoints, and unknown fields (HTTP `400` with `line`/`col` diagnostics). Floats are rejected on integer fields. Domain/range/graph rules, invalid `input_schema`/`output_schema` definitions, and unknown trigger kinds fail fast with HTTP `422`. Place custom annotations in `labels` (workflow) or `metadata` (step).
+- **Schema enforcement scope**: Workflow `input_schema` is validated at `start_run` (HTTP `422` on mismatch) and `output_schema` at step completion. The lightweight validator enforces `type`, `required`, `properties`, `additionalProperties`, `enum`, and `items`; other JSON Schema keywords (e.g., `description`, `title`, `minimum`, `minLength`, `format`) are accepted as annotations without runtime enforcement.
+- **Canonical storage & single-pass hashing**: Registered workflows are parsed once, validated directly from the AST (including dynamic `planner` steps, which emit `planner.rejected` on malformed JSON or validation errors), canonicalized (sorted object keys, normalized `-0.0` and whole safe floats), and persisted atomically inside an immediate SQLite transaction across `workflow_defs`, `workflow_def_revisions`, inline triggers, and `audit_log` so `blake3(def_json) == def_hash` always holds.
+- **Compact agent projection**: Pass `?view=summary` to `GET /workflows/{name}` (or `--view=summary` to `dagblood workflow inspect`) for a minimal `{name, version, def_hash, step_count, steps}` graph without `workspace.initial_files`, `output_schema`, `metadata`, or `middleware`.
+- **NDJSON / JSONL list export**: `GET /runs/{id}/events` (`?type=&step=&after_seq=&limit=`), `GET /runs/{id}/logs` (`?after_id=&limit=`), and `GET /dlq` accept `?format=json|ndjson|jsonl` (case-insensitive; explicit `?format=json` overrides `Accept: application/x-ndjson`) and CLI `--format=ndjson` (`run events`, `run logs`, `dlq list`). Events and logs are buffered per page with `limit` defaulting to `1000` (max `5000`).
+
 ---
 
 ## Environment Variables

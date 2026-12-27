@@ -615,12 +615,22 @@ test "cli run_remote exercises core commands against live loopback server" {
             assert c_reg == 0 && out_reg.contains("cli-remote-wf")
             let (c_wfl, out_wfl) = cli_exec(["workflow", "list"], base_url)?
             assert c_wfl == 0 && out_wfl.contains("cli-remote-wf@1.0")
+            let p_view = dagblood_cli.cli.positional_args(["workflow", "inspect", "--view", "summary", "cli-remote-wf"])
+            assert p_view.len() == 3 && p_view[2] == "cli-remote-wf"
+            let (c_wfs, out_wfs) = cli_exec(["workflow", "inspect", "cli-remote-wf", "--view=summary"], base_url)?
+            assert c_wfs == 0 && parse_json_or_null(out_wfs).i64_or("step_count", 0) == 1
 
-            // run start / status / pause / resume / cancel / missing 404 exit
+            // run start / status / events --format=ndjson / pause / resume / cancel / missing 404 exit
             let (c_rs, out_rs) = cli_exec(["run", "start", "cli-remote-wf", "{\"k\":\"v\"}", "--json"], base_url)?
             assert c_rs == 0
             let run_id = parse_json_or_null(out_rs).str_or("id", "")
             assert !run_id.is_empty()
+            let (c_ev, out_ev) = cli_exec(["run", "events", run_id.clone(), "--format=NDJSON", "--limit=1"], base_url)?
+            assert c_ev == 0 && !out_ev.trim().is_empty()
+            let ev_lns = out_ev.trim().split("\n")
+            assert ev_lns.len() == 1 && (try dagblood.json.parse_strict(ev_lns[0])).is_ok()
+            let (c_lg, _) = cli_exec(["run", "logs", run_id.clone(), "--format=ndjson", "--after-id=0", "--limit=10"], base_url)?
+            assert c_lg == 0
             let (c_get, out_get) = cli_exec(["run", "status", run_id.clone(), "--json"], base_url)?
             let got_id = match dagblood.json.dotpath_get(out_get, "run.id") {
                 .Some(.Str(s)) => s.clone()

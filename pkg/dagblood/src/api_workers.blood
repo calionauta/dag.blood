@@ -50,6 +50,23 @@ pub fn handle_v1_worker_register(
     json_resp(200, "{\"worker_id\":${dagblood.json.quote(wid)},\"status\":\"online\",\"protocol_version\":${dagblood.json.quote(pv)}}")
 }
 
+priv fn strict_str_list(obj: dagblood.json.JsonVal, key: str) -> Result<Vec<str>, dagblood.errors.EngineError> {
+    let out: Vec<str> = []
+    match obj.get(key) {
+        .None | .Some(.Null) => .Ok(move out)
+        .Some(.Arr(items)) => {
+            for item in items {
+                match item {
+                    .Str(s) => out.push(s.clone())
+                    _ => return .Err(dagblood.errors.EngineError.bad_request("field '$key' elements must be strings")),
+                }
+            }
+            .Ok(move out)
+        }
+        .Some(_) => .Err(dagblood.errors.EngineError.bad_request("field '$key' must be an array of strings")),
+    }
+}
+
 /// `POST /v1/tasks/poll`.
 pub fn handle_v1_poll(
     body: str,
@@ -64,8 +81,14 @@ pub fn handle_v1_poll(
         .Err(r) => return r
     }
     let wid = parsed.str_or("worker_id", "http-worker")
-    let tasks = dagblood.json.parse_str_array(json_field_raw(parsed, "tasks", "[]"))
-    let groups = dagblood.json.parse_str_array(json_field_raw(parsed, "groups", "[]"))
+    let tasks = match strict_str_list(parsed, "tasks") {
+        .Ok(xs) => xs
+        .Err(e) => return err_resp(e),
+    }
+    let groups = match strict_str_list(parsed, "groups") {
+        .Ok(xs) => xs
+        .Err(e) => return err_resp(e),
+    }
     let lease_ms = parsed.i64_or("lease_ms", 30_000)
     let (pv, grants_json_opt) = match parse_worker_reg_meta(parsed) {
         .Ok(v) => v
