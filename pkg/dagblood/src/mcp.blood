@@ -687,7 +687,7 @@ pub fn handle_jsonrpc_request(
     }
     match method {
         "initialize" => {
-            (200, jsonrpc_ok(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"dagblood\",\"version\":\"0.4.0\"}}"))
+            (200, jsonrpc_ok(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"dagblood\",\"version\":\"0.4.1\"}}"))
         }
         "notifications/initialized" => (200, jsonrpc_ok(id_raw, "{}"))
         "tools/list" => {
