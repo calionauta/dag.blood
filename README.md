@@ -26,13 +26,13 @@ Instead of embedding a NATS server with 9 JetStream streams and 9 KV buckets, **
 
 ## Features Implemented
 
-- **All 10 step types**: `normal`, `agent`, `agent_loop` (with durable checkpointing, `max_iterations`, `max_duration`, `loop_delay`, and `ContinueWait` input/time parking), `sub_workflow`, `map` (fan-out/fan-in), `sleep` (`duration`, `until_input_path`, `cron` + timezone), `wait_for_event`, `approval` (256-bit single-use CAS token), `planner` (runtime step materialization), and `respond` (synchronous durable HTTP endpoints).
-- **All 15 DAG validation rules**: enforced via `dagblood.dag.validate`, including acyclicity via `graph.DiGraph.toposort()`, task/worker-group charsets, `skip_if`, retry bounds, `on_failure`/`compensate` rules, and typed step configs.
-- **Durability & Semantics**: ADR-025 `dispatch_nonce` fencing with Protocol v2 claim-epoch rotation, `fixed`/`linear`/`exponential` retry backoff, `skip_if` dotpath conditions, `output_schema` JSON Schema validation, `on_failure` handlers, Saga `compensate` in reverse topological order, `cancel_on` signals, `concurrency.max_runs`/`max_steps`, `max_task_concurrency`, `singleton` leases, global & keyed rate limits, and deny-by-default `ControlPlane` capability grants.
-- **All 5 trigger kinds**: `cron` (via `pkg/schedule` + timezone offsets), `webhook` (`POST /hooks/{path}`), `subject` (NATS `*`/`>` wildcards at `POST /events/{subject}`), `http` (synchronous `/api/{path}` with `Idempotency-Key`), and `run_terminal` (with `MAX_TRIGGER_DEPTH = 10` cycle guard).
-- **Operator Web Console (`/console/`)**: Realtime **Datastar v1.0.5** hypermedia dashboard (bundle embedded directly in the native binary, zero CDN, CSP-safe `data-nonce` mode without `'unsafe-eval'`) powered by [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) (`v0.2.0`, zero-dependency ADR-conformant Datastar v1 SDK with thin HTTP adapter in `src/datastar.blood`). Includes zero-reload partial navigation (`popstate`-aware), synchronous `<title>` SSE patching, KPI sparklines, cubic-Bézier Throughput Spline/Area chart with interactive crosshair/tooltip, Run Status Donut, Latency & Step-Type bars, interactive topological SVG DAG Explorer (with `on_failure`/`compensate` bottom routing and node inspector), 4-tab Trigger & Schedule Studio, 250ms countdown bars, 1-click Approval/Reject and Task Queue Complete/Fail controls (inline Output JSON), plus Workflows, Triggers, Workers, Runs, Dead Letters, Logs, Metrics, Audit, Concurrency/Leases, Storage, and Config — with `loopback`, `basic`, `forward`, disabled-503, and read-only modes.
-- **Observability**: Prometheus metrics (`/metrics` via `pkg/metrics`), OpenAPI 3.1 (`/openapi.json` + `/docs`), SSE stream (`/events/stream`), `/health*`, `/ready`.
-- **Worker SDK**: `dagblood.worker.TaskHandler` service, `poll_once`, `drain_all`, plus HTTP bridge (`/v1/tasks/poll`, `/v1/tasks/{id}/resolve`, `/v1/tasks/{id}/heartbeat`, `/v1/tasks/{id}/logs`, `/v1/workers/register`, `/v1/tokens`).
+- **All 11 step types**: `normal`, `agent`, `agent_loop` (with durable checkpointing, `max_iterations`, `max_duration`, `loop_delay`, and `ContinueWait` input/time parking), `sub_workflow`, `map` (fan-out/fan-in), `sleep` (`duration`, `until_input_path`, `cron` + timezone), `wait_for_event`, `approval` (256-bit single-use CAS token), `planner` (runtime step materialization), `respond` (synchronous durable HTTP endpoints), and `state_graph` (checkpointed SQLite-only cyclic graph step).
+- **All 15 DAG validation rules**: enforced via `dagblood.dag.validate`, including acyclicity via `graph.DiGraph.toposort()`, task/worker-group charsets, `skip_if`, retry bounds, `on_failure`/`compensate` rules, `state_graph` reachability, and typed step configs; plus a complete fluent `WorkflowBuilder` DSL and canonical sorted-key BLAKE3 `def_hash`.
+- **Durability & Semantics**: SQLite WAL mode with `busy_timeout=5000`, `sql.Db.begin(.Immediate)` / savepoint-safe transactions, 10 hot-path indexes, generation-cached `RedactionIndex`, ADR-025 `dispatch_nonce` fencing with Protocol v2 claim-epoch rotation, `fixed`/`linear`/`exponential` retry backoff, `skip_if` dotpath conditions, `output_schema` JSON Schema validation, `on_failure` handlers, Saga `compensate` in reverse topological order, `cancel_on` signals, `concurrency.max_runs`/`max_steps`, `max_task_concurrency`, `singleton` leases, global & keyed rate limits, and deny-by-default `ControlPlane` capability grants.
+- **All 6 trigger kinds**: `cron` (via `pkg/schedule` + timezone offsets), `webhook` (`POST /hooks/{path}`), `subject` (NATS `*`/`>` wildcards at `POST /events/{subject}`), `http` (synchronous `/api/{path}` with `Idempotency-Key`), `run_terminal` (with `MAX_TRIGGER_DEPTH = 10` cycle guard), and reactive `event` (wildcard matching on `budget.*`, `quota.exceeded`, `policy.deny`, `run.$status` with recursion guard).
+- **Mission Control Operator Console (`/console/`)**: Realtime **Datastar v1.0.5** hypermedia dashboard (bundle embedded directly in the native binary, zero CDN, per-response `Content-Security-Policy` header with matching nonce and zero `'unsafe-eval'`) powered by [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood). Includes 4-group 18-link compact sidebar (collapsible mobile drawer), `⌘K` Command Palette, zero-reload partial navigation (`popstate`-aware), synchronous `<title>` SSE patching, KPI sparklines (honest `—` / `NO TERMINAL` when zero terminal runs exist), cubic-Bézier Throughput Spline/Area chart, Run Status Donut, Latency & Step-Type bars, interactive topological SVG DAG Explorer, slide-over Trigger & Schedule Studio, Run Detail Debugger with 5 live-counted tabs (`Stream`, `Effects`, `Futures`, `Workspace`, `Governance`), live polling stream tail, inline `Send Signal` on pending signal futures, guided Authority Grant Builder + dry-run Policy Simulator, Secrets copy/rotate, Tools/Catalog row-level `Invoke`, Policies Middleware Chain Builder, Workers chips, Usage jumps, Dead Letters, Logs, Metrics, Audit, Concurrency/Leases, Storage, and Config — with `loopback`, `basic`, `forward`, disabled-503, and read-only modes.
+- **Observability & API**: Prometheus metrics (`/metrics` via `pkg/metrics`), OpenAPI 3.1 (`/openapi.json` + `/docs`), SSE stream (`/events/stream`), `/health*`, `/ready`, unified `/v1/workflows` & `/v1/runs` aliases, and `ETag`/`If-None-Match` (`304 Not Modified`) on workspace, artifacts, and catalog endpoints.
+- **Typed Worker SDK v2**: `dagblood.worker.TaskHandler` service, `TaskContext.{heartbeat,record_effect,append_stream,report_usage}`, `poll_once_checked`, `poll_once`, `drain_all`, default `protocol_version = "v2"`, plus HTTP bridge (`GET /v1/workers`, `/v1/tasks/poll`, `/v1/tasks/{id}/resolve`, `/v1/tasks/{id}/heartbeat`, `/v1/tasks/{id}/logs`, `/v1/workers/register`, `/v1/tokens`) with constant-time bearer token verification.
 - **Typed Cyclic StateGraph (`pkg/stategraph`)**: standalone, embeddable Blood package (`deps: [bsqlite]`, zero HTTP/console/DAG dependencies) with a `shareable service Store` + `SqliteStore` (WAL mode, works inside `hyper-blood` multi-worker apps). Supports explicit cycles with `max_steps` guard, compile-time reachability/dead-end validation, deterministic `step_key` idempotency, native **human-in-the-loop `.Pause` / `resume`** with 256-bit single-use transactional CAS `pause_token`, crash recovery (`continue_run`), **time-travel** (`history`, `snapshot_at`), and **non-destructive state fork** (`fork_from` with `parent_run_id` / `parent_revision` lineage).
 
 ### Embed only `stategraph` in another Blood service
@@ -73,7 +73,20 @@ Open `http://127.0.0.1:8080/console/` for the Operator Console, or use the CLI:
 ./dagblood trigger test "0 * * * *" --tz=America/Sao_Paulo --count=3
 ./dagblood dlq list
 ./dagblood dlq replay 1
+./dagblood doctor
+./dagblood run fork <run_id> <revision> --json
+./dagblood authority list
+./dagblood authority simulate <actor> <resource_type> <operation> <target>
+./dagblood secret list
+./dagblood policy list
+./dagblood usage --json
+./dagblood catalog --json
+./dagblood workers
+./dagblood storage stats
+./dagblood storage prune --keep-events=500
 ```
+
+CLI commands exit with real non-zero exit codes on errors, support `--json` for raw JSON output (compact tables by default), honor `DAGBLOOD_SERVER` env precedence, and validate `--addr` / `DAGBLOOD_HTTP_ADDR` fail-fast (port `1..=65535`).
 
 ## Environment Variables
 
@@ -102,7 +115,9 @@ Every task claim and expired-lease reclaim increments the persisted `claim_epoch
 
 All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce` (heartbeat also carries `queue_id` + `worker_id` ownership; logs include `line`). Missing, empty, malformed, or stale fence values return `409` with zero side effects (no step transition, log row, event, usage, or effect); unfenced `v1` logs are rejected with `409`. Existing `v1` workers keep working as long as every write carries the fence.
 
-`store_schema.migrate()` is idempotent and guarded (`PRAGMA table_info` / table checks), adding new columns/tables to existing databases without dropping rows while propagating unrelated SQL errors. `/console/workers` shows each worker's protocol version, declared grants, and claim/fence state without nonce or token values; console telemetry JSON/SSE strips `dispatch_nonce` and `approval_token`.
+`store_schema.migrate()` is idempotent and guarded (`PRAGMA table_info` / table checks), adding new columns/tables and 10 hot-path indexes to existing databases without dropping rows while propagating unrelated SQL errors. Worker routes remain open when zero active `worker_tokens` exist and enforce constant-time `Authorization: Bearer <token>` checks (`401`) once active tokens exist. `GET /v1/workers` returns registered workers, and `/console/workers` shows each worker's protocol version, declared grants, and claim/fence state without nonce or token values; console telemetry JSON/SSE strips `dispatch_nonce` and `approval_token`. Unified API aliases `GET /v1/workflows`, `POST /v1/workflows`, `GET /v1/runs`, and `POST /v1/runs` mirror `/workflows` and `/runs`.
+
+Typed Worker SDK v2 (`src/worker.blood`) defaults `WorkerConfig.protocol_version` to `"v2"`, adds `TaskContext.{heartbeat,record_effect,append_stream,report_usage}`, and exposes `poll_once_checked -> Result<bool, EngineError>` while keeping `poll_once` and `drain_all` backward-compatible.
 
 ## Authority Kernel
 
@@ -117,12 +132,14 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
   - Legacy capability aliases (`control-plane`) remain deny-by-default and are granted only when explicitly declared in the step's `required_capabilities` (no card required).
   - Approval resolution routes through the same kernel, allowing zero-card authenticated operator actors while recording `policy.allow` / `policy.deny` in `events`.
 - **Unified Audit Trail**: Every authorization decision is recorded as a typed `policy.allow` or `policy.deny` row in the unified `events` table (no separate decision/audit table); `audit_log` remains human-operator-only.
-- **API & Console**:
+- **API, CLI & Console**:
   - `GET /v1/authority/cards` — list cards and revocation status
   - `POST /v1/authority/cards` — issue a root or narrowed derived card
   - `POST /v1/authority/cards/{id}/revoke` — cascade-revoke a card and descendants
   - `GET /v1/authority/decisions` — list `policy.allow` / `policy.deny` events
-  - `/console/authority` — operator view for issuing/deriving/revoking cards and inspecting revocations and recent policy decisions (honours `loopback`, `basic`, `forward`, `disabled-503`, and `readonly` modes).
+  - `POST /v1/authority/simulate` — zero-side-effect dry-run policy simulator returning `allowed`, `reason`, `matched_card_id`, `blocking_layer`, and `suggested_grant`
+  - `dagblood authority list|grant|revoke|simulate` — CLI counterparts
+  - `/console/authority` — operator view with guided Grant Builder, dry-run Policy Simulator, card revocation, and cross-linked recent `policy.deny` decisions (honours `loopback`, `basic`, `forward`, `disabled-503`, and `readonly` modes).
 
 ## Opaque Secrets
 
@@ -130,15 +147,16 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
 
 - **Handle format**: `secret://<name>@<revision>` (secret name charset `[a-zA-Z0-9._/-]` without leading/trailing `/`, `//`, or `..`; monotonic integer `revision >= 1`). Parsed and validated fail-fast via `parse_secret_ref`.
 - **At-rest storage**: Secret values are stored at rest exclusively in the `0600` SQLite database file (`ensure_db_file_mode` tightens the DB and `-wal`/`-shm`/`-journal` sidecars). There is **no** application-layer encryption, no extra crypto dependency, and no `DAGBLOOD_SECRET_KEY` obfuscation.
-- **Redaction everywhere**: Known secret values (raw, JSON-escaped, and HTML-escaped, sorted longest-first) are replaced with `[REDACTED]` at persistence boundaries (`events`, `task_logs`, `audit_log`, `step_states.checkpoint_data`, run input/output/error paths) and on all non-reveal HTTP, SSE, telemetry, and console HTML outputs.
+- **Redaction everywhere**: Known secret values (raw, JSON-escaped, and HTML-escaped, sorted longest-first) are cached per generation via `RedactionIndex` (bumped automatically on create/rotate) and replaced with `[REDACTED]` at persistence boundaries (`events`, `task_logs`, `audit_log`, `step_states.checkpoint_data`, run input/output/error paths) and on all non-reveal HTTP, SSE, telemetry, and console HTML outputs.
 - **Gated revision-pinned reveal**: The sole allowed plaintext egress is `POST /v1/secrets/{name}/reveal`, authorized strictly through `dagblood.authority` (`resource_type: "secret"`, `operation: "reveal"`, `target: name`). Zero cards or non-reveal grants return `403` with zero plaintext; missing or invalid `revision` returns `400`; missing secret/revision (when authorized) returns `404`. Authorized reveals emit a `secret.revealed` event into the unified `events` table carrying only handle and revision metadata (never plaintext) and return deterministic values by pinned revision.
-- **API & Console**:
+- **API, CLI & Console**:
   - `GET /v1/secrets` — list secret metadata and latest handle (no plaintext)
   - `GET /v1/secrets/{name}` — secret metadata and immutable revisions list (no plaintext)
   - `POST /v1/secrets` — create a secret with immutable revision 1
   - `POST /v1/secrets/{name}/revisions` — append a new immutable revision
   - `POST /v1/secrets/{name}/reveal` — reveal a pinned revision (requires explicit `secret:reveal` authority card)
-  - `/console/secrets` — operator view showing handles, immutable revisions, labelled create/new-revision forms, and recent `secret.revealed` audit events with zero plaintext (honours `loopback`, `basic`, `forward`, `disabled-503`, and `readonly` modes).
+  - `dagblood secret list|create|rotate` — CLI counterparts
+  - `/console/secrets` — operator view showing handles, immutable revisions, `Copy Handle`/`Copy cURL`/`Rotate (+rev)` controls, and recent `secret.revealed` audit events with zero plaintext (honours `loopback`, `basic`, `forward`, `disabled-503`, and `readonly` modes).
 
 ## Tool Registry
 
@@ -178,11 +196,12 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
   - `budget` — checks cumulative usage against `max_tokens`, `max_cost`, `max_bytes`, and `max_calls` through the shared `usage_ledger` metering core (`src/metering.blood`, `429 budget_exceeded`).
 - **Secret scopes**: Declared `secret_scopes` are validated for strict charset hygiene (no `..`) and enforced through `dagblood.authority.enforce` (`resource_type: "secret"`, default `operation: "read"` or `"reveal"` when configured).
 - **Deterministic replay**: Decisions keyed by `(run_id, step_id, iteration, seq, stage, middleware)` are stored in `policy_replay_decisions` (when `run_id != ""`). Replaying the exact key consumes the recorded outcome (`allow`, `approved`, `rejected`, `deny`, `pending`) without re-consuming approval CAS tokens or inserting new `rate_limit_hits` rows.
-- **REST API & Console**:
+- **REST API, CLI & Console**:
   - `GET /v1/policies` — active env middleware chain, workflow/tool policy declarations, and pending policy approvals (`approval_token` scrubbed)
   - `GET /v1/policies/decisions` — recent policy middleware decision events from the unified `events` log
-  - `POST /v1/policies/approvals/{id}/resolve` — body `{"approved": true|false, "actor": "...", "reason": "..."}` (single-use server-side CAS; duplicate resolve returns `409`; updates replay decision and writes `audit_log` + typed events)
-  - `/console/policies` — operator view showing execution order, env/workflow/tool declarations, pending approvals with labelled Approve/Reject controls (zero token exposure), and recent decisions (honours `loopback`, `basic`, `forward`, `disabled-503`, and `readonly` modes).
+  - `POST /v1/policies/approvals/{id}/resolve` — body `{"approved": true|false, "actor": "...", "reason": "..."}` (single-use server-side CAS; duplicate resolve returns `409`; updates replay decision, advances unblocked steps, and writes `audit_log` + typed events)
+  - `dagblood policy list|decisions|approve` — CLI counterparts
+  - `/console/policies` — operator view with interactive Middleware Chain Builder, env/workflow/tool declarations, pending approvals with labelled Approve/Reject controls (zero token exposure), and recent decisions (honours `loopback`, `basic`, `forward`, `disabled-503`, and `readonly` modes).
 
 ## Effect Journal (`src/effects.blood`)
 
@@ -243,12 +262,13 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
   - Before deleting any row, preserves a `kind = 'terminal'` snapshot in `run_snapshots` capturing run output and step states.
   - Keeps only the last `N` `events` (by `seq DESC`) and last `N` `task_logs` (by `id DESC`) per terminal run. When events are pruned, advances `runs.retained_min_seq` via `dagblood.streams.set_run_retained_watermark` so stale stream cursors expire with `410 stream_cursor_expired`.
   - **Never deletes `audit_log` or `step_states`.**
-- **REST API & Console**:
+- **REST API, CLI & Console**:
   - `GET /runs/{id}/snapshots` — list snapshots and multipart blob metadata for a run (`404` if run missing; redacted)
   - `GET /v1/storage/blobs` — list content-addressed blob metadata plus `blob_count`, `total_bytes`, `data_dir`, `retention_keep_events`, and `retention_pruned_events_total`
-  - `POST /v1/storage/prune` — operator-authenticated manual prune (`dagblood.console.check_auth`; `readonly` -> `403`, unauth -> `401`/`503`), optional `{"keep_events": N}` body (`400` if negative/invalid), records operator `audit_log`
-  - `/console/storage` — preserves the SQLite table row-count overview (adding `blobs`, `run_snapshots`, `snapshot_blob_refs`) and adds blob/retention KPIs, a recent blobs table, and a labelled manual prune form (disabled in `readonly` mode).
-- **Honest limits**: Blob storage is local POSIX filesystem (`0600`) without automatic orphan garbage collection or cross-node object-store replication.
+  - `POST /v1/storage/prune` — operator-authenticated manual prune (`dagblood.console.check_auth`; `readonly` -> `403`, unauth -> `401`/`503`), optional `{"keep_events": N, "min_blob_age_ms": M}` body (`400` if negative/invalid), runs refcount-aware orphan blob GC returning `pruned_blobs`, and records operator `audit_log`
+  - `dagblood storage stats|prune` — CLI counterparts
+  - `/console/storage` — preserves the SQLite table row-count overview (via `store.all_table_names()`, 40 tables) and adds blob/retention KPIs, a recent blobs table, and a labelled manual prune form (disabled in `readonly` mode).
+- **Honest limits**: Blob storage is local POSIX filesystem (`0600`) with operator-triggered refcount-aware GC via `POST /v1/storage/prune` (no automatic background GC timer or cross-node object-store replication).
 
 
 ## Per-Run Workspace & Artifacts (`src/workspace.blood`)
@@ -274,20 +294,20 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
   - `PUT /v1/tasks/{id}/workspace/*path` — v2-only (`400`) + shared claim-fence verification (`409`, zero side effects). Accepts either JSON body (`{protocol_version, claim_epoch, dispatch_nonce, content, content_base64?}`) or fence headers (`X-Dagblood-Protocol-Version`, `X-Dagblood-Claim-Epoch`, `X-Dagblood-Dispatch-Nonce`) with raw body bytes.
   - `GET /v1/tasks/{id}/workspace/*path` — v2-only (`400`) + shared claim-fence verification (`409`) via headers or query params.
   - `GET /runs/{id}/workspace` — list committed workspace files and quota/usage summary (`404` if run missing).
-  - `GET /runs/{id}/workspace/*path` — download a committed workspace file (`403` escape, `404` missing; UTF-8 text responses are redacted).
-  - `GET /runs/{id}/artifacts/*path` — bounded artifact wait on the producing step (`?step_id=` optional): `200` committed bytes when completed/static, `409 artifact_producer_failed` when failed/cancelled/timed_out/skipped, `504 artifact_wait_timeout` when `DAGBLOOD_ARTIFACT_WAIT_MS` expires, `404` missing. **Never serves partial/uncommitted bytes.**
+  - `GET /runs/{id}/workspace/*path` — download a committed workspace file with `ETag` / `If-None-Match` (`304 Not Modified`) fast-path (`403` escape, `404` missing; UTF-8 text responses are redacted).
+  - `GET /runs/{id}/artifacts/*path` — bounded artifact wait on the producing step (`?step_id=` optional) with `ETag` / `If-None-Match` (`304 Not Modified`): `200` committed bytes when completed/static, `409 artifact_producer_failed` when failed/cancelled/timed_out/skipped, `504 artifact_wait_timeout` when `DAGBLOOD_ARTIFACT_WAIT_MS` expires, `404` missing. **Never serves partial/uncommitted bytes.**
 - **Console**: `/console/runs/{id}` renders a **Workspace / Artifacts** section with quota usage (`used / quota`), file count, committed files table in `.tbl-scroll` with File/Artifact download links, and empty state. `/console/storage` includes `workspace_files`.
 
 
 ## Run Governance (`src/governance.blood`, `src/sg_bridge.blood`)
 
-`dagblood.governance` builds four operator-authenticated governance primitives on top of `pkg/stategraph` (`stategraph.revert_run_raw`, `stategraph.inspect_lineage`, `stategraph.validate_boundary`, `stategraph.trace_revision_chain`) bridged to dag.blood's unified SQLite database through `dagblood.sg_bridge`:
+`dagblood.governance` builds five operator-authenticated governance primitives on top of `pkg/stategraph` (`stategraph.revert_run_raw`, `stategraph.inspect_lineage`, `stategraph.validate_boundary`, `stategraph.trace_revision_chain`) bridged to dag.blood's unified SQLite database through `dagblood.sg_bridge`:
 
 - **Boundary Migration (`POST /runs/{id}/migrate`, CLI `dagblood run migrate <id> <def_hash>`)**:
   - Migrates a non-terminal run (`409` if terminal, `404` if run or revision missing) to a pinned `workflow_def_revisions.def_hash`.
-  - Enforces a clean step boundary: refuses with `409 migration_mid_step_refused` if any step is `running`/`claimed` or any task in `task_queue` is `claimed` (old `def_hash` untouched, no queued migration).
-  - Validates state/schema compatibility against the target `WorkflowDef` (persisted step existence, step kind match, target `input_schema` and completed step `output_schema`); refuses with `409 migration_incompatible_state` if incompatible.
-  - Updates `runs.def_hash`, records a StateGraph checkpoint in `sg_runs`/`sg_checkpoints`, emits `"run.migrated"`, and writes `"governance.migrate"` to `audit_log`.
+  - Enforces a clean step boundary: refuses with `409 migration_mid_step_refused` if any step is `running`/`claimed`/`waiting`/`retrying` or any task in `task_queue` is `claimed` (old `def_hash` untouched, no queued migration).
+  - Validates same-workflow `def_hash` (`409 migration_workflow_mismatch`) and state/schema compatibility against the target `WorkflowDef` (persisted step existence, step kind match, target `input_schema` and completed step `output_schema`); refuses with `409 migration_incompatible_state` if incompatible.
+  - Updates `runs.def_hash`, inserts newly added steps as `pending`, tightens stricter target quotas, records a StateGraph checkpoint in `sg_runs`/`sg_checkpoints`, emits `"run.migrated"`, and writes `"governance.migrate"` to `audit_log`.
 - **Persistent Pause / Resume (`POST /runs/{id}/pause`, `POST /runs/{id}/resume`, CLI `dagblood run pause <id>` / `dagblood run resume <id>`)**:
   - Persists `runs.paused = 1` / `runs.paused_at_ms` in SQLite.
   - While paused, `engine.advance_run` skips dispatching new steps, `engine.redispatch_agent_loop` defers loop re-dispatch, and `engine.tick_once` skips firing timers belonging to paused runs (leaving timers `fired = 0`).
@@ -296,15 +316,18 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
 - **Non-Destructive Revert (`POST /runs/{id}/revert`, CLI `dagblood run revert <id> <revision>`)**:
   - Calls `stategraph.revert_run_raw` through `dagblood.sg_bridge` to append a **new head revision** on the same run referencing the target revision's captured state (`{def_hash, output_json, step_states}`), preserving **all** prior `sg_checkpoints` revisions and `events` history untouched.
   - Refuses with `409 revert_mid_step_refused` if a step is currently `running` or `claimed`.
-  - Applies the reverted snapshot back onto `runs` and `step_states`, emits `"run.reverted"`, and records `"governance.revert"` in `audit_log`.
+  - Applies the reverted snapshot back onto `runs` and `step_states`, restores workspace snapshot (`revert_run_with_workspace`), emits `"run.reverted"`, and records `"governance.revert"` in `audit_log`.
+- **Time-Travel Fork (`POST /runs/{id}/fork`, CLI `dagblood run fork <id> <revision>`)**:
+  - Creates a new child run from any historical revision with `parent_run_id` / `parent_seq` lineage, optional same-workflow `target_def_hash` / `input_override_json`, copied `step_effects` for completed steps, and zero-copy shared `workspace_files` rows (`fork_run_with_workspace`).
+  - Emits `"run.forked"` and records `"governance.fork"` in `audit_log` (returns `201`).
 - **Fenced Env-Gated Simulate-Crash (`POST /runs/{id}/simulate-crash`, CLI `dagblood simulate-crash <id> <epoch> <nonce>`)**:
   - **Dev/test only — disabled by default.** Set `DAGBLOOD_ALLOW_SIMULATE_CRASH=true` explicitly in development or test environments only (never enable in production). Invalid non-boolean values fail fast before listen in `main.blood`.
   - When disabled (`false`/unset), immediately returns `403 simulate_crash_disabled` with zero side effects.
   - When enabled, requires explicit current `claim_epoch > 0` and non-empty `dispatch_nonce`, validated via `store.verify_claim_fence` (missing/malformed/stale -> `409`, zero side effects).
   - On valid match, reclaims the active claimed task lease back to `pending`, rotates `claim_epoch` + `dispatch_nonce` on `task_queue` and `step_states` (invalidating the old worker's fence), emits `"run.crash_simulated"`, and records `"governance.simulate_crash"` in `audit_log`. Raw `dispatch_nonce` values are **never** echoed in responses, events, audit rows, or console HTML.
 - **Console (`/console/runs/{id}`) & Auth**:
-  - All 5 REST endpoints require `check_operator_write_auth` (`readonly` -> `403`, unauth -> `401`/`503`).
-  - `/console/runs/{id}` renders a **Governance** section showing paused state badge, current `def_hash`, revision lineage table (`.tbl-scroll`), labelled Migrate / Pause-Resume / Revert forms (disabled in `readonly` mode), and the env-gated Simulate Crash form (hidden/disabled unless `allow_simulate_crash` is `true`, and never prefills `dispatch_nonce` from DB).
+  - All 6 REST endpoints require operator write auth (`readonly` -> `403`, unauth -> `401`/`503`).
+  - `/console/runs/{id}` renders a **Governance** tab showing paused state badge, current `def_hash`, revision lineage table (`.tbl-scroll`) with row-level `Revert`/`Fork` buttons, Migrate revision `<select>` + `<datalist>`, Pause/Resume controls (disabled in `readonly` mode), and the env-gated Simulate Crash form tucked inside a collapsed danger-zone `<details>` (hidden/disabled unless `allow_simulate_crash` is `true`, and never prefills `dispatch_nonce` from DB).
 
 ## Metering & Quotas (`src/metering.blood`)
 
@@ -323,10 +346,11 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
   - `budget_warn_at`: emits `"budget.warn"` into unified `events` **exactly once** per `(run_id, step_id)`.
   - `budget_force_at`: emits `"budget.force_stop"`, force-stops the step and run (`failed`), cancels pending/claimed tasks and timers, refuses further dispatch, and returns `429 budget_force_stopped`.
   - Exceeding any positive effective run quota emits `"quota.exceeded"`, stops the run, and returns `429 quota_exceeded`.
-- **REST API & Console**:
+- **REST API, CLI & Console**:
   - `POST /v1/tasks/{id}/usage` — Protocol `v2`-only (`400` on absent/`v1`) and guarded by `store.verify_claim_fence` (`409` on stale/missing/malformed fence with zero `usage_ledger` or `events` writes). Returns `200` with attributed totals, effective quotas, and budget status, or `429` on `budget_force_stopped` / `quota_exceeded`.
   - `GET /usage` — optional `?run_id=`, `?workflow=`, `?step_id=` filters returning `totals` (incl. `iterations` and `fuel`), `by_workflow`, `by_run`, `by_step`, `by_iteration`, and recent `budget_warnings`.
-  - `/console/usage` — sidebar link after `Policies`, KPI cards (`Tokens`, `Cost`, `Bytes`, `Calls`, `Fuel`, `Budget Warnings`), `.tbl-scroll` attributed breakdown tables, and recent budget/quota events (honours `loopback`, `basic`, `forward`, `disabled-503`, and `readonly` modes; CSP nonce and `datastar.lint` clean; zero secrets exposed).
+  - `dagblood usage` — CLI counterpart (`--run-id`, `--workflow`, `--step-id`, `--json`).
+  - `/console/usage` — sidebar link after `Policies`, KPI cards (`Tokens`, `Cost`, `Bytes`, `Calls`, `Fuel`, `Budget Warnings`), section jump pills, `.tbl-scroll` attributed breakdown tables, empty-state `dagblood usage --json` CTA, and recent budget/quota events (honours `loopback`, `basic`, `forward`, `disabled-503`, and `readonly` modes; CSP nonce and `datastar.lint` clean; zero secrets exposed).
 
 ## Discovery Catalog & MCP Adapters (`src/catalog.blood`, `src/mcp.blood`)
 
@@ -341,14 +365,15 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
   - Projects declared MCP server tools into immutable `tools_revisions` (`<server>.<tool>`, `transport_kind = "mcp"`, `commands_json` holding `{"transport":"mcp","server":"...","url":"...","tool_name":"..."}`, `options_json`/`result_schema_json` populated) via `dagblood.tools.register_tool`.
   - Every imported MCP invocation runs strictly through `dagblood.tools.invoke_tool` (`policy.allow` -> `tool.stage.middleware` -> `effect.replayed` lookup -> `secret.revealed` / `tool.stage.secrets` -> transport + `mcp.call` + `effect.recorded` / `tool.stage.effect_journal` -> `tool.stage.metering` -> `tool.invoked`).
 - **Runtime discovery catalog & task context injection**:
-  - `GET /v1/catalog` lists all `tools` (including MCP-imported tools), `workflows` (with `input_schema` and `steps`), and `sub_workflows` (with `input_schema` and `def_hash`).
+  - `GET /v1/catalog` lists all `tools` (including MCP-imported tools), `workflows` (with `input_schema` and `steps`), and `sub_workflows` (with `input_schema` and `def_hash`), returning `ETag: "<catalog_hash>"` with `If-None-Match` (`304 Not Modified`) support.
+  - `dagblood catalog` — CLI counterpart (`--json`).
   - `enqueue_task_step` in `src/engine_advance.blood` injects a compact redacted `catalog` JSON payload into queued tasks, exposed as `TaskContext.catalog_json` (default `"{}"` for v1 worker compatibility) in `src/worker.blood`.
   - `POST /v1/catalog/invoke` accepts `{ "kind": "tool"|"workflow", "name": "...", "version"?: "...", "args"?: {...}, ... }`. Tool calls route strictly through `dagblood.tools.invoke_tool`; workflow calls verify existence (`404`), pass through `dagblood.authority.enforce`, start the run via `engine.start_run`, and drain host tool tasks.
 - **JSON-RPC 2.0 MCP export (`POST /mcp`)**:
   - Thin adapter enforcing operator auth (`console.check_auth`: `loopback`, `basic`, `forward`, or disabled `503`; `readonly` returns `403` on mutating calls) and passing every `tools/call` strictly through `dagblood.authority.enforce` (denied calls emit `policy.deny` and return JSON-RPC error `-32003`).
   - Supports `initialize`, `tools/list`, and `tools/call` for `workflows.list`, `workflows.start`, `runs.list`, `runs.get`, `approvals.resolve`, and registered catalog tools (delegated through `dagblood.tools.invoke_tool`). Emits redacted `"mcp.call"` events into unified `events` and records operator `audit_log` entries on mutating calls.
 - **Console (`/console/catalog`)**:
-  - Flat sidebar link after `Usage`, catalog KPIs (`Tools`, `MCP Tools`, `Workflows`, `Sub-Workflows`), labelled Dynamic Invoke form (`<label for=...>`, `aria-label`, `role="status"` result box; disabled/`403` in `readonly` mode), and `.tbl-scroll` tables for tools, workflows, sub-workflows, and configured env MCP servers (CSP nonce, `focus-visible`, `datastar.lint` clean, zero secrets exposed).
+  - Flat sidebar link after `Usage`, catalog KPIs (`Tools`, `MCP Tools`, `Workflows`, `Sub-Workflows`), labelled Dynamic Invoke form (`<label for=...>`, `aria-label`, `role="status"` result box; disabled/`403` in `readonly` mode), and `.tbl-scroll` tables for tools (with row-level `Invoke` pre-fill and `Copy name@ver`), workflows, sub-workflows, and configured env MCP servers (CSP nonce, `focus-visible`, `datastar.lint` clean, zero secrets exposed).
 
 ## Durable Futures (`src/futures.blood`)
 
@@ -364,7 +389,7 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
   - **Timeout & Cancellation**: existing `wait_timeout` / `step_timeout` timers mark pending `step_futures` rows `timed_out` and emit `future.timed_out`; `cancel_run` marks pending rows `cancelled` and emits `future.cancelled`.
 - **REST API & Console**:
   - `GET /runs/{id}/futures` — returns the run's redacted `step_futures` rows ordered by `(step_id, future_name)` (`404` if run missing).
-  - `/console/runs/{id}` — renders a **Futures** section showing `step_id`, `future_name`, `future_kind`, `wait_mode`, status badge, linked `child_run_id`, and resolved timestamp (`.tbl-scroll`, CSP nonce, `datastar.lint` clean, zero secrets). `step_futures` row counts are also listed in `/console/storage`.
+  - `/console/runs/{id}` — renders a **Futures** tab showing `step_id`, `future_name`, `future_kind`, `wait_mode`, status badge, linked `child_run_id`, resolved timestamp, and 1-click inline **Send Signal** buttons inside pending signal future rows (`.tbl-scroll`, CSP nonce, `datastar.lint` clean, zero secrets). `step_futures` row counts are also listed in `/console/storage`.
 
 ## Prometheus Governance Metrics
 
@@ -387,7 +412,7 @@ All `POST /v1/tasks/{id}/*` writes must carry `claim_epoch` and `dispatch_nonce`
 
 ## Honest Limits
 
-- **Secrets & blobs at rest**: Local SQLite DB, sidecars, blobs, and workspace files use POSIX `0600` permission restriction only — there is **no** application-layer encryption, **no** `DAGBLOOD_SECRET_KEY`, and **no** cross-node object-store replication or automatic orphan blob GC.
+- **Secrets & blobs at rest**: Local SQLite DB, sidecars, blobs, and workspace files use POSIX `0600` permission restriction only — there is **no** application-layer encryption, **no** `DAGBLOOD_SECRET_KEY`, and **no** automatic background GC timer or cross-node object-store replication (orphan blobs are reclaimed via explicit `POST /v1/storage/prune`).
 - **Effect journal remote-write caveat**: The journal prevents duplicate replays *after* an outcome is durably persisted in SQLite. If a process crashes *after* a remote API accepts a write and *before* the response is saved locally, remote endpoints must still enforce peer idempotency keys.
 - **Fuel accounting**: `fuel` counts agent-loop iterations (`step_states.iteration`) plus host model/tool calls (`usage_ledger.calls`), **not** CPU time or VM instructions.
 - **Runtime defaults**: `DAGBLOOD_ARTIFACT_WAIT_MS=5000`, `DAGBLOOD_RETENTION_KEEP_EVENTS=500`, `DAGBLOOD_WORKSPACE_QUOTA_BYTES=67108864` (64 MiB), `DAGBLOOD_DATA_DIR=<dirname(db_path)>/dagblood-data`.
