@@ -133,6 +133,17 @@ priv fn is_unredacted_static_route(route_id: u32) -> bool {
         || route_id == R_CONSOLE_DATASTAR_JS
 }
 
+priv fn is_mutating_core_rest_route(route_id: u32) -> bool {
+    match route_id {
+        R_WF_CREATE | R_V1_WF_CREATE | R_WF_DEL
+        | R_RUN_CREATE | R_V1_RUN_CREATE | R_RUN_BULK | R_RUN_BULK_CANCEL | R_RUN_BULK_RETRY
+        | R_RUN_CANCEL | R_RUN_SIGNAL | R_RUN_INPUT | R_RUN_APPROVAL
+        | R_TRG_CREATE | R_TRG_DEL | R_TRG_ENABLE | R_TRG_DISABLE | R_TRG_FIRE
+        | R_DLQ_REPLAY_RUN | R_DLQ_REPLAY_SEQ | R_DLQ_DISCARD | R_DLQ_UNDO => true
+        _ => false
+    }
+}
+
 priv fn register_core_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/health", R_HEALTH)?
     b.add(.Get, "/health/cluster", R_HEALTH_CLUSTER)?
@@ -303,7 +314,7 @@ priv fn dispatch_console_route(
     p0: str,
     cfg: dagblood.console.ConsoleConfig,
     now: i64,
-) -> http.Response needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
     match req.route_id {
         R_CONSOLE_ROOT => return http.Response.empty(302).with_header("Location", "/console/")
         R_CONSOLE_CSS => return http.Response.text(200, dagblood.console.assets_css())
@@ -348,6 +359,12 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
     let auth_hdr = req.header("Authorization")
     let fwd_user = req.header("X-Forwarded-User")
 
+    if is_mutating_core_rest_route(req.route_id) {
+        if require_operator_auth(cfg, auth_hdr.clone(), fwd_user.clone(), true) is .Err(r) {
+            return r
+        }
+    }
+
     match req.route_id {
         R_HEALTH => json_resp(200, std.json.encode(HealthDto { status: "ok", engine: "sqlite" }))
         R_READY => json_resp(200, std.json.encode(ReadyDto { ready: true }))
@@ -365,13 +382,16 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         R_USAGE => handle_usage_get(query)?
         R_OPENAPI => json_resp(200, dagblood.openapi.spec_json())
         R_DOCS => http.Response.text(200, dagblood.openapi.docs_html()).with_content_type("text/html; charset=utf-8")
-        R_EVENTS_STREAM => {
-            let since_s = req.header("Last-Event-ID") ?? (dagblood.html.query_param(query, "since") ?? "0")
-            let since_seq = try { std.num.parse_i64(since_s)? } catch { _ => 0 }
-            let frame = dagblood.console.build_sse_frame(since_seq, now)?
-            http.Response.text(200, move frame)
-                .with_content_type("text/event-stream; charset=utf-8")
-                .with_header("Cache-Control", "no-cache")
+        R_EVENTS_STREAM => match require_operator_auth(cfg, auth_hdr, fwd_user, false) {
+            .Err(r) => r
+            .Ok(_) => {
+                let since_s = req.header("Last-Event-ID") ?? (dagblood.html.query_param(query, "since") ?? "0")
+                let since_seq = try { std.num.parse_i64(since_s)? } catch { _ => 0 }
+                let frame = dagblood.console.build_sse_frame(since_seq, now)?
+                http.Response.text(200, move frame)
+                    .with_content_type("text/event-stream; charset=utf-8")
+                    .with_header("Cache-Control", "no-cache")
+            }
         }
 
         // Workflows
@@ -383,7 +403,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         // Runs & Governance
         R_RUN_LIST | R_V1_RUN_LIST => handle_run_list(query)?
         R_RUN_CREATE | R_V1_RUN_CREATE => handle_run_create(body, cfg, now)?
-        R_RUN_BULK => handle_run_bulk(body, now)?
+        R_RUN_BULK => handle_run_bulk(body, cfg, now)?
         R_RUN_BULK_CANCEL => handle_run_bulk_cancel(body, now)?
         R_RUN_BULK_RETRY => handle_run_bulk_retry(body, now)?
         R_RUN_GET => handle_run_get(p0)?
@@ -415,7 +435,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         R_TRG_DEL => handle_trigger_delete(p0, now)?
         R_TRG_ENABLE => handle_trigger_set_enabled(p0, true, now)?
         R_TRG_DISABLE => handle_trigger_set_enabled(p0, false, now)?
-        R_TRG_FIRE => handle_trigger_fire(p0, body, now)?
+        R_TRG_FIRE => handle_trigger_fire(p0, body, cfg, now)?
         R_DLQ_LIST => handle_dlq_list(query)?
         R_DLQ_REPLAY_RUN => handle_dlq_replay_run(body, now)?
         R_DLQ_REPLAY_SEQ => handle_dlq_replay_seq(p0, now)?
@@ -463,7 +483,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         R_V1_SECRETS_CREATE => handle_secrets_create(body, auth_hdr, fwd_user, cfg, now)?
         R_V1_SECRET_GET | R_V1_SECRET_GET_ENC => handle_secret_get(p0)?
         R_V1_SECRET_REV_ENC => handle_secret_add_revision(dagblood.secrets.decode_path_segment(p0), body, auth_hdr, fwd_user, cfg, now)?
-        R_V1_SECRET_REVEAL_ENC => handle_secret_reveal(dagblood.secrets.decode_path_segment(p0), body, now)?
+        R_V1_SECRET_REVEAL_ENC => handle_secret_reveal(dagblood.secrets.decode_path_segment(p0), body, auth_hdr, fwd_user, cfg, now)?
         R_V1_SECRET_POST => handle_secret_post(p0, body, auth_hdr, fwd_user, cfg, now)?
         R_V1_TOOLS_LIST => handle_tools_list()?
         R_V1_TOOLS_CREATE => handle_tools_create(body, auth_hdr, fwd_user, cfg, now)?

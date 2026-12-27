@@ -416,13 +416,20 @@ priv fn load_reveal_run_grants(
     let .Some(wf) = wf_opt else {
         return (.None, .None, run.workflow_name.clone())
     }
-    let wf_grants: Option<Vec<str>> = if wf.has_grants { .Some(wf.grants.clone()) } else { .None }
+    let wf_grants = dagblood.engine.effective_workflow_grants_for_run(run, wf)?
     let st_grants: Option<Vec<str>> = if step_id.is_empty() {
         .None
     } else {
-        match wf.find_step(step_id) {
-            .Some(sdef) if sdef.has_grants => .Some(sdef.grants.clone())
-            _ => .None
+        let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_id = $step_id".query_opt<dagblood.store.StepStateRow>()?
+        match st_opt {
+            .Some(st) => match dagblood.engine.step_def_for_run(wf, st) {
+                .Some(sdef) if sdef.has_grants => .Some(sdef.grants.clone())
+                _ => .None
+            }
+            .None => match wf.find_step(step_id) {
+                .Some(sdef) if sdef.has_grants => .Some(sdef.grants.clone())
+                _ => .None
+            }
         }
     }
     (move wf_grants, move st_grants, run.workflow_name.clone())

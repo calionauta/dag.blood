@@ -389,6 +389,7 @@ pub fn resume_run(
     let details = "{\"paused\":false,\"revision\":$rev}"
     dagblood.store.append_event(run_id, "", "run.resumed", 0, 0, details, now_ms)?
     dagblood.store.record_audit(actor, "governance.resume", "run", run_id, details, now_ms)?
+    dagblood.engine.replay_paused_signals_and_inputs(run_id, now_ms)?
     dagblood.engine.advance_run(run_id, now_ms)?
     .Ok(PauseResult {
         run_id: run_id.clone(),
@@ -573,8 +574,11 @@ pub fn revert_run_with_workspace(
         .Ok(r) => r
         .Err(e) => return .Err(e)
     }
-    if dagblood.workspace.restore_latest_workspace_at_or_before(data_dir, run_id, target_revision, now_ms)? is .Err(e) {
-        return .Err(e)
+    let ck_ts_opt = sql"SELECT created_at_ms FROM sg_checkpoints WHERE run_id = $run_id AND revision = $target_revision".scalar_opt<i64>()?
+    if ck_ts_opt is .Some(ck_ts) {
+        if dagblood.workspace.restore_latest_workspace_at_or_before_ts(data_dir, run_id, ck_ts, now_ms, target_revision)? is .Err(e) {
+            return .Err(e)
+        }
     }
     .Ok(res)
 }
@@ -903,7 +907,7 @@ pub fn fork_run(
         let _ = sql"UPDATE runs SET status = ${"completed"}, completed_at_ms = $now_ms WHERE id = $new_run_id".exec()?
     }
 
-    let shared_ws = dagblood.workspace.fork_workspace_files_db(run_id, new_run_id, now_ms)?
+    let shared_ws = dagblood.workspace.fork_workspace_files_at_ts(run_id, new_run_id, ck_ts, now_ms, target_revision)?
     let details = "{\"run_id\":${dagblood.json.quote(new_run_id)},\"parent_run_id\":${dagblood.json.quote(run_id)},\"parent_revision\":$target_revision,\"parent_seq\":$parent_seq,\"def_hash\":${dagblood.json.quote(eff_def_hash)},\"copied_effects\":$copied_effects,\"shared_workspace_files\":$shared_ws}"
     dagblood.store.append_event(new_run_id, "", "run.forked", 0, 0, details.clone(), now_ms)?
     dagblood.store.record_audit(actor, "governance.fork", "run", new_run_id, details, now_ms)?

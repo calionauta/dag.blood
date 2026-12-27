@@ -183,7 +183,7 @@ pub fn handle_secret_post(
     }
     if p.ends_with("/reveal") {
         let name = dagblood.secrets.decode_path_segment(p[0..p.len() - 7].clone())
-        return handle_secret_reveal(name, body, now)?
+        return handle_secret_reveal(name, body, auth_hdr, fwd_user, cfg, now)?
     }
     err_resp(dagblood.errors.EngineError.not_found("expected /v1/secrets/{name}/revisions or /v1/secrets/{name}/reveal"))
 }
@@ -209,8 +209,23 @@ pub fn handle_secret_add_revision(
     }
 }
 
-/// `POST /v1/secrets/{name}/reveal` (gated by explicit revision + authority card).
-pub fn handle_secret_reveal(name: str, body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// `POST /v1/secrets/{name}/reveal` (gated by worker bearer token or operator write auth, plus explicit revision and authority card).
+pub fn handle_secret_reveal(
+    name: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let worker_ok = !cfg.readonly
+        && dagblood.store.has_active_worker_tokens()?
+        && dagblood.store.verify_worker_bearer_token(auth_hdr.clone())?
+    if !worker_ok {
+        if require_operator_auth(cfg, auth_hdr, fwd_user, true) is .Err(r) {
+            return r
+        }
+    }
     let parsed = match parse_json_object(body) {
         .Ok(v) => v
         .Err(r) => return r
@@ -402,7 +417,7 @@ pub fn handle_policies_decisions(query: str) -> http.Response needs { sql.Db } f
 }
 
 /// `POST /v1/policies/approvals/{id}/resolve` (operator write auth required).
-/// Automatically calls `advance_run` when `resolve_policy_approval` reports `should_advance: true`.
+/// Automatically calls `advance_run` when `should_advance` is true and fails the step when `should_fail` is true.
 pub fn handle_policy_approval_resolve(
     id: str,
     body: str,
@@ -427,6 +442,10 @@ pub fn handle_policy_approval_resolve(
             if res.should_advance && !res.run_id.is_empty() {
                 dagblood.engine.advance_run(res.run_id, now)?
                 advanced = true
+            }
+            if res.should_fail && !res.run_id.is_empty() && !res.step_id.is_empty() {
+                let why = if reason.trim().is_empty() { "rejected" } else { reason.trim().clone() }
+                dagblood.engine.handle_permanent_step_failure(res.run_id, res.step_id, "policy approval rejected: $why", now)?
             }
             json_resp(200, "{\"resolved\":true,\"approved\":${res.approved},\"advanced\":$advanced,\"approval\":${dagblood.policy.approval_view_to_json(res.approval)}}")
         }
@@ -606,11 +625,12 @@ pub fn handle_mcp_post(
     fwd_user: Option<str>,
     cfg: dagblood.console.ConsoleConfig,
     now: i64,
-) -> http.Response needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let actor = match require_operator_auth(cfg, auth_hdr, fwd_user, false) {
         .Ok(a) => a
         .Err(r) => return r
     }
-    let (status, payload) = dagblood.mcp.handle_jsonrpc_request(body, actor, cfg.readonly, cfg.env, now)?
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    let (status, payload) = dagblood.mcp.handle_jsonrpc_request(body, actor, cfg.readonly, cfg.env, now, data_dir)?
     json_resp(status, payload)
 }

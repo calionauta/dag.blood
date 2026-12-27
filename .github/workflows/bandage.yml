@@ -9,6 +9,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check README governance surfaces
+        run: ./scripts/check-readme-surfaces.sh
+      - name: Install blood v0.0.24
+        run: |
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/opt/blood"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "$tmp/blood-0.0.24-linux-x86_64.tar.gz" https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          curl -fsSL -o "$tmp/SHA256SUMS.txt" https://github.com/anomalyco/blood/releases/download/v0.0.24/SHA256SUMS.txt
+          (cd "$tmp" && grep -E '  blood-0\.0\.24-linux-x86_64\.tar\.gz$' SHA256SUMS.txt | sha256sum -c -)
+          tar -xzf "$tmp/blood-0.0.24-linux-x86_64.tar.gz" -C "$HOME/.local/opt/blood"
+          chmod +x "$HOME/.local/opt/blood/blood"
+          ln -sf "$HOME/.local/opt/blood/blood" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Fetch, check, and test workspace
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check && blood test
+          (cd pkg/stategraph && blood check && blood test)
       - name: Install bandage v0.2.0
         run: |
           curl -fsSLO https://github.com/anveld-dev/bandage/releases/download/v0.2.0/bandage-linux-x86_64.tar.gz
