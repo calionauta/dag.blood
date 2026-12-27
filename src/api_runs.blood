@@ -1,0 +1,742 @@
+namespace dagblood.api
+
+// --- Workflows ---
+
+/// `GET /workflows` and `GET /v1/workflows`.
+pub fn handle_wf_list() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs ORDER BY name ASC".query_as<dagblood.store.WorkflowRow>()?
+    let items: Vec<str> = []
+    for w in rows { items.push(wf_to_json(w)) }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `POST /workflows` and `POST /v1/workflows`.
+pub fn handle_wf_create(body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    match dagblood.engine.register_workflow(body, "api", now)? {
+        .Ok(w) => json_resp(201, wf_to_json(w))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `GET /workflows/{name}`.
+pub fn handle_wf_get(name: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let opt = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs WHERE name = $name".query_opt<dagblood.store.WorkflowRow>()?
+    match opt {
+        .Some(w) => json_resp(200, w.def_json)
+        .None => err_resp(dagblood.errors.EngineError.not_found("workflow not found"))
+    }
+}
+
+/// `DELETE /workflows/{name}`.
+pub fn handle_wf_delete(name: str, query: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let force = (dagblood.html.query_param(query, "force") ?? "") == "true"
+    match dagblood.engine.delete_workflow(name, force, "api", now)? {
+        .Ok(()) => json_resp(200, std.json.encode(DeletedDto { deleted: true }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+// --- Runs ---
+
+/// `GET /runs` and `GET /v1/runs`.
+pub fn handle_run_list(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let wf_f = dagblood.html.query_param(query, "workflow") ?? ""
+    let st_f = dagblood.html.query_param(query, "status") ?? (dagblood.html.query_param(query, "state") ?? "")
+    let rows = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs ORDER BY created_at_ms DESC LIMIT 200".query_as<dagblood.store.RunRow>()?
+    let items: Vec<str> = []
+    for r in rows {
+        if !wf_f.is_empty() && r.workflow_name != wf_f { continue }
+        if !st_f.is_empty() && r.status != st_f { continue }
+        items.push(run_to_json(r))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+priv fn parse_run_at_ms(parsed: dagblood.json.JsonVal, now: i64) -> i64 {
+    match parsed.get_str("run_at") {
+        .Some(ts) => match dagblood.cron.parse_instant_ms(ts) { .Ok(ms) => ms, .Err(_) => 0 }
+        .None => {
+            let explicit = parsed.i64_or("run_at_ms", 0)
+            if explicit > 0 {
+                explicit
+            } else if parsed.get_str("delay") is .Some(ds) && !ds.trim().is_empty() {
+                let dms = dagblood.duration.parse_ms_or(ds, 0)
+                if dms > 0 { now + dms } else { 0 }
+            } else {
+                let dms = parsed.i64_or("delay_ms", 0)
+                if dms > 0 { now + dms } else { 0 }
+            }
+        }
+    }
+}
+
+/// `POST /runs` and `POST /v1/runs`.
+pub fn handle_run_create(
+    body: str,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
+    let parsed = match parse_json_object(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let wf_name = parsed.str_or("workflow", parsed.str_or("workflow_name", ""))
+    let input_json = json_field_raw(parsed, "input", "{}")
+    let labels_json = json_field_raw(parsed, "labels", "{}")
+    let run_at_ms = parse_run_at_ms(parsed, now)
+    let ws_quota_override = match parse_run_workspace_quota(parsed) {
+        .Ok(q) => q
+        .Err(e) => return err_resp(e)
+    }
+    let quota_override = match parse_run_quotas(parsed) {
+        .Ok(q) => q
+        .Err(e) => return err_resp(e)
+    }
+    match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+        workflow_name: wf_name,
+        input_json,
+        labels_json,
+        run_at_ms,
+        priority: parsed.i64_or("priority", 0),
+        idempotency_key: parsed.str_or("idempotency_key", ""),
+        actor: "api",
+        workspace_quota_bytes: ws_quota_override,
+        quota_override,
+    }, now)? {
+        .Ok(r) => {
+            let final_r = finish_started_run(r, cfg, now)?
+            json_resp(201, run_to_json(final_r))
+        }
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /runs/bulk`.
+pub fn handle_run_bulk(body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let parsed = match parse_json_object(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let wf_name = parsed.str_or("workflow", parsed.str_or("workflow_name", ""))
+    let started: Vec<str> = []
+    if parsed.get("inputs") is .Some(.Arr(arr)) {
+        for item in arr {
+            if dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: wf_name.clone(), input_json: item.to_json(), actor: "api" }, now)? is .Ok(r) {
+                started.push(r.id)
+            }
+        }
+    }
+    json_resp(201, "{\"run_ids\":${dagblood.json.str_array_json(started)}}")
+}
+
+/// `POST /runs/cancel`.
+pub fn handle_run_bulk_cancel(body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let parsed = match parse_json_object(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let count: i64 = 0
+    if parsed.get("run_ids") is .Some(.Arr(arr)) {
+        for item in arr {
+            if item is .Str(id) {
+                if dagblood.engine.cancel_run(id, "bulk cancel", "api", now)? is .Ok(()) { count += 1 }
+            }
+        }
+    }
+    json_resp(200, std.json.encode(CancelledCountDto { cancelled: count }))
+}
+
+/// `POST /runs/retry`.
+pub fn handle_run_bulk_retry(body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let parsed = match parse_json_object(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let count: i64 = 0
+    if parsed.get("run_ids") is .Some(.Arr(arr)) {
+        for item in arr {
+            if item is .Str(id) {
+                if dagblood.engine.replay_dlq_run(id, "api", now)? is .Ok(n) { count += n }
+            }
+        }
+    }
+    json_resp(200, std.json.encode(ReplayedCountDto { replayed: count }))
+}
+
+/// `GET /runs/{id}`.
+pub fn handle_run_get(run_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
+    let .Some(r) = opt else { return err_resp(dagblood.errors.EngineError.not_found("run not found")) }
+    let steps = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
+    let s_items: Vec<str> = []
+    for s in steps { s_items.push(step_to_json(s)) }
+    json_resp(200, "{\"run\":${run_to_json(r)},\"steps\":${dagblood.json.raw_array_json(s_items)}}")
+}
+
+/// `GET /runs/{id}/events`.
+pub fn handle_run_events(run_id: str, query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let type_f = dagblood.html.query_param(query, "type") ?? ""
+    let step_f = dagblood.html.query_param(query, "step") ?? ""
+    let rows = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE run_id = $run_id ORDER BY seq ASC".query_as<dagblood.store.EventRow>()?
+    let items: Vec<str> = []
+    for e in rows {
+        if !type_f.is_empty() && e.event_type != type_f { continue }
+        if !step_f.is_empty() && e.step_id != step_f { continue }
+        items.push("{\"seq\":${e.seq},\"step_id\":${dagblood.json.quote(e.step_id)},\"type\":${dagblood.json.quote(e.event_type)},\"attempt\":${e.attempt},\"iteration\":${e.iteration},\"payload\":${if e.payload_json.is_empty() { "null" } else { e.payload_json }},\"created_at_ms\":${e.created_at_ms}}")
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `GET /runs/{id}/logs`.
+pub fn handle_run_logs(run_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, run_id, step_id, attempt, stream, line, created_at_ms FROM task_logs WHERE run_id = $run_id ORDER BY id ASC".query_as<dagblood.store.TaskLogRow>()?
+    let items: Vec<str> = []
+    for l in rows {
+        items.push("{\"id\":${l.id},\"step_id\":${dagblood.json.quote(l.step_id)},\"attempt\":${l.attempt},\"stream\":${dagblood.json.quote(l.stream)},\"line\":${dagblood.json.quote(l.line)},\"created_at_ms\":${l.created_at_ms}}")
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `POST /runs/{id}/cancel`.
+pub fn handle_run_cancel(run_id: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    match dagblood.engine.cancel_run(run_id, "api cancel", "api", now)? {
+        .Ok(()) => json_resp(200, std.json.encode(CancelledDto { cancelled: true }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /runs/{id}/signal/{name}`.
+pub fn handle_run_signal(run_id: str, name: str, body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    match dagblood.engine.send_signal(run_id, name, body, now)? {
+        .Ok(()) => json_resp(200, std.json.encode(OkDto { ok: true }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /runs/{id}/input/{step}`.
+pub fn handle_run_input(run_id: str, step: str, body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    match dagblood.engine.send_agent_input(run_id, step, body, now)? {
+        .Ok(()) => json_resp(200, std.json.encode(OkDto { ok: true }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /runs/{id}/approval/{step}`.
+pub fn handle_run_approval(run_id: str, step: str, query: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let action = dagblood.html.query_param(query, "action") ?? "approve"
+    let token = dagblood.html.query_param(query, "token") ?? ""
+    match dagblood.engine.resolve_approval(run_id, step, action, token, "api", now)? {
+        .Ok(()) => json_resp(200, "{\"ok\":true,\"action\":${dagblood.json.quote(action)}}")
+        .Err(e) => err_resp(e)
+    }
+}
+
+// --- Effects, Futures, Streams, Snapshots, Workspaces ---
+
+/// `GET /runs/{id}/effects`.
+pub fn handle_run_effects(run_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return err_resp(dagblood.errors.EngineError.not_found("run not found"))
+    }
+    let rows = dagblood.effects.list_effects_for_run(run_id)?
+    let items: Vec<str> = []
+    for row in rows {
+        items.push(dagblood.effects.effect_row_to_json(row))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `GET /runs/{id}/futures`.
+pub fn handle_run_futures(run_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return err_resp(dagblood.errors.EngineError.not_found("run not found"))
+    }
+    json_resp(200, dagblood.futures.list_for_run_json(run_id)?)
+}
+
+/// Extract stream payload object from `payload` or `data`.
+pub fn stream_payload_from_json(parsed: dagblood.json.JsonVal) -> str {
+    match parsed.get("payload") {
+        .Some(v) => v.to_json()
+        .None => match parsed.get("data") {
+            .Some(v) => v.to_json()
+            .None => "{}"
+        }
+    }
+}
+
+/// Extract stream idempotency key from JSON body or `Idempotency-Key` header.
+pub fn stream_idem_key(parsed: dagblood.json.JsonVal, hdr: Option<str>) -> str {
+    let from_body = parsed.str_or("idempotency_key", "").trim().clone()
+    if !from_body.is_empty() {
+        return from_body
+    }
+    match hdr {
+        .Some(h) => h.trim().clone()
+        .None => ""
+    }
+}
+
+priv fn attach_lineage_headers(move resp: http.Response, parent_run_id: str, parent_seq: i64) -> http.Response {
+    if parent_run_id.is_empty() {
+        return resp
+    }
+    resp.with_header("X-Dagblood-Parent-Run", parent_run_id)
+        .with_header("X-Dagblood-Parent-Seq", "$parent_seq")
+}
+
+/// `GET /runs/{id}/stream`.
+pub fn handle_run_stream(
+    run_id: str,
+    query: str,
+    last_event_id: Option<str>,
+    accept_header: Option<str>,
+) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let after_seq = match dagblood.streams.parse_cursor(query, last_event_id) {
+        .Ok(n) => n
+        .Err(e) => return err_resp(e)
+    }
+    let limit = match dagblood.streams.parse_limit(query) {
+        .Ok(n) => n
+        .Err(e) => return err_resp(e)
+    }
+    let page = match dagblood.streams.read_run_stream(run_id, after_seq, limit)? {
+        .Ok(p) => p
+        .Err(e) => return json_resp(e.status(), e.to_json())
+    }
+    let parent_id = page.parent_run_id.clone()
+    let parent_seq = page.parent_seq
+    let resp = if dagblood.streams.wants_sse(query, accept_header) {
+        let sse = dagblood.streams.stream_page_to_sse(page)
+        http.Response.text(200, move sse)
+            .with_content_type("text/event-stream; charset=utf-8")
+            .with_header("Cache-Control", "no-cache")
+    } else {
+        json_resp(200, dagblood.streams.stream_page_to_json(page))
+            .with_header("Cache-Control", "no-cache")
+    }
+    attach_lineage_headers(move resp, parent_id, parent_seq)
+}
+
+/// `POST /runs/{id}/stream/append`.
+pub fn handle_run_stream_append(
+    run_id: str,
+    body: str,
+    idem_hdr: Option<str>,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let idem_key = stream_idem_key(parsed, idem_hdr)
+    let event_type = parsed.str_or("event_type", "stream.chunk")
+    let payload_json = stream_payload_from_json(parsed)
+    let source = parsed.str_or("source", "operator")
+    let step_id = parsed.str_or("step_id", "")
+    match dagblood.streams.append_stream_event(run_id, idem_key, event_type, payload_json, source, actor, step_id, 0, 0, now)? {
+        .Ok(res) => json_resp(if res.duplicate { 200 } else { 201 }, dagblood.streams.append_result_to_json(res))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `GET /runs/{id}/snapshots`.
+pub fn handle_run_snapshots(run_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let snaps = match dagblood.snapshots.list_run_snapshots(run_id)? {
+        .Ok(xs) => xs
+        .Err(e) => return err_resp(e)
+    }
+    let items: Vec<str> = []
+    for s in snaps {
+        items.push(dagblood.snapshots.run_snapshot_to_json(s)?)
+    }
+    json_resp(200, "{\"run_id\":${dagblood.json.quote(run_id)},\"snapshots\":${dagblood.json.raw_array_json(items)}}")
+}
+
+/// `GET /runs/{id}/workspace`.
+pub fn handle_run_workspace_list(
+    run_id: str,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match dagblood.workspace.list_workspace_summary(run_id, cfg.workspace_quota_bytes)? {
+        .Ok(s) => json_resp(200, dagblood.workspace.workspace_summary_to_json(s))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `GET /runs/{id}/workspace/*path`.
+pub fn handle_run_workspace_file(
+    run_id: str,
+    rel_path: str,
+    if_none_match: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if if_none_match is .Some(_) {
+        match dagblood.workspace.lookup_workspace_file_meta(run_id, rel_path)? {
+            .Ok(.Some(meta)) if etag_matches(if_none_match.clone(), meta.blob_hash) => {
+                return not_modified_response(meta.blob_hash)
+            }
+            .Err(e) => return err_resp(e)
+            _ => ()
+        }
+    }
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    match dagblood.workspace.read_workspace_file(data_dir, run_id, rel_path)? {
+        .Ok((row, data)) => workspace_bytes_response(move data, row.blob_hash)
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `GET /runs/{id}/artifacts/*path`.
+pub fn handle_run_artifact(
+    run_id: str,
+    rel_path: str,
+    query: str,
+    if_none_match: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    let step_id = dagblood.html.query_param(query, "step_id") ?? ""
+    let wait_override = -1
+    let stored_wait = dagblood.store.app_setting_get("dagblood_artifact_wait_ms", "")?
+    if stored_wait.is_empty() {
+        wait_override = cfg.artifact_wait_ms
+    }
+    match dagblood.workspace.serve_run_artifact(data_dir, run_id, rel_path, step_id, wait_override)? {
+        .Ok(art) => {
+            if etag_matches(if_none_match, art.blob_hash) {
+                not_modified_response(art.blob_hash)
+            } else {
+                workspace_bytes_response(move art.bytes, art.blob_hash)
+            }
+        }
+        .Err(e) => err_resp(e)
+    }
+}
+
+// --- Run Governance ---
+
+/// `POST /runs/{id}/migrate`.
+pub fn handle_run_migrate(
+    run_id: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let def_hash = parsed.str_or("def_hash", "")
+    match dagblood.governance.migrate_run(run_id, def_hash, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /runs/{id}/pause`.
+pub fn handle_run_pause(
+    run_id: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let actor = match require_operator_auth(cfg, auth_hdr, fwd_user, true) {
+        .Ok(a) => a
+        .Err(r) => return r
+    }
+    match dagblood.governance.pause_run(run_id, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /runs/{id}/resume`.
+pub fn handle_run_resume(
+    run_id: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let actor = match require_operator_auth(cfg, auth_hdr, fwd_user, true) {
+        .Ok(a) => a
+        .Err(r) => return r
+    }
+    match dagblood.governance.resume_run(run_id, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /runs/{id}/revert` — restores both StateGraph checkpoint state and workspace files.
+pub fn handle_run_revert(
+    run_id: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let (actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let rev = match parse_revision_field(parsed) {
+        .Ok(n) => n
+        .Err(r) => return r
+    }
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    match dagblood.governance.revert_run_with_workspace(data_dir, run_id, rev, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /runs/{id}/fork` — deterministic time-travel fork sharing workspace blobs zero-copy.
+pub fn handle_run_fork(
+    run_id: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let (op_actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let rev = match parse_revision_field(parsed) {
+        .Ok(n) => n
+        .Err(r) => return r
+    }
+    let input_override: Option<str> = match parsed.get("input") {
+        .None | .Some(.Null) => .None
+        .Some(v) => .Some(v.to_json())
+    }
+    let def_hash_override: Option<str> = match parsed.get_str("def_hash") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone())
+        _ => .None
+    }
+    let actor = parsed.str_or("actor", op_actor)
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    match dagblood.governance.fork_run_with_workspace(data_dir, run_id, rev, input_override, def_hash_override, actor, now)? {
+        .Ok(res) => json_resp(201, res.to_json())
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /runs/{id}/simulate-crash`.
+pub fn handle_run_simulate_crash(
+    run_id: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let epoch = dagblood.store.fence_epoch_from_json(parsed) ?? -1
+    let nonce = dagblood.store.fence_nonce_from_json(parsed)
+    let step_id = parsed.str_or("step_id", "")
+    match dagblood.governance.simulate_crash(run_id, epoch, nonce, step_id, cfg.allow_simulate_crash, actor, now)? {
+        .Ok(res) => json_resp(200, res.to_json())
+        .Err(e) => err_resp(e)
+    }
+}
+
+// --- Triggers, DLQ, Hooks, Events, Durable HTTP ---
+
+/// `GET /triggers`.
+pub fn handle_trigger_list() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, workflow_name, kind, config_json, enabled, last_fired_ms, next_fire_ms, created_at_ms FROM triggers ORDER BY created_at_ms DESC".query_as<dagblood.store.TriggerRow>()?
+    let items: Vec<str> = []
+    for t in rows { items.push(trigger_to_json(t)) }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `POST /triggers`.
+pub fn handle_trigger_create(body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let parsed = match parse_json_object(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let cfg_json = json_field_raw(parsed, "config", body.clone())
+    match dagblood.engine.create_trigger(dagblood.engine.CreateTriggerRequest {
+        id: parsed.str_or("id", ""),
+        workflow_name: parsed.str_or("workflow_name", parsed.str_or("workflow", "")),
+        kind: parsed.str_or("kind", ""),
+        config_json: cfg_json,
+        enabled: parsed.bool_or("enabled", true),
+    }, "api", now)? {
+        .Ok(t) => json_resp(201, trigger_to_json(t))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /triggers/test`.
+pub fn handle_trigger_test(body: str, now: i64) -> http.Response {
+    let parsed = match parse_json_object(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let expr = parsed.str_or("cron", parsed.str_or("expr", ""))
+    let tz = parsed.str_or("tz", parsed.str_or("timezone", "UTC"))
+    let count = parsed.i64_or("count", 5).to_u64()
+    match dagblood.cron.preview_times(expr, tz, now, count) {
+        .Ok(ts) => {
+            let out: Vec<str> = []
+            for ms in ts { out.push(dagblood.cron.format_iso_utc(ms)) }
+            json_resp(200, "{\"valid\":true,\"times\":${dagblood.json.str_array_json(out)}}")
+        }
+        .Err(e) => json_resp(400, "{\"valid\":false,\"error\":${dagblood.json.quote(e)}}")
+    }
+}
+
+/// `DELETE /triggers/{id}`.
+pub fn handle_trigger_delete(id: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match dagblood.engine.delete_trigger(id, "api", now)? {
+        .Ok(()) => json_resp(200, std.json.encode(DeletedDto { deleted: true }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /triggers/{id}/enable` and `disable`.
+pub fn handle_trigger_set_enabled(id: str, enabled: bool, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match dagblood.engine.set_trigger_enabled(id, enabled, "api", now)? {
+        .Ok(()) => json_resp(200, std.json.encode(EnabledDto { enabled }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /triggers/{id}/fire`.
+pub fn handle_trigger_fire(id: str, body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    match dagblood.engine.fire_trigger_manual(id, body, "api", now)? {
+        .Ok(r) => json_resp(201, run_to_json(r))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `GET /dlq`.
+pub fn handle_dlq_list(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let run_f = dagblood.html.query_param(query, "run") ?? ""
+    let rows = sql"SELECT seq, run_id, step_id, task_name, error_text, payload_json, discarded_at_ms, soft_discarded_at_ms, replayed_at_ms, created_at_ms FROM dlq ORDER BY seq DESC LIMIT 200".query_as<dagblood.store.DlqRow>()?
+    let items: Vec<str> = []
+    for d in rows {
+        if !run_f.is_empty() && d.run_id != run_f { continue }
+        items.push(dlq_to_json(d))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `POST /dlq/replay`.
+pub fn handle_dlq_replay_run(body: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let parsed = match parse_json_object(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let rid = parsed.str_or("run_id", "")
+    match dagblood.engine.replay_dlq_run(rid, "api", now)? {
+        .Ok(n) => json_resp(200, std.json.encode(ReplayedCountDto { replayed: n }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /dlq/{seq}/replay`.
+pub fn handle_dlq_replay_seq(seq_str: str, now: i64) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let seq = try { std.num.parse_i64(seq_str)? } catch {
+        _ => return err_resp(dagblood.errors.EngineError.bad_request("invalid_seq"))
+    }
+    match dagblood.engine.replay_dlq_seq(seq, "api", now)? {
+        .Ok(()) => json_resp(200, std.json.encode(ReplayedDto { replayed: true }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /dlq/{seq}/discard`.
+pub fn handle_dlq_discard(seq_str: str, query: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let seq = try { std.num.parse_i64(seq_str)? } catch {
+        _ => return err_resp(dagblood.errors.EngineError.bad_request("invalid_seq"))
+    }
+    let hard = (dagblood.html.query_param(query, "hard") ?? "true") == "true"
+    match dagblood.engine.discard_dlq(seq, hard, "api", now)? {
+        .Ok(()) => json_resp(200, std.json.encode(DiscardedDto { discarded: true }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /dlq/{seq}/undo-discard`.
+pub fn handle_dlq_undo(seq_str: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let seq = try { std.num.parse_i64(seq_str)? } catch {
+        _ => return err_resp(dagblood.errors.EngineError.bad_request("invalid_seq"))
+    }
+    match dagblood.engine.undo_discard_dlq(seq, "api", now)? {
+        .Ok(()) => json_resp(200, std.json.encode(RestoredDto { restored: true }))
+        .Err(e) => err_resp(e)
+    }
+}
+
+priv fn http_method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        _ => "GET"
+    }
+}
+
+/// Synchronous durable HTTP trigger endpoint (`/api/*path`) with adaptive backoff
+/// via `dagblood.wakeup.sleep_backoff_ms` and bounded host-tool task draining.
+pub fn handle_api_http_trigger(
+    method: http.Method,
+    path: str,
+    query: str,
+    body: str,
+    idem: str,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } fails { sql.Error } {
+    let method_str = http_method_name(method)
+    match dagblood.engine.start_http_trigger(method_str, path, query, body, idem, now)? {
+        .NotFound => err_resp(dagblood.errors.EngineError.not_found("no matching http trigger"))
+        .Cached(row) => http.Response.text(row.status_code.to_u16(), row.body_text).with_content_type(row.content_type)
+        .Started { run_id, timeout_ms } => {
+            let deadline = now + timeout_ms
+            loop (cur: i64 = now, backoff: i64 = dagblood.wakeup.BACKOFF_MIN_MS) {
+                let resp_opt = sql"SELECT run_id, status_code, content_type, headers_json, body_text, created_at_ms FROM http_responses WHERE run_id = $run_id".query_opt<dagblood.store.HttpResponseRow>()?
+                if resp_opt is .Some(resp) {
+                    dagblood.engine.store_http_idempotency(idem, resp, cur)?
+                    break http.Response.text(resp.status_code.to_u16(), resp.body_text).with_content_type(resp.content_type)
+                }
+                let _ = dagblood.engine.tick_once(cur)?
+                let _ = dagblood.engine.drain_host_tool_tasks(cur, 4)?
+                let resp_after = sql"SELECT run_id, status_code, content_type, headers_json, body_text, created_at_ms FROM http_responses WHERE run_id = $run_id".query_opt<dagblood.store.HttpResponseRow>()?
+                if resp_after is .Some(resp) {
+                    dagblood.engine.store_http_idempotency(idem, resp, cur)?
+                    break http.Response.text(resp.status_code.to_u16(), resp.body_text).with_content_type(resp.content_type)
+                }
+                if cur >= deadline {
+                    break json_resp(504, "{\"error\":\"timeout\",\"run_id\":${dagblood.json.quote(run_id)}}")
+                }
+                let next_bo = dagblood.wakeup.sleep_backoff_ms(backoff, deadline - cur)
+                continue(dagblood.store.now_ms(), next_bo)
+            }
+        }
+    }
+}
