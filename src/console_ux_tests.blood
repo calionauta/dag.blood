@@ -1,0 +1,204 @@
+namespace dagblood.tests
+
+priv fn w4_lint_cfg() -> datastar.lint.LintConfig {
+    datastar.lint.LintConfig {
+        strict_pro: true,
+        allowed_data_attrs: [
+            "data-rid",
+            "data-sid",
+            "data-tok",
+            "data-tid",
+            "data-en",
+            "data-dag-json",
+            "data-step-states",
+            "data-stream-resume-seq",
+        ],
+        forbidden_suppressions: [
+            "CROSSREF_ORPHAN_SELECTOR",
+            "FORM_SUBMIT_MISSING",
+        ],
+    }
+}
+
+priv fn w4_hdr(r: http.Response, name: str) -> str {
+    let raw = r.header(name) ?? ""
+    raw.clone()
+}
+
+test "wave4_console_mission_control_cmdk_and_ux_fixes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleAllowCrashCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+
+        // Seed workflow with a pending wait_for_event signal future (0 terminal runs!)
+        let wf1 = "{\"name\":\"w4wf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"wait_s\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"sig_a\",\"sig_b\"],\"wait_mode\":\"all\"}}]}"
+        assert http.call(.Post, "/workflows", "", wf1).status == 201
+        let wf2 = "{\"name\":\"w4wf\",\"version\":\"2.0\",\"steps\":[{\"id\":\"wait_s\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"sig_a\",\"sig_b\"],\"wait_mode\":\"all\"}},{\"id\":\"s2\",\"task\":\"w4.after\",\"depends_on\":[\"wait_s\"]}]}"
+        assert http.call(.Post, "/workflows", "", wf2).status == 201
+        let r_start = http.call(.Post, "/runs", "", "{\"workflow\":\"w4wf\",\"input\":{\"k\":1}}")
+        assert r_start.status == 201
+        let run_id = gov_console_parse_json(resp_body_str(r_start)).str_or("id", "")
+        assert !run_id.is_empty()
+
+        // Seed worker with unrestricted (default) grants, secret, tool, and env setting
+        assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w4-wk\",\"groups\":[\"default\"],\"tasks\":[\"w4.task\"]}").status == 200
+        assert dagblood.secrets.create_secret("w4/api-key", "CANARY_W4_SECRET_8822", "t", 1_000, "w4")? is .Ok(_)
+        assert http.call(.Post, "/v1/tools", "", "{\"name\":\"w4.echo\",\"version\":\"1.0.0\",\"transport_kind\":\"worker_group\",\"commands\":{\"task\":\"w4.echo\"}}").status == 201
+        dagblood.store.app_setting_put("env", "dev")?
+
+        // 1. Telemetry reports honest -1 / has_terminal=false when 0 terminal runs exist (NO false 100%)
+        let live_json = resp_body_str(http.call(.Get, "/console/api/live"))
+        assert live_json.contains("\"has_terminal\":false")
+        assert live_json.contains("\"success_rate_pct\":-1")
+        let ds_live = resp_body_str(http.call(.Get, "/console/ds/live"))
+        assert ds_live.contains("\"kpiRate\":\"—\"")
+        assert !ds_live.contains("\"kpiRate\":\"100%\"")
+
+        // 2. CSS fixes: .ev-row grid, KPI wrapping, mobile drawer, no var(--sched)
+        let css = resp_body_str(http.call(.Get, "/console/assets/console.css"))
+        assert css.contains("minmax(132px,auto) minmax(0,1fr)")
+        assert css.contains("overflow-wrap:anywhere")
+        assert css.contains(".sb-toggle")
+        assert css.contains(".studio-drawer")
+        assert css.contains(".cmdk-modal")
+        assert css.contains(":focus-visible{outline:2px solid var(--run);outline-offset:2px}")
+        assert !css.contains("var(--sched)")
+
+        // 3. Dashboard: 4-group 18-link nav, mobile toggle, cmdk dialog, CSP header, studio drawer, — rate
+        let dash_r = http.call(.Get, "/console/")
+        assert dash_r.status == 200
+        let csp = w4_hdr(dash_r, "Content-Security-Policy")
+        assert csp.contains("script-src 'self' 'nonce-")
+        assert csp.contains("frame-ancestors 'none'")
+        let dash = resp_body_str(dash_r)
+        assert count_occurrences(dash, "data-class:act=\"$$page === ") == 18
+        assert dash.contains(">Monitor</div>")
+        assert dash.contains(">Operate</div>")
+        assert dash.contains(">Govern</div>")
+        assert dash.contains(">Configure</div>")
+        assert dash.contains("id=\"sb-toggle\"") && dash.contains("aria-controls=\"sb-nav\"")
+        assert dash.contains("id=\"cmdk-dialog\"") && dash.contains("role=\"dialog\"") && dash.contains("for=\"cmdk-input\"")
+        assert dash.contains("class=\"studio-drawer\"") && dash.contains("id=\"btn-open-studio\"") && dash.contains("id=\"btn-close-studio\"")
+        assert dash.contains("id=\"kpi-rate\" class=\"kpi\" data-text=\"$$kpiRate\">—</div>")
+
+        // 4. Workers: chips + b-warn unrestricted pill + relative heartbeat
+        let wk_html = resp_body_str(http.call(.Get, "/console/workers"))
+        assert wk_html.contains("class=\"chip-sm\">default</span>")
+        assert wk_html.contains("class=\"chip-sm\">w4.task</span>")
+        assert wk_html.contains("class=\"badge b-warn\"")
+        assert wk_html.contains("unrestricted (default)")
+        assert !wk_html.contains("Last sync: <span id=\"last-sync\" data-text=\"$$lastSync\">—</span>")
+
+        // 5. Run Detail Mission Control: live-counted 5 tabs, no duplicate Event Timeline, inline signal, migrate dropdown, lineage revert/fork, collapsed simulate crash
+        let rd_html = resp_body_str(http.call(.Get, "/console/runs/$run_id"))
+        assert rd_html.contains("class=\"tab-count\"")
+        assert rd_html.contains("2 pending")
+        assert rd_html.contains("id=\"btn-stream-tail\"")
+        assert !rd_html.contains("<h2>Event Timeline</h2>")
+        assert rd_html.contains("class=\"raw-events\"")
+        assert rd_html.contains("action=\"/console/actions/future-signal\"")
+        assert rd_html.contains("Send Signal")
+        assert rd_html.contains("id=\"gov-migrate-select\"")
+        assert rd_html.contains("id=\"gov-migrate-list\"")
+        assert rd_html.contains("action=\"/console/actions/run-fork\"")
+        assert rd_html.contains("details class=\"danger-zone\"")
+
+        // 6. Governance zero-raw-JSON UX: Authority neutral env pill + guided builder + simulator; Secrets/Tools/Catalog row actions; Policies builder; Usage jump pills
+        let auth_html = resp_body_str(http.call(.Get, "/console/authority"))
+        assert auth_html.contains("<span class=\"badge b-run\">env</span>")
+        assert !auth_html.contains("DAGBLOOD_ENV</span><span class=\"badge b-ok\">active</span>")
+        assert auth_html.contains("id=\"auth-b-res\"") && auth_html.contains("id=\"auth-parent-select\"")
+        assert auth_html.contains("action=\"/console/actions/authority-simulate\"")
+        assert auth_html.contains("Simulate Policy")
+
+        let sec_html = resp_body_str(http.call(.Get, "/console/secrets"))
+        assert sec_html.contains("Copy Handle") && sec_html.contains("Copy cURL") && sec_html.contains("Rotate (+rev)")
+        assert !sec_html.contains("CANARY_W4_SECRET_8822")
+
+        let tools_html = resp_body_str(http.call(.Get, "/console/tools"))
+        assert tools_html.contains("js-tool-invoke") && tools_html.contains("w4.echo@1.0.0")
+
+        let cat_html = resp_body_str(http.call(.Get, "/console/catalog"))
+        assert cat_html.contains("js-cat-invoke")
+
+        let pol_html = resp_body_str(http.call(.Get, "/console/policies"))
+        assert pol_html.contains("id=\"mw-builder-out\"") && pol_html.contains("js-mw-add")
+
+        let usage_html = resp_body_str(http.call(.Get, "/console/usage"))
+        assert usage_html.contains("usage-tab") && usage_html.contains("dagblood usage --json")
+
+        // 7. Strict datastar.lint.assert_clean (zero errors AND zero warnings) across ALL pages!
+        let cfg = w4_lint_cfg()
+        let pages = [
+            "/console/",
+            "/console/workers",
+            "/console/runs/$run_id",
+            "/console/authority",
+            "/console/secrets",
+            "/console/tools",
+            "/console/policies",
+            "/console/usage",
+            "/console/catalog",
+            "/console/storage",
+            "/console/config",
+        ]
+        for path in pages {
+            let resp = http.call(.Get, path)
+            assert resp.status == 200
+            let fs = datastar.lint.lint_html(resp_body_str(resp), cfg)
+            datastar.lint.assert_clean(fs)?
+        }
+    }
+}
+
+test "wave4_console_actions_fork_signal_and_simulate" {
+    // Writable mode: fork creates child run, future-signal resolves pending signal future, authority-simulate writes zero events
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+
+        // A. Run fork action from revision 0
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"fkwf\",\"steps\":[{\"id\":\"s1\",\"task\":\"fk.s1\"}]}").status == 201
+        let rr = http.call(.Post, "/runs", "", "{\"workflow\":\"fkwf\",\"input\":{\"a\":1}}")
+        let run_id = gov_console_parse_json(resp_body_str(rr)).str_or("id", "")
+        let fork_r = http.call(.Post, "/console/actions/run-fork", "", "run_id=$run_id&revision=0")
+        assert fork_r.status == 303
+        let loc = w4_hdr(fork_r, "Location")
+        assert loc.starts_with("/console/runs/")
+        let child_id = loc[14..loc.len()].clone()
+        assert child_id != run_id
+        let parent_in_db = sql"SELECT parent_run_id FROM runs WHERE id = $child_id".scalar<str>()?
+        assert parent_in_db == run_id
+        let child_page = resp_body_str(http.call(.Get, "/console/runs/$child_id"))
+        assert child_page.contains("Parent:") && child_page.contains("/console/runs/$run_id")
+
+        // B. Future signal action resolves pending signal future
+        assert http.call(.Post, "/workflows", "", "{\"name\":\"sigwf\",\"steps\":[{\"id\":\"w1\",\"type\":\"wait_for_event\",\"config\":{\"signals\":[\"go_now\"],\"wait_mode\":\"all\"}}]}").status == 201
+        let sr = http.call(.Post, "/runs", "", "{\"workflow\":\"sigwf\",\"input\":{}}")
+        let sig_run_id = gov_console_parse_json(resp_body_str(sr)).str_or("id", "")
+        let send_r = http.call(.Post, "/console/actions/future-signal", "", "run_id=$sig_run_id&signal=go_now&payload=%7B%22ok%22%3Atrue%7D")
+        assert send_r.status == 303
+        let fut_json = resp_body_str(http.call(.Get, "/runs/$sig_run_id/futures"))
+        assert fut_json.contains("\"status\":\"resolved\"")
+
+        // C. Dry-run authority simulate writes ZERO events
+        let ev_before = dagblood.store.count_table("events")?
+        let sim_r = http.call(.Post, "/console/actions/authority-simulate", "", "actor=w1&resource_type=secret&operation=reveal&target=prod%2Fkey")
+        assert sim_r.status == 200
+        let sim_html = resp_body_str(sim_r)
+        assert sim_html.contains("id=\"auth-sim-result\"")
+        assert sim_html.contains("DENY")
+        assert sim_html.contains("blocking_layer")
+        assert dagblood.store.count_table("events")? == ev_before
+    }
+
+    // Readonly mode: mutating fork & future-signal return 403, while dry-run authority-simulate succeeds (200) with zero events!
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, ReadOnlyCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/console/actions/run-fork", "", "run_id=r1&revision=0").status == 403
+        assert http.call(.Post, "/console/actions/future-signal", "", "run_id=r1&signal=go&payload=%7B%7D").status == 403
+        let ev_before = dagblood.store.count_table("events")?
+        let sim_ro = http.call(.Post, "/console/actions/authority-simulate", "", "actor=w1&resource_type=network&operation=http.get&target=https%3A%2F%2Fexample.com%2F")
+        assert sim_ro.status == 200
+        assert resp_body_str(sim_ro).contains("id=\"auth-sim-result\"")
+        assert dagblood.store.count_table("events")? == ev_before
+    }
+}

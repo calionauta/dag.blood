@@ -1,24 +1,16 @@
 namespace dagblood.console
 
-@derive(sql.Row)
-priv struct DsApprovalRow {
-    run_id: str,
-    step_id: str,
-    approval_token: str,
-    created_at_ms: i64,
-}
-
 /// Render an internal console link using Datastar partial navigation (no full reload).
 pub fn ds_link(href: str, label_html: str) -> str {
     let e_href = dagblood.html.esc(href)
     "<a href=\"$e_href\" data-on:click=\"evt.preventDefault(); window.__dbPush('$e_href'); @get('$e_href', {filterSignals:{include:/^$$/}})\">$label_html</a>"
 }
 
-priv fn short_id(s: str, max_len: u64) -> str {
+pub fn short_id(s: str, max_len: u64) -> str {
     if s.len() > max_len { "${s[0..max_len]}…" } else { s.clone() }
 }
 
-priv fn fmt_dur_ms(ms: i64) -> str {
+pub fn fmt_dur_ms(ms: i64) -> str {
     if ms <= 0 { return "0ms" }
     if ms < 1000 { return "${ms}ms" }
     if ms < 60_000 {
@@ -31,14 +23,21 @@ priv fn fmt_dur_ms(ms: i64) -> str {
     "${m}m ${s}s"
 }
 
-priv fn fmt_hms_utc(epoch_ms: i64) -> str {
+pub fn fmt_hms_utc(epoch_ms: i64) -> str {
     if epoch_ms <= 0 { return "—" }
     let iso = dagblood.cron.format_iso_utc(epoch_ms)
     if iso.len() >= 19 { iso[11..19].clone() } else { iso }
 }
 
+@derive(sql.Row)
+priv struct DsApprovalRow {
+    run_id: str,
+    step_id: str,
+    created_at_ms: i64,
+}
+
 priv fn render_approvals_tbody_html() -> str needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT run_id, step_id, approval_token, created_at_ms FROM step_states WHERE step_type = ${"approval"} AND status = ${"waiting"} ORDER BY created_at_ms ASC LIMIT 20".query_as<DsApprovalRow>()?
+    let rows = sql"SELECT run_id, step_id, created_at_ms FROM step_states WHERE step_type = ${"approval"} AND status = ${"waiting"} ORDER BY created_at_ms ASC LIMIT 20".query_as<DsApprovalRow>()?
     if rows.is_empty() {
         return "<div id=\"list-approvals\"><div class=\"empty\">No pending approvals</div></div>"
     }
@@ -90,7 +89,7 @@ pub fn run_duration_ms(r: dagblood.store.RunRow, now_ms: i64) -> i64 {
 priv fn render_runs_tbody_html(now_ms: i64) -> str needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs ORDER BY created_at_ms DESC LIMIT 25".query_as<dagblood.store.RunRow>()?
     if rows.is_empty() {
-        return "<tbody id=\"tbl-runs\"><tr><td colspan=\"6\" class=\"empty\">No runs yet — launch one in the Studio above!</td></tr></tbody>"
+        return "<tbody id=\"tbl-runs\"><tr><td colspan=\"6\" class=\"empty\">No runs yet — open + Trigger / Schedule to launch one!</td></tr></tbody>"
     }
     let b = std.text.Builder.new()
     b.push_str("<tbody id=\"tbl-runs\">")
@@ -152,7 +151,7 @@ priv fn render_events_html(prev_seq: i64) -> (str, i64) needs { sql.Db } fails {
         let row_cls = if is_new { "ev-row row-new" } else { "ev-row" }
         let rshort = dagblood.html.esc(short_id(e.run_id, 14))
         let step_part = if !e.step_id.is_empty() { " / <code>${dagblood.html.esc(e.step_id)}</code>" } else { "" }
-        b.push_str("<div class=\"$row_cls\"><span class=\"ev-seq\">#${e.seq}</span><span>${badge(e.event_type)}</span><span style=\"overflow:hidden;text-overflow:ellipsis;white-space:nowrap\"><code>$rshort</code>$step_part</span><span class=\"ev-time\">${fmt_hms_utc(e.created_at_ms)}</span></div>")
+        b.push_str("<div class=\"$row_cls\"><span class=\"ev-seq\">#${e.seq}</span><span class=\"ev-type\">${badge(e.event_type)}</span><span class=\"ev-target\"><code>$rshort</code>$step_part</span><span class=\"ev-time\">${fmt_hms_utc(e.created_at_ms)}</span></div>")
     }
     b.push_str("</div>")
     let out_seq = if max_seq > prev_seq { max_seq } else { prev_seq }
@@ -186,7 +185,8 @@ pub fn build_live_ds_writer(
     let tr_enabled = kpis.i64_or("triggers_enabled", 0)
     let wk_online = kpis.i64_or("workers_online", 0)
     let ev_total = kpis.i64_or("events_total", 0)
-    let rate = kpis.i64_or("success_rate_pct", 100)
+    let rate = kpis.i64_or("success_rate_pct", -1)
+    let rate_str = if rate >= 0 { "${rate}%" } else { "—" }
     let avg_ms = kpis.i64_or("avg_duration_ms", 0)
     let p95_ms = kpis.i64_or("p95_duration_ms", 0)
 
@@ -204,7 +204,7 @@ pub fn build_live_ds_writer(
     sb.push_str("\"lastSeq\":$new_seq,")
     sb.push_str("\"kpiRuns\":\"$runs_total\",")
     sb.push_str("\"kpiRunning\":\"$runs_running\",")
-    sb.push_str("\"kpiRate\":\"${rate}%\",")
+    sb.push_str("\"kpiRate\":${dagblood.json.quote(rate_str)},")
     sb.push_str("\"kpiDlq\":\"$dlq_active\",")
     sb.push_str("\"kpiTimers\":\"$timers_pending\",")
     sb.push_str("\"kpiEvents\":\"$ev_total\",")
@@ -250,7 +250,6 @@ pub fn handle_ds_live(
 }
 
 /// Handle `POST /console/ds/*action` for all interactive Studio and row actions.
-// bandage-ignore-next-line high-complexity -- top-level dispatcher/renderer keeps route and response mapping together
 pub fn handle_ds_action(
     action: str,
     query: str,
@@ -265,7 +264,6 @@ pub fn handle_ds_action(
     }
     let prev_seq = sig.i64_or("lastSeq", 0)
 
-    // cron-preview is read-only and allowed even in readonly mode
     if action == "cron-preview" {
         let expr = sig.str_or("trgCron", "*/5 * * * *")
         let tz = sig.str_or("trgTz", "UTC")
@@ -301,117 +299,17 @@ pub fn handle_ds_action(
     let extra = ""
 
     if action == "run" {
-        let wf = sig.str_or("runWf", "")
-        if wf.is_empty() {
-            toast_msg = "Select or register a workflow first"
-            toast_err = true
-        } else {
-            let input_s = sig.str_or("runInput", "{}")
-            let input_check: Option<dagblood.json.JsonVal> = try dagblood.json.parse(input_s)
-            if input_check is .None {
-                toast_msg = "Invalid input JSON"
-                toast_err = true
-            } else {
-                let mode = sig.str_or("runMode", "now")
-                let priority = sig.i64_or("runPriority", 0)
-                let run_at_ms: i64 = if mode == "delay" {
-                    let d = dagblood.duration.parse_ms_or(sig.str_or("runDelay", "10s"), 10_000)
-                    now_ms + d
-                } else if mode == "at" {
-                    let at_raw = sig.str_or("runAt", "")
-                    match dagblood.cron.parse_instant_ms(at_raw) {
-                        .Ok(ms) => ms
-                        .Err(_) => now_ms
-                    }
-                } else {
-                    0
-                }
-                match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
-                    workflow_name: wf.clone(),
-                    input_json: input_s,
-                    priority: priority,
-                    run_at_ms: run_at_ms,
-                    actor: actor.clone(),
-                }, now_ms)? {
-                    .Ok(r) => {
-                        toast_msg = "Run ${r.id} (${r.status}) started for $wf"
-                    }
-                    .Err(e) => {
-                        toast_msg = e.message
-                        toast_err = true
-                    }
-                }
-            }
-        }
+        let (m, err) = ds_exec_start_run(sig, actor, now_ms)?
+        toast_msg = m
+        toast_err = err
     } else if action == "trigger" {
-        let wf = sig.str_or("trgWf", "")
-        let kind = sig.str_or("trgKind", "cron")
-        let tid = sig.str_or("trgId", "")
-        if wf.is_empty() {
-            toast_msg = "Select a workflow first"
-            toast_err = true
-        } else {
-            let cfg_json = match kind {
-                "cron" => "{\"cron\":${dagblood.json.quote(sig.str_or("trgCron", "*/5 * * * *"))},\"timezone\":${dagblood.json.quote(sig.str_or("trgTz", "UTC"))}}"
-                "webhook" => "{\"path\":${dagblood.json.quote(sig.str_or("trgWhPath", "demo"))}}"
-                "subject" => "{\"subject\":${dagblood.json.quote(sig.str_or("trgSubj", "orders.>"))}}"
-                "http" => "{\"method\":${dagblood.json.quote(sig.str_or("trgHttpMethod", "POST"))},\"path\":${dagblood.json.quote(sig.str_or("trgHttpPath", "live-echo"))}}"
-                "run_terminal" => "{\"source_workflow\":${dagblood.json.quote(sig.str_or("trgSrcWf", ""))},\"status\":${dagblood.json.quote(sig.str_or("trgSrcSt", "completed"))}}"
-                _ => "{}"
-            }
-            match dagblood.engine.create_trigger(dagblood.engine.CreateTriggerRequest {
-                id: tid,
-                workflow_name: wf,
-                kind: kind,
-                config_json: cfg_json,
-                enabled: true,
-            }, actor, now_ms)? {
-                .Ok(t) => toast_msg = "Trigger ${t.id} (${t.kind}) created!"
-                .Err(e) => {
-                    toast_msg = e.message
-                    toast_err = true
-                }
-            }
-        }
+        let (m, err) = ds_exec_create_trigger(sig, actor, now_ms)?
+        toast_msg = m
+        toast_err = err
     } else if action == "event" {
-        let kind = dagblood.html.query_param(query, "kind") ?? sig.str_or("kind", "subject")
-        let payload = sig.str_or("evPayload", "{}")
-        let p_ok: Option<dagblood.json.JsonVal> = try dagblood.json.parse(payload)
-        if p_ok is .None {
-            toast_msg = "Invalid payload JSON"
-            toast_err = true
-        } else if kind == "subject" {
-            let subj = sig.str_or("evSubject", "")
-            match dagblood.engine.publish_subject_event(subj, payload, now_ms)? {
-                .Ok(started) => toast_msg = "Published $subj → ${started.len()} run(s)"
-                .Err(e) => {
-                    toast_msg = e.message
-                    toast_err = true
-                }
-            }
-        } else if kind == "webhook" {
-            let path = sig.str_or("evHook", "")
-            match dagblood.engine.fire_webhook(path, payload, now_ms)? {
-                .Ok(started) => toast_msg = "Webhook /hooks/$path fired (${started.len()} run(s))"
-                .Err(e) => {
-                    toast_msg = e.message
-                    toast_err = true
-                }
-            }
-        } else if kind == "signal" {
-            let rid = sig.str_or("evRunId", "")
-            let sname = sig.str_or("evSigName", "go")
-            match dagblood.engine.send_signal(rid, sname, payload, now_ms)? {
-                .Ok(()) => toast_msg = "Signal $sname sent to $rid"
-                .Err(e) => {
-                    toast_msg = e.message
-                    toast_err = true
-                }
-            }
-        } else {
-            toast_msg = "Unknown dispatch kind: $kind"
-            toast_err = true
-        }
+        let (m, err) = ds_exec_event(query, sig, now_ms)?
+        toast_msg = m
+        toast_err = err
     } else if action == "workflow" {
         let raw = sig.str_or("wfJson", "")
         match dagblood.engine.register_workflow(raw, actor, now_ms)? {
@@ -425,82 +323,25 @@ pub fn handle_ds_action(
             }
         }
     } else if action == "run-cancel" {
-        let rid = sig.str_or("run_id", "")
-        match dagblood.engine.cancel_run(rid, "cancelled from dashboard", actor, now_ms)? {
-            .Ok(()) => toast_msg = "Cancelled $rid"
-            .Err(e) => {
-                toast_msg = e.message
-                toast_err = true
-            }
-        }
+        let (m, err) = exec_cancel_run(sig.str_or("run_id", ""), "cancelled from dashboard", actor, now_ms)?
+        toast_msg = m
+        toast_err = err
     } else if action == "approval" {
-        let rid = sig.str_or("run_id", "")
-        let sid = sig.str_or("step_id", "")
-        let act = sig.str_or("action", "approve")
-        let tok = dagblood.store.approval_token_for_step(rid.clone(), sid.clone())?
-        match dagblood.engine.resolve_approval(rid, sid, act, tok, actor, now_ms)? {
-            .Ok(()) => toast_msg = "Approval ${act}d for $sid"
-            .Err(e) => {
-                toast_msg = e.message
-                toast_err = true
-            }
-        }
+        let (m, err) = exec_resolve_approval(sig.str_or("run_id", ""), sig.str_or("step_id", ""), sig.str_or("action", "approve"), actor, now_ms)?
+        toast_msg = m
+        toast_err = err
     } else if action == "task-resolve" {
-        let rid = sig.str_or("run_id", "")
-        let sid = sig.str_or("step_id", "")
-        let act = sig.str_or("action", "complete")
-        let fence_opt = dagblood.store.active_claim_fence(rid.clone(), sid.clone())?
-        match fence_opt {
-            .None => {
-                toast_msg = "No active task claim for $sid"
-                toast_err = true
-            }
-            .Some(fence) => {
-                if act == "complete" {
-                    let out_s = sig.str_or("output", "{\"ok\":true}")
-                    let o_check: Option<dagblood.json.JsonVal> = try dagblood.json.parse(out_s)
-                    if o_check is .None {
-                        toast_msg = "Invalid task output JSON"
-                        toast_err = true
-                    } else {
-                        match dagblood.engine.complete_step(rid, sid, fence.dispatch_nonce.clone(), out_s, now_ms, fence.claim_epoch)? {
-                            .Ok(()) => toast_msg = "Task $sid → complete"
-                            .Err(e) => {
-                                toast_msg = e.message
-                                toast_err = true
-                            }
-                        }
-                    }
-                } else {
-                    match dagblood.engine.fail_step(rid, sid, fence.dispatch_nonce.clone(), "failed from dashboard", now_ms, fence.claim_epoch)? {
-                        .Ok(()) => toast_msg = "Task $sid → fail"
-                        .Err(e) => {
-                            toast_msg = e.message
-                            toast_err = true
-                        }
-                    }
-                }
-            }
-        }
+        let (m, err) = ds_exec_task_resolve(sig, now_ms)?
+        toast_msg = m
+        toast_err = err
     } else if action == "trigger-fire" {
-        let tid = sig.str_or("id", "")
-        match dagblood.engine.fire_trigger_manual(tid, "{}", actor, now_ms)? {
-            .Ok(r) => toast_msg = "Fired trigger $tid → ${r.id}"
-            .Err(e) => {
-                toast_msg = e.message
-                toast_err = true
-            }
-        }
+        let (m, err) = exec_fire_trigger(sig.str_or("id", ""), actor, now_ms)?
+        toast_msg = m
+        toast_err = err
     } else if action == "trigger-toggle" {
-        let tid = sig.str_or("id", "")
-        let en = sig.bool_or("enabled", true)
-        match dagblood.engine.set_trigger_enabled(tid, en, actor, now_ms)? {
-            .Ok(()) => toast_msg = if en { "Trigger $tid enabled" } else { "Trigger $tid paused" }
-            .Err(e) => {
-                toast_msg = e.message
-                toast_err = true
-            }
-        }
+        let (m, err) = exec_toggle_trigger(sig.str_or("id", ""), sig.bool_or("enabled", true), actor, now_ms)?
+        toast_msg = m
+        toast_err = err
     } else {
         toast_msg = "Unknown console action: $action"
         toast_err = true
@@ -508,4 +349,108 @@ pub fn handle_ds_action(
 
     let w = build_live_ds_writer(prev_seq, now_ms, toast_msg, toast_err, extra)?
     redacted_sse_resp(200, w.finish())?
+}
+
+priv fn ds_exec_start_run(sig: dagblood.json.JsonVal, actor: str, now_ms: i64) -> (str, bool) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let wf = sig.str_or("runWf", "")
+    if wf.is_empty() { return ("Select or register a workflow first", true) }
+    let input_s = sig.str_or("runInput", "{}")
+    let input_check: Option<dagblood.json.JsonVal> = try dagblood.json.parse(input_s)
+    if input_check is .None { return ("Invalid input JSON", true) }
+    let mode = sig.str_or("runMode", "now")
+    let priority = sig.i64_or("runPriority", 0)
+    let run_at_ms: i64 = if mode == "delay" {
+        now_ms + dagblood.duration.parse_ms_or(sig.str_or("runDelay", "10s"), 10_000)
+    } else if mode == "at" {
+        match dagblood.cron.parse_instant_ms(sig.str_or("runAt", "")) {
+            .Ok(ms) => ms
+            .Err(_) => now_ms
+        }
+    } else { 0 }
+    match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+        workflow_name: wf.clone(),
+        input_json: input_s,
+        priority: priority,
+        run_at_ms: run_at_ms,
+        actor: actor.clone(),
+    }, now_ms)? {
+        .Ok(r) => ("Run ${r.id} (${r.status}) started for $wf", false)
+        .Err(e) => (e.message, true)
+    }
+}
+
+priv fn ds_exec_create_trigger(sig: dagblood.json.JsonVal, actor: str, now_ms: i64) -> (str, bool) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let wf = sig.str_or("trgWf", "")
+    if wf.is_empty() { return ("Select a workflow first", true) }
+    let kind = sig.str_or("trgKind", "cron")
+    let cfg_json = match kind {
+        "cron" => "{\"cron\":${dagblood.json.quote(sig.str_or("trgCron", "*/5 * * * *"))},\"timezone\":${dagblood.json.quote(sig.str_or("trgTz", "UTC"))}}"
+        "webhook" => "{\"path\":${dagblood.json.quote(sig.str_or("trgWhPath", "demo"))}}"
+        "subject" => "{\"subject\":${dagblood.json.quote(sig.str_or("trgSubj", "orders.>"))}}"
+        "http" => "{\"method\":${dagblood.json.quote(sig.str_or("trgHttpMethod", "POST"))},\"path\":${dagblood.json.quote(sig.str_or("trgHttpPath", "live-echo"))}}"
+        "run_terminal" => "{\"source_workflow\":${dagblood.json.quote(sig.str_or("trgSrcWf", ""))},\"status\":${dagblood.json.quote(sig.str_or("trgSrcSt", "completed"))}}"
+        _ => "{}"
+    }
+    match dagblood.engine.create_trigger(dagblood.engine.CreateTriggerRequest {
+        id: sig.str_or("trgId", ""),
+        workflow_name: wf,
+        kind: kind,
+        config_json: cfg_json,
+        enabled: true,
+    }, actor, now_ms)? {
+        .Ok(t) => ("Trigger ${t.id} (${t.kind}) created!", false)
+        .Err(e) => (e.message, true)
+    }
+}
+
+priv fn ds_exec_event(query: str, sig: dagblood.json.JsonVal, now_ms: i64) -> (str, bool) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let kind = dagblood.html.query_param(query, "kind") ?? sig.str_or("kind", "subject")
+    let payload = sig.str_or("evPayload", "{}")
+    let p_ok: Option<dagblood.json.JsonVal> = try dagblood.json.parse(payload)
+    if p_ok is .None { return ("Invalid payload JSON", true) }
+    if kind == "subject" {
+        let subj = sig.str_or("evSubject", "")
+        return match dagblood.engine.publish_subject_event(subj, payload, now_ms)? {
+            .Ok(started) => ("Published $subj → ${started.len()} run(s)", false)
+            .Err(e) => (e.message, true)
+        }
+    }
+    if kind == "webhook" {
+        let path = sig.str_or("evHook", "")
+        return match dagblood.engine.fire_webhook(path, payload, now_ms)? {
+            .Ok(started) => ("Webhook /hooks/$path fired (${started.len()} run(s))", false)
+            .Err(e) => (e.message, true)
+        }
+    }
+    if kind == "signal" {
+        let rid = sig.str_or("evRunId", "")
+        let sname = sig.str_or("evSigName", "go")
+        return match dagblood.engine.send_signal(rid, sname, payload, now_ms)? {
+            .Ok(()) => ("Signal $sname sent to $rid", false)
+            .Err(e) => (e.message, true)
+        }
+    }
+    ("Unknown dispatch kind: $kind", true)
+}
+
+priv fn ds_exec_task_resolve(sig: dagblood.json.JsonVal, now_ms: i64) -> (str, bool) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let rid = sig.str_or("run_id", "")
+    let sid = sig.str_or("step_id", "")
+    let act = sig.str_or("action", "complete")
+    let .Some(fence) = dagblood.store.active_claim_fence(rid.clone(), sid.clone())? else {
+        return ("No active task claim for $sid", true)
+    }
+    if act == "complete" {
+        let out_s = sig.str_or("output", "{\"ok\":true}")
+        let o_check: Option<dagblood.json.JsonVal> = try dagblood.json.parse(out_s)
+        if o_check is .None { return ("Invalid task output JSON", true) }
+        return match dagblood.engine.complete_step(rid, sid.clone(), fence.dispatch_nonce.clone(), out_s, now_ms, fence.claim_epoch)? {
+            .Ok(()) => ("Task $sid → complete", false)
+            .Err(e) => (e.message, true)
+        }
+    }
+    match dagblood.engine.fail_step(rid, sid.clone(), fence.dispatch_nonce.clone(), "failed from dashboard", now_ms, fence.claim_epoch)? {
+        .Ok(()) => ("Task $sid → fail", false)
+        .Err(e) => (e.message, true)
+    }
 }

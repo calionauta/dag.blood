@@ -1,0 +1,136 @@
+namespace dagblood.console
+
+/// Render the Mission Control Dashboard with KPIs, charts, live DAG explorer,
+/// realtime tables above the fold, and the Trigger & Schedule Studio in a slide-over drawer.
+pub fn render_dashboard(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let wf_n = dagblood.store.count_table("workflow_defs")?
+    let runs_n = dagblood.store.count_table("runs")?
+    let running_n = sql"SELECT count(*) FROM runs WHERE status = ${"running"}".scalar<i64>()?
+    let completed_n = sql"SELECT count(*) FROM runs WHERE status = ${"completed"}".scalar<i64>()?
+    let failed_n = sql"SELECT count(*) FROM runs WHERE status IN (${"failed"}, ${"compensate_failed"}, ${"timed_out"})".scalar<i64>()?
+    let compensated_n = sql"SELECT count(*) FROM runs WHERE status = ${"compensated"}".scalar<i64>()?
+    let cancelled_n = sql"SELECT count(*) FROM runs WHERE status = ${"cancelled"}".scalar<i64>()?
+    let term_all = completed_n + failed_n + compensated_n + cancelled_n
+    let rate_init = if term_all > 0 { "${(completed_n * 100) / term_all}%" } else { "—" }
+    let dlq_n = sql"SELECT count(*) FROM dlq WHERE discarded_at_ms = 0 AND replayed_at_ms = 0".scalar<i64>()?
+    let timers_n = sql"SELECT count(*) FROM timers WHERE fired = 0".scalar<i64>()?
+    let ev_n = dagblood.store.count_table("events")?
+
+    let b = std.text.Builder.new()
+    // Immediate Datastar live hydration + reactive chart rendering hook
+    b.push_str("<div id=\"dash-boot\" data-init=\"@get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\" data-effect=\"if($$_telemetry && $$lastSync) window.__dbRenderCharts($$_telemetry, $$lastSync, $$lastSeq)\"></div>")
+
+    // KPI Grid with inline sparklines (updated reactively via Datastar signals)
+    b.push_str("<div class=\"kpi-grid\">")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#38bdf8\"><div class=\"kpi-top\"><span class=\"lbl\">Total Runs</span></div><div id=\"kpi-runs\" class=\"kpi\" data-text=\"$$kpiRuns\">$runs_n</div><div id=\"kpi-sub-wf\" class=\"kpi-sub\" data-text=\"$$kpiSubWf\">$wf_n workflows</div><svg id=\"sp-runs\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#0ea5e9\"><div class=\"kpi-top\"><span class=\"lbl\">In Flight</span></div><div id=\"kpi-running\" class=\"kpi\" data-text=\"$$kpiRunning\">$running_n</div><div id=\"kpi-sub-q\" class=\"kpi-sub\" data-text=\"$$kpiSubQ\">active queue</div><svg id=\"sp-running\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#10b981\"><div class=\"kpi-top\"><span class=\"lbl\">Success Rate</span></div><div id=\"kpi-rate\" class=\"kpi\" data-text=\"$$kpiRate\">$rate_init</div><div id=\"kpi-sub-lat\" class=\"kpi-sub\" data-text=\"$$kpiSubLat\">avg 0ms</div><svg id=\"sp-rate\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#f43f5e\"><div class=\"kpi-top\"><span class=\"lbl\">DLQ Active</span></div><div id=\"kpi-dlq\" class=\"kpi\" data-text=\"$$kpiDlq\">$dlq_n</div><div id=\"kpi-sub-fail\" class=\"kpi-sub\" data-text=\"$$kpiSubFail\">$failed_n failed</div><svg id=\"sp-dlq\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#a855f7\"><div class=\"kpi-top\"><span class=\"lbl\">Pending Timers</span></div><div id=\"kpi-timers\" class=\"kpi\" data-text=\"$$kpiTimers\">$timers_n</div><div id=\"kpi-sub-sched\" class=\"kpi-sub\" data-text=\"$$kpiSubSched\">0 scheduled runs</div><svg id=\"sp-timers\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:#38bdf8\"><div class=\"kpi-top\"><span class=\"lbl\">Total Events</span></div><div id=\"kpi-events\" class=\"kpi\" data-text=\"$$kpiEvents\">$ev_n</div><div id=\"kpi-sub-wk\" class=\"kpi-sub\" data-text=\"$$kpiSubWk\">event log</div><svg id=\"sp-events\" class=\"spark\" viewBox=\"0 0 140 26\"></svg></div>")
+    b.push_str("</div>")
+
+    // Charts Row 1: Spline Throughput + Donut Status
+    b.push_str("<div class=\"charts-row\">")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Throughput &amp; Event Velocity <span class=\"card-meta\">(last 20m, 1m buckets)</span></div><div class=\"legend\"><span><i style=\"background:#38bdf8\"></i>Events</span><span><i style=\"background:#10b981\"></i>Completed</span><span><i style=\"background:#f43f5e\"></i>Failed</span></div></div><div id=\"chart-throughput\" class=\"chart-wrap\"></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Run Status Distribution</div><span class=\"card-meta\">realtime</span></div><div id=\"chart-donut\" class=\"donut-wrap\"></div></div>")
+    b.push_str("</div>")
+
+    // Realtime Panel Row 1 (promoted above the fold!): Live Runs + Approvals/Timers
+    b.push_str("<div class=\"panel-row\">")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Recent Runs</div>${ds_link("/console/runs", "View all →")}</div><div class=\"tbl-scroll\"><table><thead><tr><th>Run ID</th><th>Workflow</th><th>Status</th><th>Dur</th><th>Trigger</th><th></th></tr></thead><tbody id=\"tbl-runs\"></tbody></table></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Pending Approvals</div><span class=\"card-meta\">single-use CAS token</span></div><div id=\"list-approvals\"></div><div class=\"card-hdr\" style=\"margin-top:14px\"><div class=\"card-title\">Scheduled Timers &amp; Countdowns</div><span class=\"card-meta\">live tick</span></div><div id=\"list-timers\" class=\"timer-list\"></div></div>")
+    b.push_str("</div>")
+
+    // Realtime Event Ticker (promoted above Studio!)
+    b.push_str("<div class=\"card\" style=\"margin-bottom:14px\"><div class=\"card-hdr\"><div class=\"card-title\">Realtime Event Stream</div><span class=\"card-meta\">Datastar SSE /console/ds/live · latest 40</span></div><div id=\"list-events\" class=\"ticker\"></div></div>")
+
+    // Charts Row 2: Latency & Step Types + Interactive Live DAG Explorer
+    b.push_str("<div class=\"charts-row-eq\">")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Run Latency Histogram</div><span class=\"card-meta\">completed runs</span></div><div id=\"chart-latency\"></div><div class=\"card-hdr\" style=\"margin-top:16px\"><div class=\"card-title\">Step Types</div><span class=\"card-meta\">across runs</span></div><div id=\"chart-types\"></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Live DAG Explorer</div><select id=\"dag-wf-select\" style=\"width:auto;min-width:170px\" data-bind=\"selectedWf\" data-on:change=\"if($$_telemetry) window.__dbSelectDag(evt.target.value)\"></select></div><div id=\"dag-live\" class=\"dag-canvas\"></div><div id=\"dag-live-insp\" class=\"dag-inspector\"></div></div>")
+    b.push_str("</div>")
+
+    // Realtime Panel Row 2: Live Task Queue + Configured Triggers
+    b.push_str("<div class=\"panel-row\">")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Live Task Queue Controls</div><span class=\"card-meta\">1-click complete/fail</span></div>")
+    b.push_str("<div class=\"inline-out\"><span class=\"pill\">Output JSON:</span><input id=\"task-output-in\" data-bind=\"taskOutput\" value=\"{&quot;ok&quot;:true,&quot;issues&quot;:0}\"></div>")
+    b.push_str("<div class=\"tbl-scroll\"><table><thead><tr><th>Task</th><th>Step</th><th>Status</th><th>A/I</th><th>Action</th></tr></thead><tbody id=\"tbl-tasks\"></tbody></table></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Configured Triggers</div>${ds_link("/console/triggers", "Manage →")}</div><div class=\"tbl-scroll\"><table><thead><tr><th>ID</th><th>Workflow</th><th>Kind</th><th>State</th><th>Action</th></tr></thead><tbody id=\"tbl-triggers\"></tbody></table></div></div>")
+    b.push_str("</div>")
+
+    // Trigger & Schedule Studio in a clean slide-over drawer (kept in DOM for tests & instant open)
+    if !cfg.readonly {
+        render_studio_drawer(mut b)
+    }
+
+    ("Dashboard", "dash", b.finish())
+}
+
+priv fn render_studio_drawer(mut b: std.text.Builder) {
+    b.push_str("<div id=\"studio-backdrop\" class=\"studio-backdrop\" hidden></div>")
+    b.push_str("<aside id=\"studio-card\" class=\"studio-drawer\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"studio-title\" hidden>")
+    b.push_str("<div class=\"studio-drawer-hdr\"><div><div id=\"studio-title\" class=\"card-title\">Trigger &amp; Schedule Studio</div><div class=\"card-meta\">Datastar SSE hypermedia · zero-reload dispatch</div></div><button id=\"btn-close-studio\" type=\"button\" class=\"btn-sm\" aria-label=\"Close studio drawer\">Close (Esc)</button></div>")
+    b.push_str("<div class=\"studio-drawer-body\">")
+    b.push_str("<div class=\"tabs\">")
+    b.push_str("<button type=\"button\" class=\"tab-btn act\" data-class:act=\"$$tab === 'run'\" data-on:click=\"$$tab = 'run'\">Run / Schedule</button>")
+    b.push_str("<button type=\"button\" class=\"tab-btn\" data-class:act=\"$$tab === 'trigger'\" data-on:click=\"$$tab = 'trigger'\">Cron / Trigger</button>")
+    b.push_str("<button type=\"button\" class=\"tab-btn\" data-class:act=\"$$tab === 'event'\" data-on:click=\"$$tab = 'event'\">Event / Signal</button>")
+    b.push_str("<button type=\"button\" class=\"tab-btn\" data-class:act=\"$$tab === 'wf'\" data-on:click=\"$$tab = 'wf'; if(!$$wfJson) $$wfJson = window.__dbTplJson('review')\">Register Workflow</button>")
+    b.push_str("</div>")
+
+    render_studio_tab_run(mut b)
+    render_studio_tab_trigger(mut b)
+    render_studio_tab_event(mut b)
+    render_studio_tab_wf(mut b)
+    b.push_str("</div></aside>")
+}
+
+priv fn render_studio_tab_run(mut b: std.text.Builder) {
+    b.push_str("<div id=\"tab-run\" data-show=\"$$tab === 'run'\"><form data-on:submit=\"@post('/console/ds/run')\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"run-wf-select\">Workflow</label><select id=\"run-wf-select\" data-bind=\"runWf\"></select></div>")
+    b.push_str("<div class=\"field\"><label for=\"run-mode\">Execution Mode</label><select id=\"run-mode\" data-bind=\"runMode\"><option value=\"now\">Run Immediately</option><option value=\"delay\">Schedule in Delay</option><option value=\"at\">Schedule at Date/Time</option></select></div>")
+    b.push_str("<div id=\"wrap-delay\" class=\"field\" data-show=\"$$runMode === 'delay'\" style=\"display:none\"><label for=\"run-delay\">Delay (e.g. 10s, 2m, 1h)</label><input id=\"run-delay\" data-bind=\"runDelay\" value=\"10s\"></div>")
+    b.push_str("<div id=\"wrap-at\" class=\"field\" data-show=\"$$runMode === 'at'\" style=\"display:none\"><label for=\"run-at\">Run At (UTC/ISO)</label><input id=\"run-at\" type=\"datetime-local\" data-bind=\"runAt\"></div>")
+    b.push_str("<div class=\"field\"><label for=\"run-priority\">Priority</label><input id=\"run-priority\" type=\"number\" data-bind=\"runPriority\" value=\"0\"></div>")
+    b.push_str("</div>")
+    b.push_str("<div class=\"chips\"><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '5s'\">+5s</span><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '15s'\">+15s</span><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '30s'\">+30s</span><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '1m'\">+1m</span><span class=\"chip\" data-on:click=\"$$runMode = 'delay'; $$runDelay = '5m'\">+5m</span></div>")
+    b.push_str("<div class=\"field\"><label for=\"run-input\">Input JSON</label><textarea id=\"run-input\" data-bind=\"runInput\">{\"source\":\"dashboard\",\"items\":[\"a\",\"b\"]}</textarea></div>")
+    b.push_str("<div style=\"margin-top:10px\"><button class=\"btn-primary\" type=\"submit\">Launch / Schedule Run</button></div></form></div>")
+}
+
+priv fn render_studio_tab_trigger(mut b: std.text.Builder) {
+    b.push_str("<div id=\"tab-trigger\" data-show=\"$$tab === 'trigger'\" style=\"display:none\"><form data-on:submit=\"@post('/console/ds/trigger')\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"trg-wf-select\">Target Workflow</label><select id=\"trg-wf-select\" data-bind=\"trgWf\"></select></div>")
+    b.push_str("<div class=\"field\"><label for=\"trg-kind\">Trigger Kind</label><select id=\"trg-kind\" data-bind=\"trgKind\"><option value=\"cron\">cron</option><option value=\"webhook\">webhook</option><option value=\"subject\">subject</option><option value=\"http\">http (durable endpoint)</option><option value=\"run_terminal\">run_terminal</option></select></div>")
+    b.push_str("<div class=\"field\"><label for=\"trg-id\">Trigger ID (optional)</label><input id=\"trg-id\" data-bind=\"trgId\" placeholder=\"auto-generated\"></div>")
+    b.push_str("</div>")
+    b.push_str("<div id=\"tf-cron\" class=\"form-grid\" data-show=\"$$trgKind === 'cron'\"><div class=\"field\"><label for=\"trg-cron\">Cron Expression</label><input id=\"trg-cron\" data-bind=\"trgCron\" value=\"*/5 * * * *\"></div><div class=\"field\"><label for=\"trg-tz\">Timezone</label><select id=\"trg-tz\" data-bind=\"trgTz\"><option value=\"America/Sao_Paulo\">America/Sao_Paulo</option><option value=\"UTC\">UTC</option><option value=\"America/New_York\">America/New_York</option><option value=\"America/Los_Angeles\">America/Los_Angeles</option><option value=\"Europe/London\">Europe/London</option></select></div></div>")
+    b.push_str("<div id=\"tf-webhook\" class=\"form-grid\" data-show=\"$$trgKind === 'webhook'\" style=\"display:none\"><div class=\"field\"><label for=\"trg-wh-path\">Webhook Path (/hooks/{path})</label><input id=\"trg-wh-path\" data-bind=\"trgWhPath\" value=\"demo\"></div></div>")
+    b.push_str("<div id=\"tf-subject\" class=\"form-grid\" data-show=\"$$trgKind === 'subject'\" style=\"display:none\"><div class=\"field\"><label for=\"trg-subj\">Subject Pattern (* or &gt;)</label><input id=\"trg-subj\" data-bind=\"trgSubj\" value=\"orders.&gt;\"></div></div>")
+    b.push_str("<div id=\"tf-http\" class=\"form-grid\" data-show=\"$$trgKind === 'http'\" style=\"display:none\"><div class=\"field\"><label for=\"trg-http-method\">HTTP Method</label><select id=\"trg-http-method\" data-bind=\"trgHttpMethod\"><option value=\"POST\">POST</option><option value=\"GET\">GET</option><option value=\"PUT\">PUT</option><option value=\"DELETE\">DELETE</option></select></div><div class=\"field\"><label for=\"trg-http-path\">Path (/api/{path})</label><input id=\"trg-http-path\" data-bind=\"trgHttpPath\" value=\"live-echo\"></div></div>")
+    b.push_str("<div id=\"tf-run_terminal\" class=\"form-grid\" data-show=\"$$trgKind === 'run_terminal'\" style=\"display:none\"><div class=\"field\"><label for=\"trg-src-wf\">Source Workflow</label><input id=\"trg-src-wf\" data-bind=\"trgSrcWf\" placeholder=\"upstream-wf\"></div><div class=\"field\"><label for=\"trg-src-st\">Status</label><select id=\"trg-src-st\" data-bind=\"trgSrcSt\"><option value=\"completed\">completed</option><option value=\"failed\">failed</option><option value=\"cancelled\">cancelled</option><option value=\"any\">any</option></select></div></div>")
+    b.push_str("<div style=\"display:flex;gap:8px;flex-wrap:wrap;margin-top:6px\"><button id=\"btn-cron-preview\" type=\"button\" data-show=\"$$trgKind === 'cron'\" data-on:click=\"@post('/console/ds/cron-preview')\">Preview Fire Times</button><button class=\"btn-primary\" type=\"submit\">Create Trigger</button></div>")
+    b.push_str("<div id=\"cron-preview\" class=\"preview-box\" data-show=\"$$cronPreview !== ''\" style=\"display:none\"></div></form></div>")
+}
+
+priv fn render_studio_tab_event(mut b: std.text.Builder) {
+    b.push_str("<div id=\"tab-event\" data-show=\"$$tab === 'event'\" style=\"display:none\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"ev-subject\">Subject (POST /events/{subject})</label><input id=\"ev-subject\" data-bind=\"evSubject\" value=\"orders.us.created\"></div>")
+    b.push_str("<div class=\"field\"><label for=\"ev-hook\">Webhook Path (POST /hooks/{path})</label><input id=\"ev-hook\" data-bind=\"evHook\" value=\"demo\"></div>")
+    b.push_str("<div class=\"field\"><label for=\"ev-run-id\">Run ID (for signal)</label><input id=\"ev-run-id\" data-bind=\"evRunId\" placeholder=\"run_...\"></div>")
+    b.push_str("<div class=\"field\"><label for=\"ev-sig-name\">Signal Name</label><input id=\"ev-sig-name\" data-bind=\"evSigName\" value=\"go\"></div>")
+    b.push_str("</div>")
+    b.push_str("<div class=\"field\"><label for=\"ev-payload\">JSON Payload</label><textarea id=\"ev-payload\" data-bind=\"evPayload\">{\"event\":\"manual_dispatch\",\"ok\":true}</textarea></div>")
+    b.push_str("<div style=\"display:flex;gap:8px;flex-wrap:wrap;margin-top:10px\"><button class=\"btn-primary\" type=\"button\" data-on:click=\"@post('/console/ds/event?kind=subject')\">Publish Subject Event</button><button class=\"btn-ok\" type=\"button\" data-on:click=\"@post('/console/ds/event?kind=webhook')\">Fire Webhook</button><button type=\"button\" data-on:click=\"@post('/console/ds/event?kind=signal')\">Send Signal to Run</button></div></div>")
+}
+
+priv fn render_studio_tab_wf(mut b: std.text.Builder) {
+    b.push_str("<div id=\"tab-wf\" data-show=\"$$tab === 'wf'\" style=\"display:none\"><form data-on:submit=\"@post('/console/ds/workflow')\">")
+    b.push_str("<div class=\"chips\"><span class=\"chip\" data-on:click=\"$$wfJson = window.__dbTplJson('review')\">Template: Code Review DAG</span><span class=\"chip\" data-on:click=\"$$wfJson = window.__dbTplJson('echo')\">Template: Durable HTTP Echo</span><span class=\"chip\" data-on:click=\"$$wfJson = window.__dbTplJson('saga')\">Template: Saga + Map + Sleep + Approval</span></div>")
+    b.push_str("<div class=\"field\"><label for=\"wf-json-in\">Workflow JSON</label><textarea id=\"wf-json-in\" data-bind=\"wfJson\" style=\"min-height:150px\"></textarea></div>")
+    b.push_str("<div style=\"margin-top:10px\"><button class=\"btn-primary\" type=\"submit\">Validate &amp; Register Workflow</button></div></form></div>")
+}
