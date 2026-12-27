@@ -71,3 +71,131 @@ test "dag builder validation cycle and retry math" {
     assert dagblood.dag.compute_retry_delay_ms(exp, 3) == 4_000
     assert dagblood.dag.compute_retry_delay_ms(exp, 4) == 5_000
 }
+
+priv fn assert_strict_json_err_has_pos(src: str) {
+    let res: Result<dagblood.json.JsonVal, dagblood.json.JsonError> = try dagblood.json.parse_strict(src)
+    match res {
+        .Err(e) => assert e.message.contains("line ") && e.message.contains("col ")
+        .Ok(_) => assert false,
+    }
+}
+
+test "strict json rfc8259 duplicate keys limits diagnostics and schema" {
+    // Small (<16 keys) and large (>=20 keys) duplicate-key detection.
+    assert_strict_json_err_has_pos("{\"a\":1,\"a\":2}")
+    let big_b = std.text.Builder.new()
+    big_b.push_byte('{')
+    for i in 0..20i64 {
+        if i > 0 { big_b.push_byte(',') }
+        big_b.push_str("\"k$i\":$i")
+    }
+    big_b.push_str(",\"k0\":99}")
+    assert_strict_json_err_has_pos(big_b.finish())
+
+    // RFC 8259 number, control char, surrogate, and UTF-8 rejections.
+    let bad_num_cases = ["01", "-00", "1.", "1.e2", "1e", "1e+", "-", "1e9999"]
+    for src in bad_num_cases {
+        assert_strict_json_err_has_pos(src)
+    }
+    assert_strict_json_err_has_pos("{\n\"x\":\"bad\nctrl\"}")
+    assert_strict_json_err_has_pos("\"\\uD800\"")
+    assert_strict_json_err_has_pos("\"\\uDC00\"")
+    assert_strict_json_err_has_pos("\"\\uD800\\u0041\"")
+    let ctrl_b = std.bytes.Bytes.new()
+    ctrl_b.push_byte('"')
+    ctrl_b.push_byte(7u8)
+    ctrl_b.push_byte('"')
+    let ctrl_str = ctrl_b.to_str()?
+    assert_strict_json_err_has_pos(ctrl_str)
+
+    // Bounds: max_bytes, max_depth, max_nodes.
+    assert (try dagblood.json.parse_strict_with_limits("{\"a\":12345}", dagblood.json.JsonParseLimits { max_bytes: 5 })).is_err()
+    assert (try dagblood.json.parse_strict_with_limits("[[[]]]", dagblood.json.JsonParseLimits { max_depth: 1 })).is_err()
+    assert (try dagblood.json.parse_strict_with_limits("[1,2,3,4]", dagblood.json.JsonParseLimits { max_nodes: 3 })).is_err()
+
+    // Fast-path plain ASCII and escaped/UTF-8 round-trip.
+    let clean = "{\"msg\":\"hello world\",\"arr\":[1,2.5,true,null]}"
+    let parsed_clean = dagblood.json.parse_strict(clean)?
+    assert parsed_clean.str_or("msg", "") == "hello world"
+    assert dagblood.json.escape_str("plain-ascii_123") == "plain-ascii_123"
+    assert dagblood.json.escape_str("a\"b\\c\nd") == "a\\\"b\\\\c\\nd"
+    let uni = dagblood.json.parse_strict("{\"s\":\"\\uD83D\\uDE00\"}")?
+    assert !uni.str_or("s", "").is_empty()
+
+    // Extended lightweight JSON Schema: enum, additionalProperties, items, and invalid definitions.
+    let schema = "{\"type\":\"object\",\"required\":[\"mode\"],\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"fast\",\"safe\"]},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"additionalProperties\":false}"
+    assert dagblood.json.validate_schema(schema, "{\"mode\":\"fast\",\"tags\":[\"a\",\"b\"]}").is_ok()
+    assert dagblood.json.validate_schema(schema, "{\"mode\":\"slow\"}").is_err()
+    assert dagblood.json.validate_schema(schema, "{\"mode\":\"fast\",\"extra\":1}").is_err()
+    assert dagblood.json.validate_schema(schema, "{\"mode\":\"fast\",\"tags\":[1]}").is_err()
+
+    let map_schema = "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\"}}"
+    assert dagblood.json.validate_schema(map_schema, "{\"a\":1,\"b\":2}").is_ok()
+    assert dagblood.json.validate_schema(map_schema, "{\"a\":\"x\"}").is_err()
+
+    assert dagblood.json.validate_schema("{\"type\":\"bogus\"}", "{}").is_err()
+    assert dagblood.json.validate_schema("{\"enum\":[]}", "1").is_err()
+    assert dagblood.json.validate_schema("{\"additionalProperties\":\"bad\"}", "{}").is_err()
+}
+
+test "strict workflow fail fast unknown keys types and canonical hash" {
+    let bad_wfs = [
+        "{\"name\":\"w\",\"unknown_top\":1,\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"dependsOn\":[\"b\"]}]}",
+        "{\"name\":\"w\",\"concurrency\":{\"max_run\":2},\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"default_retry\":{\"max_attempt\":2},\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"quotas\":{\"token\":10},\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"workspace\":{\"quota\":10},\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"workspace\":{\"initial_files\":[{\"path\":\"a.txt\",\"body\":\"x\"}]},\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"triggers\":[{\"id\":\"t1\",\"kind\":\"http\",\"extra\":1,\"config\":{\"path\":\"p\"}}],\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"skip_if\":{\"step_id\":\"x\",\"field\":\"f\",\"op\":\"==\",\"value\":1,\"extra\":2}}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"rate_limit\":{\"limit\":1,\"period\":\"1s\",\"burst\":2}}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"keyed_rate_limit\":{\"key\":\"k\",\"limit\":1,\"period\":\"1s\",\"extra\":2}}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"tool\":{\"name\":\"a\",\"version\":\"1.0\",\"extra\":1}}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"agent_loop\",\"task\":\"t\",\"config\":{\"maxIterations\":3}}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"sleep\",\"config\":{\"dur\":\"1s\"}}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"state_graph\",\"config\":{\"graph_name\":\"g\",\"entry_node\":\"n1\",\"nodes\":[{\"id\":\"n1\",\"terminal\":true,\"oops\":1}]}}]}",
+        "{\"name\":\"w\",\"steps\":{}}",
+        "{\"name\":\"w\",\"concurrency\":[],\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"labels\":\"x\",\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"retry\":\"fast\"}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"metadata\":[]}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"output_schema\":\"bad\"}]}",
+        "{\"name\":\"w\",\"input_schema\":123,\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"retries\":1.5}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"agent_loop\",\"task\":\"t\",\"config\":{\"max_iterations\":2.5}}]}",
+        "{\"name\":\"w\",\"timeout\":1.5,\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"timeout\":-500,\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"labels\":{\"n\":1},\"steps\":[{\"id\":\"a\",\"task\":\"t\"}]}",
+        "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"task\":\"t\",\"metadata\":{\"k\":true}}]}",
+    ]
+    for bad in bad_wfs {
+        let res: Result<dagblood.dag.WorkflowDef, dagblood.json.JsonError> = try dagblood.dag.parse_workflow_json(bad)
+        assert res is .Err(_)
+    }
+
+    // Multi-byte UTF-8 right after literal start byte must fail cleanly without slicing panic.
+    assert (try dagblood.json.parse_strict("t😀")).is_err()
+    assert (try dagblood.json.parse_strict("f😀")).is_err()
+    assert (try dagblood.json.parse_strict("n😀")).is_err()
+
+    // Enum object comparison uses direct lookup without cloning inside the loop.
+    let obj_enum = "{\"enum\":[{\"a\":1,\"b\":2}]}"
+    assert dagblood.json.validate_schema(obj_enum, "{\"b\":2,\"a\":1}").is_ok()
+    assert dagblood.json.validate_schema(obj_enum, "{\"a\":1,\"b\":3}").is_err()
+
+    // RFC 8785-style canonicalization normalizes -0.0, whole safe floats, and key order.
+    let j_a = "{\"name\":\"c\",\"quotas\":{\"cost\":-0.0,\"tokens\":2.0},\"steps\":[{\"id\":\"s1\",\"task\":\"t\"}]}"
+    let j_b = "{\"steps\":[{\"task\":\"t\",\"id\":\"s1\"}],\"quotas\":{\"tokens\":2,\"cost\":0},\"name\":\"c\"}"
+    assert dagblood.dag.canonical_json(j_a) == dagblood.dag.canonical_json(j_b)
+    assert dagblood.dag.def_hash(j_a) == dagblood.dag.def_hash(j_b)
+
+    // input_schema round-trips through WorkflowDef.to_json().
+    let with_in = "{\"name\":\"inwf\",\"input_schema\":{\"type\":\"object\",\"required\":[\"x\"],\"properties\":{\"x\":{\"type\":\"integer\"}}},\"steps\":[{\"id\":\"s1\",\"task\":\"t\"}]}"
+    let wf1 = dagblood.dag.parse_workflow_json(with_in)?
+    assert !wf1.input_schema_json.is_empty()
+    let wf2 = dagblood.dag.parse_workflow_json(wf1.to_json())?
+    assert wf2.input_schema_json == wf1.input_schema_json
+    assert dagblood.dag.canonical_def_hash(wf1) == dagblood.dag.canonical_def_hash(wf2)
+}
+

@@ -492,7 +492,7 @@ priv fn parse_prune_opts(
     if trimmed.is_empty() {
         return .Ok((default_keep, 0))
     }
-    let parsed = try { dagblood.json.parse(trimmed)? } catch {
+    let parsed = try { dagblood.json.parse_strict(trimmed)? } catch {
         dagblood.json.JsonError { message } => return .Err(dagblood.errors.EngineError.bad_request("invalid JSON body: $message"))
     }
     let keep = match parsed.get("keep_events") {

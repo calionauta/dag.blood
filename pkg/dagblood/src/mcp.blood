@@ -154,7 +154,7 @@ pub fn parse_and_validate_mcp_servers_json(raw: str) -> Result<Vec<McpServerConf
     if trimmed.is_empty() {
         return .Ok([])
     }
-    let parsed = try { dagblood.json.parse(trimmed)? } catch {
+    let parsed = try { dagblood.json.parse_strict(trimmed)? } catch {
         dagblood.json.JsonError { message } => return .Err("malformed JSON: $message")
     }
     let .Arr(items) = parsed else {
@@ -667,7 +667,7 @@ pub fn handle_jsonrpc_request(
     now_ms: i64,
     data_dir: str = "",
 ) -> (u16, str) needs { sql.Db, std.sys.Random, http.Client, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    let parsed = try { dagblood.json.parse(body)? } catch {
+    let parsed = try { dagblood.json.parse_strict(body)? } catch {
         dagblood.json.JsonError { message } => return (400, jsonrpc_err("null", -32700, "parse error: $message"))
     }
     if !(parsed is .Obj(_)) {
@@ -687,7 +687,7 @@ pub fn handle_jsonrpc_request(
     }
     match method {
         "initialize" => {
-            (200, jsonrpc_ok(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"dagblood\",\"version\":\"0.4.1\"}}"))
+            (200, jsonrpc_ok(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"dagblood\",\"version\":\"0.5.0\"}}"))
         }
         "notifications/initialized" => (200, jsonrpc_ok(id_raw, "{}"))
         "tools/list" => {

@@ -40,3 +40,19 @@ pub fn actor_or_system(actor: str) -> str {
     let trimmed = actor.trim()
     if trimmed.is_empty() { "system" } else { trimmed.clone() }
 }
+
+/// Convert ASCII uppercase letters in `s` to lowercase without touching other bytes.
+pub fn to_lower_ascii(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let buf: Vec<u8> = []
+    for b in raw.view_of() {
+        if b >= 'A' && b <= 'Z' {
+            buf.push(b + 32u8)
+        } else {
+            buf.push(b)
+        }
+    }
+    let out = std.text.Builder.new()
+    out.push_utf8_lossy(buf.view_of())
+    out.finish()
+}

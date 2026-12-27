@@ -94,6 +94,69 @@ pub fn json_resp(status: u16, body: str) -> http.Response {
     http.Response.text(status, body.clone()).with_content_type("application/json; charset=utf-8")
 }
 
+/// Build an NDJSON (JSON Lines) HTTP response with UTF-8 content type.
+pub fn ndjson_resp(status: u16, items: Vec<str>) -> http.Response {
+    let out = std.text.Builder.new()
+    for item in items {
+        out.push_str(item)
+        out.push_byte('\n')
+    }
+    http.Response.text(status, out.finish()).with_content_type("application/x-ndjson; charset=utf-8")
+}
+
+/// Resolve whether a list endpoint should return NDJSON (`true`) or a JSON array (`false`).
+/// Explicit `?format=json` overrides an `Accept: application/x-ndjson` header.
+pub fn parse_list_format(query: str, accept_header: Option<str>) -> Result<bool, dagblood.errors.EngineError> {
+    let raw_fmt = (dagblood.html.query_param(query, "format") ?? "").trim().clone()
+    let fmt = dagblood.text.to_lower_ascii(raw_fmt)
+    if fmt == "ndjson" || fmt == "jsonl" {
+        return .Ok(true)
+    }
+    if fmt == "json" {
+        return .Ok(false)
+    }
+    if fmt.is_empty() {
+        return .Ok(match accept_header {
+            .Some(a) => {
+                let al = dagblood.text.to_lower_ascii(a)
+                al.contains("application/x-ndjson") || al.contains("application/jsonl")
+            }
+            .None => false,
+        })
+    }
+    .Err(dagblood.errors.EngineError.bad_request("invalid format '$raw_fmt': expected 'json', 'ndjson', or 'jsonl'"))
+}
+
+/// Parse bounded pagination parameters (`?limit=` and `?<cursor_param>=`) for list endpoints.
+pub fn parse_list_bounds(
+    query: str,
+    cursor_param: str,
+    default_limit: i64,
+    max_limit: i64,
+) -> Result<(i64, i64), dagblood.errors.EngineError> {
+    let raw_limit = (dagblood.html.query_param(query, "limit") ?? "").trim().clone()
+    let limit = if raw_limit.is_empty() {
+        default_limit
+    } else {
+        let parsed_limit: Option<i64> = try std.num.parse_i64(raw_limit)
+        match parsed_limit {
+            .Some(n) if n >= 1 && n <= max_limit => n
+            _ => return .Err(dagblood.errors.EngineError.bad_request("invalid limit '$raw_limit': expected integer in 1..=$max_limit")),
+        }
+    }
+    let raw_cur = (dagblood.html.query_param(query, cursor_param) ?? "").trim().clone()
+    let cursor = if raw_cur.is_empty() {
+        0i64
+    } else {
+        let parsed_cur: Option<i64> = try std.num.parse_i64(raw_cur)
+        match parsed_cur {
+            .Some(n) if n >= 0 => n
+            _ => return .Err(dagblood.errors.EngineError.bad_request("invalid $cursor_param '$raw_cur': expected non-negative integer")),
+        }
+    }
+    .Ok((limit, cursor))
+}
+
 /// Convert a typed `EngineError` into its canonical HTTP JSON response.
 pub fn err_resp(err: dagblood.errors.EngineError) -> http.Response {
     json_resp(err.status, err.to_json())
@@ -105,13 +168,17 @@ pub fn internal_db_err_resp() -> http.Response {
     json_resp(500, std.json.encode(dto))
 }
 
-/// Parse a JSON request body preserving the exact parser diagnostic on `400 bad_json`.
+/// Parse a JSON request body strictly as a JSON object, preserving the exact parser diagnostic on `400 bad_json`.
 pub fn parse_json_object(body: str) -> Result<dagblood.json.JsonVal, http.Response> {
-    let parsed = try { dagblood.json.parse(body)? } catch {
+    let parsed = try { dagblood.json.parse_strict(body)? } catch {
         dagblood.json.JsonError { message } => {
             let dto = ErrorDto { error: "bad_json", message }
             return .Err(json_resp(400, std.json.encode(dto)))
         }
+    }
+    if !(parsed is .Obj(_)) {
+        let dto = ErrorDto { error: "bad_json", message: "expected JSON object" }
+        return .Err(json_resp(400, std.json.encode(dto)))
     }
     .Ok(parsed)
 }

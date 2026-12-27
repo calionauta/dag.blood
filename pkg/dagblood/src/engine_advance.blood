@@ -1223,17 +1223,28 @@ pub fn materialize_planner_steps(
     output_json: str,
     now_ms: i64,
 ) needs { sql.Db } fails { sql.Error } {
-    let parsed = try { dagblood.json.parse(output_json)? } catch { _ => return }
+    let parsed = try { dagblood.json.parse_strict(output_json)? } catch {
+        dagblood.json.JsonError { message } => {
+            dagblood.store.append_event(run_id, planner_step_id, "planner.rejected", 1, 0, "{\"reason\":${dagblood.json.quote("invalid planner JSON: $message")}}", now_ms)?
+            return
+        }
+    }
     let .Some(.Arr(step_vals)) = parsed.get("steps") else { return }
     let candidates: Vec<(dagblood.dag.StepDef, str)> = []
     for sv in step_vals {
-        let raw_step = sv.to_json()
-        let sdef = try { dagblood.dag.parse_step_json(raw_step)? } catch {
+        let sdef = try { dagblood.dag.parse_step_val(sv)? } catch {
             dagblood.json.JsonError { message } => {
                 dagblood.store.append_event(run_id, planner_step_id, "planner.rejected", 1, 0, "{\"reason\":${dagblood.json.quote(message)}}", now_ms)?
                 return
             }
         }
+        try { dagblood.dag.validate_step_standalone(sdef, .Some(sv.dup()))? } catch {
+            dagblood.dag.ValidationError { message } => {
+                dagblood.store.append_event(run_id, planner_step_id, "planner.rejected", 1, 0, "{\"reason\":${dagblood.json.quote(message)}}", now_ms)?
+                return
+            }
+        }
+        let raw_step = dagblood.dag.canonical_json_from_val(sv)
         candidates.push((move sdef, raw_step))
     }
     if candidates.is_empty() { return }

@@ -578,6 +578,7 @@ pub struct WorkflowDef {
     pub middleware_json: str = "[]",
     pub workspace: Option<WorkspaceConfig> = .None,
     pub quotas: Option<QuotaConfig> = .None,
+    pub input_schema_json: str = "",
 }
 
 pub fn WorkflowDef.dup(wf: WorkflowDef) -> WorkflowDef {
@@ -611,6 +612,7 @@ pub fn WorkflowDef.dup(wf: WorkflowDef) -> WorkflowDef {
         middleware_json: wf.middleware_json.clone(),
         workspace: move workspace,
         quotas: wf.quotas,
+        input_schema_json: wf.input_schema_json.clone(),
     }
 }
 
@@ -645,12 +647,68 @@ pub fn WorkflowDef.find_step(wf: WorkflowDef, step_id: str) -> Option<StepDef> {
     .None
 }
 
+pub const WORKFLOW_JSON_MAX_BYTES: u64 = 1_048_576
+pub const WORKFLOW_JSON_MAX_NODES: u64 = 32_768
+
+/// Single-parse workflow bundle carrying the typed definition, parsed AST, canonical JSON, and BLAKE3 hash.
+pub struct ParsedWorkflow {
+    pub wf: WorkflowDef,
+    pub root: dagblood.json.JsonVal,
+    pub canonical_json: str,
+    pub def_hash: str,
+}
+
+priv fn workflow_parse_limits() -> dagblood.json.JsonParseLimits {
+    dagblood.json.JsonParseLimits {
+        max_bytes: WORKFLOW_JSON_MAX_BYTES,
+        max_depth: 64,
+        max_nodes: WORKFLOW_JSON_MAX_NODES,
+    }
+}
+
+priv fn write_canonical_num(f: f64, mut out: std.text.Builder) {
+    if (f - f) != 0.0 {
+        out.push_str("null")
+        return
+    }
+    if f == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    if f.trunc() == f && f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 {
+        out.push_str("${f.to_i64()}")
+        return
+    }
+    out.push_str("$f")
+}
+
+priv fn sort_entry_indices(entries: Vec<(str, dagblood.json.JsonVal)>) -> Vec<u64> {
+    let n = entries.len()
+    let order: Vec<u64> = []
+    for idx in 0..n {
+        order.push(idx)
+    }
+    let i: u64 = 1
+    while i < n {
+        let cur = order[i]
+        let cur_k = entries[cur].0
+        let j = i
+        while j > 0 && entries[order[j - 1]].0 > cur_k {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = cur
+        i += 1
+    }
+    move order
+}
+
 priv fn write_canonical_json(v: dagblood.json.JsonVal, mut out: std.text.Builder) {
     match v {
         .Null => out.push_str("null")
         .Bool(b) => out.push_str(if b { "true" } else { "false" })
         .Int(n) => out.push_str("$n")
-        .Num(f) => out.push_str("$f")
+        .Num(f) => write_canonical_num(f, mut out)
         .Str(s) => out.push_str(dagblood.json.quote(s))
         .Arr(items) => {
             out.push_byte('[')
@@ -661,33 +719,25 @@ priv fn write_canonical_json(v: dagblood.json.JsonVal, mut out: std.text.Builder
             out.push_byte(']')
         }
         .Obj(entries) => {
-            let sorted: Vec<(str, dagblood.json.JsonVal)> = []
-            for e in entries {
-                sorted.push((e.0.clone(), e.1.dup()))
-            }
-            let n = sorted.len()
-            let i: u64 = 1
-            while i < n {
-                let cur_k = sorted[i].0.clone()
-                let cur_v = sorted[i].1.dup()
-                let j = i
-                while j > 0 && sorted[j - 1].0 > cur_k {
-                    sorted[j] = (sorted[j - 1].0.clone(), sorted[j - 1].1.dup())
-                    j -= 1
-                }
-                sorted[j] = (cur_k, cur_v)
-                i += 1
-            }
+            let order = sort_entry_indices(entries)
             out.push_byte('{')
-            for k in 0..n {
+            for k in 0..order.len() {
                 if k > 0 { out.push_byte(',') }
-                out.push_str(dagblood.json.quote(sorted[k].0))
+                let idx = order[k]
+                out.push_str(dagblood.json.quote(entries[idx].0))
                 out.push_byte(':')
-                write_canonical_json(sorted[k].1.dup(), mut out)
+                write_canonical_json(entries[idx].1.dup(), mut out)
             }
             out.push_byte('}')
         }
     }
+}
+
+/// Produce deterministic compact JSON directly from an already-parsed `JsonVal`.
+pub fn canonical_json_from_val(v: dagblood.json.JsonVal) -> str {
+    let out = std.text.Builder.new()
+    write_canonical_json(v, mut out)
+    out.finish()
 }
 
 /// Produce deterministic compact JSON with lexicographically sorted object keys.
@@ -695,57 +745,201 @@ priv fn write_canonical_json(v: dagblood.json.JsonVal, mut out: std.text.Builder
 pub fn canonical_json(raw: str) -> str {
     let parsed: Option<dagblood.json.JsonVal> = try dagblood.json.parse(raw)
     match parsed {
-        .Some(v) => {
-            let out = std.text.Builder.new()
-            write_canonical_json(v, mut out)
-            out.finish()
-        }
+        .Some(v) => canonical_json_from_val(v)
         .None => raw.trim().clone(),
     }
 }
 
 /// Compute a deterministic BLAKE3 hex hash for a workflow definition JSON.
-/// Canonicalizes object key order and whitespace so cosmetic changes do not mint spurious revisions.
+/// Canonicalizes object key order, numbers, and whitespace so cosmetic changes do not mint spurious revisions.
 pub fn def_hash(def_json: str) -> str {
-    let canon = canonical_json(def_json)
-    let raw = std.bytes.of_str(canon)
-    let digest = std.hash.blake3(raw.view_of())
-    dagblood.html.to_hex(digest)
+    let canonical = canonical_json(def_json)
+    dagblood.snapshots.blake3_hex(std.bytes.of_str(canonical).view_of())
 }
 
 /// Compute a deterministic canonical BLAKE3 hex hash from a parsed `WorkflowDef`.
 pub fn canonical_def_hash(wf: WorkflowDef) -> str {
-    def_hash(wf.to_json())
+    let raw = wf.to_json()
+    let canonical = match (try dagblood.json.parse_strict(raw)) {
+        .Ok(v) => canonical_json_from_val(v)
+        .Err(_) => canonical_json(raw),
+    }
+    dagblood.snapshots.blake3_hex(std.bytes.of_str(canonical).view_of())
 }
 
-/// Parse a duration JSON field which may be a Go duration string ("5m") or integer ms.
-priv fn parse_duration_field(obj: dagblood.json.JsonVal, key: str) -> i64 fails { dagblood.json.JsonError } {
+priv fn str_in_allowed(allowed: Vec<str>, key: str) -> bool {
+    for a in allowed {
+        if a == key { return true }
+    }
+    false
+}
+
+priv fn reject_unknown_keys(
+    v: dagblood.json.JsonVal,
+    allowed: Vec<str>,
+    ctx: str,
+) fails { dagblood.json.JsonError } {
+    let .Obj(entries) = v else {
+        fail dagblood.json.JsonError { message: "$ctx must be a JSON object" }
+    }
+    for e in entries {
+        if !str_in_allowed(allowed, e.0) {
+            fail dagblood.json.JsonError { message: "$ctx: unknown field '${e.0}'" }
+        }
+    }
+}
+
+priv fn opt_str(
+    obj: dagblood.json.JsonVal,
+    key: str,
+    fallback: str,
+    ctx: str,
+) -> str fails { dagblood.json.JsonError } {
+    match obj.get(key) {
+        .None | .Some(.Null) => fallback.clone()
+        .Some(.Str(s)) => s.clone()
+        .Some(_) => fail dagblood.json.JsonError { message: "$ctx: field '$key' must be a string" },
+    }
+}
+
+priv fn opt_i64(
+    obj: dagblood.json.JsonVal,
+    key: str,
+    fallback: i64,
+    ctx: str,
+) -> i64 fails { dagblood.json.JsonError } {
+    match obj.get_i64_strict(key) {
+        .Ok(.Some(n)) => n
+        .Ok(.None) => fallback
+        .Err(_) => fail dagblood.json.JsonError { message: "$ctx: field '$key' must be an integer" },
+    }
+}
+
+priv fn opt_f64(
+    obj: dagblood.json.JsonVal,
+    key: str,
+    fallback: f64,
+    ctx: str,
+) -> f64 fails { dagblood.json.JsonError } {
+    match obj.get(key) {
+        .None | .Some(.Null) => fallback
+        .Some(.Int(n)) => n.to_f64()
+        .Some(.Num(f)) if (f - f) == 0.0 => f
+        .Some(_) => fail dagblood.json.JsonError { message: "$ctx: field '$key' must be a finite number" },
+    }
+}
+
+priv fn opt_bool(
+    obj: dagblood.json.JsonVal,
+    key: str,
+    fallback: bool,
+    ctx: str,
+) -> bool fails { dagblood.json.JsonError } {
+    match obj.get(key) {
+        .None | .Some(.Null) => fallback
+        .Some(.Bool(b)) => b
+        .Some(_) => fail dagblood.json.JsonError { message: "$ctx: field '$key' must be a boolean" },
+    }
+}
+
+priv fn ensure_obj(
+    v: dagblood.json.JsonVal,
+    ctx: str,
+) fails { dagblood.json.JsonError } {
+    if !(v is .Obj(_)) {
+        fail dagblood.json.JsonError { message: "$ctx must be a JSON object" }
+    }
+}
+
+priv fn opt_obj_field(
+    obj: dagblood.json.JsonVal,
+    key: str,
+    ctx: str,
+) -> Option<dagblood.json.JsonVal> fails { dagblood.json.JsonError } {
+    match obj.get(key) {
+        .None | .Some(.Null) => .None
+        .Some(v) if v is .Obj(_) => .Some(v)
+        .Some(_) => fail dagblood.json.JsonError { message: "$ctx: field '$key' must be a JSON object" },
+    }
+}
+
+priv fn parse_str_map_field(
+    obj: dagblood.json.JsonVal,
+    key: str,
+    ctx: str,
+) -> Vec<(str, str)> fails { dagblood.json.JsonError } {
+    let out: Vec<(str, str)> = []
+    match opt_obj_field(obj, key, ctx)? {
+        .None => move out
+        .Some(.Obj(entries)) => {
+            for e in entries {
+                match e.1 {
+                    .Str(s) => out.push((e.0.clone(), s.clone()))
+                    _ => fail dagblood.json.JsonError { message: "$ctx: field '$key.${e.0}' must be a string" },
+                }
+            }
+            move out
+        }
+        .Some(_) => move out,
+    }
+}
+
+/// Strictly parse a standalone JSON object whose values must all be strings.
+pub fn parse_str_map_strict(raw: str, ctx: str) -> Result<Vec<(str, str)>, dagblood.json.JsonError> {
+    let v = match (try dagblood.json.parse_strict(raw)) {
+        .Ok(val) => val
+        .Err(e) => return .Err(dagblood.json.JsonError { message: "$ctx: ${e.message}" }),
+    }
+    let .Obj(entries) = v else {
+        return .Err(dagblood.json.JsonError { message: "$ctx must be a JSON object" })
+    }
+    let out: Vec<(str, str)> = []
+    for e in entries {
+        match e.1 {
+            .Str(s) => out.push((e.0.clone(), s.clone()))
+            _ => return .Err(dagblood.json.JsonError { message: "$ctx.${e.0} must be a string" }),
+        }
+    }
+    .Ok(move out)
+}
+
+/// Parse a duration JSON field which may be a Go duration string ("5m") or non-negative integer ms.
+priv fn parse_duration_field(
+    obj: dagblood.json.JsonVal,
+    key: str,
+    ctx: str,
+) -> i64 fails { dagblood.json.JsonError } {
     match obj.get(key) {
         .None | .Some(.Null) => 0
-        .Some(.Int(n)) => n
-        .Some(.Num(f)) => f.to_i64()
+        .Some(.Int(n)) => {
+            if n < 0 {
+                fail dagblood.json.JsonError { message: "$ctx: field '$key' must be >= 0" }
+            }
+            n
+        }
         .Some(.Str(s)) => {
             if s.trim().is_empty() {
                 0
             } else {
                 try { dagblood.duration.parse_ms(s)? } catch {
-                    dagblood.duration.DurationError { message } => fail dagblood.json.JsonError { message: "field '$key': $message" }
+                    dagblood.duration.DurationError { message } => fail dagblood.json.JsonError { message: "$ctx: field '$key': $message" }
                 }
             }
         }
-        _ => fail dagblood.json.JsonError { message: "field '$key' must be a duration string or integer ms" }
+        _ => fail dagblood.json.JsonError { message: "$ctx: field '$key' must be a duration string or integer ms" },
     }
 }
 
-priv fn parse_retry_policy(v: dagblood.json.JsonVal) -> RetryPolicy fails { dagblood.json.JsonError } {
-    let max_attempts = v.i64_or("max_attempts", 0)
-    let strat_str = v.str_or("strategy", "fixed")
+priv fn parse_retry_policy(v: dagblood.json.JsonVal, ctx: str) -> RetryPolicy fails { dagblood.json.JsonError } {
+    reject_unknown_keys(v, ["max_attempts", "strategy", "initial_delay", "max_delay", "multiplier"], ctx)?
+    let max_attempts = opt_i64(v, "max_attempts", 0, ctx)?
+    let strat_str = opt_str(v, "strategy", "fixed", ctx)?
     let .Some(strategy) = RetryStrategy.parse(strat_str) else {
-        fail dagblood.json.JsonError { message: "unknown retry strategy: $strat_str" }
+        fail dagblood.json.JsonError { message: "$ctx: unknown retry strategy: $strat_str" }
     }
-    let initial_delay_ms = parse_duration_field(v, "initial_delay")?
-    let max_delay_ms = parse_duration_field(v, "max_delay")?
-    let multiplier = v.get_f64("multiplier") ?? 0.0
+    let initial_delay_ms = parse_duration_field(v, "initial_delay", ctx)?
+    let max_delay_ms = parse_duration_field(v, "max_delay", ctx)?
+    let multiplier = opt_f64(v, "multiplier", 0.0, ctx)?
     RetryPolicy {
         max_attempts,
         strategy,
@@ -755,70 +949,115 @@ priv fn parse_retry_policy(v: dagblood.json.JsonVal) -> RetryPolicy fails { dagb
     }
 }
 
-pub fn parse_agent_loop_config(config_json: str) -> AgentLoopConfig fails { dagblood.json.JsonError } {
-    let v = dagblood.json.parse(config_json)?
-    AgentLoopConfig {
-        max_iterations: v.i64_or("max_iterations", 0),
-        max_duration_ms: parse_duration_field(v, "max_duration")?,
-        loop_delay_ms: parse_duration_field(v, "loop_delay")?,
-        budget_warn_at: v.i64_or("budget_warn_at", 0),
-        budget_force_at: v.i64_or("budget_force_at", 0),
+priv fn validate_common_step_config_val(
+    v: dagblood.json.JsonVal,
+    ctx: str,
+    check_unknown: bool,
+) fails { dagblood.json.JsonError } {
+    if check_unknown {
+        reject_unknown_keys(v, ["max_retries", "effect_max_retries", "budget_warn_at", "budget_force_at"], ctx)?
     }
+    let _ = opt_i64(v, "max_retries", 0, ctx)?
+    let _ = opt_i64(v, "effect_max_retries", 0, ctx)?
+    let _ = opt_i64(v, "budget_warn_at", 0, ctx)?
+    let _ = opt_i64(v, "budget_force_at", 0, ctx)?
+}
+
+pub fn parse_agent_loop_config_val(v: dagblood.json.JsonVal) -> AgentLoopConfig fails { dagblood.json.JsonError } {
+    let ctx = "agent_loop config"
+    reject_unknown_keys(v, ["max_iterations", "max_duration", "loop_delay", "budget_warn_at", "budget_force_at", "max_retries", "effect_max_retries"], ctx)?
+    validate_common_step_config_val(v, ctx, false)?
+    AgentLoopConfig {
+        max_iterations: opt_i64(v, "max_iterations", 0, ctx)?,
+        max_duration_ms: parse_duration_field(v, "max_duration", ctx)?,
+        loop_delay_ms: parse_duration_field(v, "loop_delay", ctx)?,
+        budget_warn_at: opt_i64(v, "budget_warn_at", 0, ctx)?,
+        budget_force_at: opt_i64(v, "budget_force_at", 0, ctx)?,
+    }
+}
+
+pub fn parse_agent_loop_config(config_json: str) -> AgentLoopConfig fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse_strict(config_json)?
+    parse_agent_loop_config_val(v)?
+}
+
+pub fn parse_map_config_val(v: dagblood.json.JsonVal) -> MapConfig fails { dagblood.json.JsonError } {
+    let ctx = "map config"
+    reject_unknown_keys(v, ["items_path", "max_retries", "effect_max_retries", "budget_warn_at", "budget_force_at"], ctx)?
+    validate_common_step_config_val(v, ctx, false)?
+    MapConfig { items_path: opt_str(v, "items_path", "", ctx)? }
 }
 
 pub fn parse_map_config(config_json: str) -> MapConfig fails { dagblood.json.JsonError } {
     if config_json.trim().is_empty() {
         return MapConfig {}
     }
-    let v = dagblood.json.parse(config_json)?
-    MapConfig { items_path: v.str_or("items_path", "") }
+    let v = dagblood.json.parse_strict(config_json)?
+    parse_map_config_val(v)?
 }
 
-pub fn parse_sleep_config(config_json: str) -> SleepConfig fails { dagblood.json.JsonError } {
-    let v = dagblood.json.parse(config_json)?
+pub fn parse_sleep_config_val(v: dagblood.json.JsonVal) -> SleepConfig fails { dagblood.json.JsonError } {
+    let ctx = "sleep config"
+    reject_unknown_keys(v, ["duration", "cron", "until_input_path", "cron_timezone", "cron_timezone_input_path"], ctx)?
     SleepConfig {
-        duration_ms: parse_duration_field(v, "duration")?,
-        cron: v.str_or("cron", ""),
-        until_input_path: v.str_or("until_input_path", ""),
-        cron_timezone: v.str_or("cron_timezone", ""),
-        cron_timezone_input_path: v.str_or("cron_timezone_input_path", ""),
+        duration_ms: parse_duration_field(v, "duration", ctx)?,
+        cron: opt_str(v, "cron", "", ctx)?,
+        until_input_path: opt_str(v, "until_input_path", "", ctx)?,
+        cron_timezone: opt_str(v, "cron_timezone", "", ctx)?,
+        cron_timezone_input_path: opt_str(v, "cron_timezone_input_path", "", ctx)?,
     }
 }
 
-priv fn parse_opt_str_field(
-    obj: dagblood.json.JsonVal,
-    key: str,
-) -> str fails { dagblood.json.JsonError } {
-    match obj.get(key) {
-        .None | .Some(.Null) => ""
-        .Some(.Str(s)) => s.clone()
-        _ => fail dagblood.json.JsonError { message: "field '$key' must be a string" }
+pub fn parse_sleep_config(config_json: str) -> SleepConfig fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse_strict(config_json)?
+    parse_sleep_config_val(v)?
+}
+
+pub fn parse_sub_workflow_config_val(v: dagblood.json.JsonVal) -> SubWorkflowConfig fails { dagblood.json.JsonError } {
+    let ctx = "sub_workflow config"
+    reject_unknown_keys(v, ["workflow", "workflows", "wait_mode", "input_path"], ctx)?
+    let (workflows, has_workflows) = parse_opt_str_array_field(v, "workflows", ctx)?
+    SubWorkflowConfig {
+        workflow: opt_str(v, "workflow", "", ctx)?,
+        workflows: move workflows,
+        has_workflows,
+        wait_mode: opt_str(v, "wait_mode", "", ctx)?,
+        input_path: opt_str(v, "input_path", "", ctx)?,
     }
 }
 
 pub fn parse_sub_workflow_config(config_json: str) -> SubWorkflowConfig fails { dagblood.json.JsonError } {
-    let v = dagblood.json.parse(config_json)?
-    let (workflows, has_workflows) = parse_opt_str_array_field(v, "workflows")?
-    let wait_mode = parse_opt_str_field(v, "wait_mode")?
-    SubWorkflowConfig {
-        workflow: v.str_or("workflow", ""),
-        workflows: move workflows,
-        has_workflows,
-        wait_mode,
-        input_path: v.str_or("input_path", ""),
+    let v = dagblood.json.parse_strict(config_json)?
+    parse_sub_workflow_config_val(v)?
+}
+
+pub fn parse_wait_for_event_config_val(v: dagblood.json.JsonVal) -> WaitForEventConfig fails { dagblood.json.JsonError } {
+    let ctx = "wait_for_event config"
+    reject_unknown_keys(v, ["signal", "event", "signals", "wait_mode", "timeout"], ctx)?
+    let (signals, has_signals) = parse_opt_str_array_field(v, "signals", ctx)?
+    let primary = opt_str(v, "signal", "", ctx)?
+    let signal = if !primary.is_empty() { primary } else { opt_str(v, "event", "", ctx)? }
+    WaitForEventConfig {
+        signal,
+        signals: move signals,
+        has_signals,
+        wait_mode: opt_str(v, "wait_mode", "", ctx)?,
+        timeout_ms: parse_duration_field(v, "timeout", ctx)?,
     }
 }
 
 pub fn parse_wait_for_event_config(config_json: str) -> WaitForEventConfig fails { dagblood.json.JsonError } {
-    let v = dagblood.json.parse(config_json)?
-    let (signals, has_signals) = parse_opt_str_array_field(v, "signals")?
-    let wait_mode = parse_opt_str_field(v, "wait_mode")?
-    WaitForEventConfig {
-        signal: v.str_or("signal", v.str_or("event", "")),
-        signals: move signals,
-        has_signals,
-        wait_mode,
-        timeout_ms: parse_duration_field(v, "timeout")?,
+    let v = dagblood.json.parse_strict(config_json)?
+    parse_wait_for_event_config_val(v)?
+}
+
+pub fn parse_approval_config_val(v: dagblood.json.JsonVal) -> ApprovalConfig fails { dagblood.json.JsonError } {
+    let ctx = "approval config"
+    reject_unknown_keys(v, ["timeout", "subject", "description"], ctx)?
+    ApprovalConfig {
+        timeout_ms: parse_duration_field(v, "timeout", ctx)?,
+        subject: opt_str(v, "subject", "", ctx)?,
+        description: opt_str(v, "description", "", ctx)?,
     }
 }
 
@@ -826,11 +1065,25 @@ pub fn parse_approval_config(config_json: str) -> ApprovalConfig fails { dagbloo
     if config_json.trim().is_empty() {
         return ApprovalConfig {}
     }
-    let v = dagblood.json.parse(config_json)?
-    ApprovalConfig {
-        timeout_ms: parse_duration_field(v, "timeout")?,
-        subject: v.str_or("subject", ""),
-        description: v.str_or("description", ""),
+    let v = dagblood.json.parse_strict(config_json)?
+    parse_approval_config_val(v)?
+}
+
+pub fn parse_respond_config_val(v: dagblood.json.JsonVal) -> RespondConfig fails { dagblood.json.JsonError } {
+    let ctx = "respond config"
+    reject_unknown_keys(v, ["status", "content_type", "body_from", "body", "headers"], ctx)?
+    let headers = parse_str_map_field(v, "headers", ctx)?
+    let body_lit = match v.get("body") {
+        .Some(.Str(s)) => s.clone()
+        .Some(other) => other.to_json()
+        .None => ""
+    }
+    RespondConfig {
+        status: opt_i64(v, "status", 200, ctx)?,
+        content_type: opt_str(v, "content_type", "application/json", ctx)?,
+        body_from: opt_str(v, "body_from", "", ctx)?,
+        body_literal: body_lit,
+        headers: move headers,
     }
 }
 
@@ -838,56 +1091,34 @@ pub fn parse_respond_config(config_json: str) -> RespondConfig fails { dagblood.
     if config_json.trim().is_empty() {
         return RespondConfig {}
     }
-    let v = dagblood.json.parse(config_json)?
-    let headers: Vec<(str, str)> = []
-    if v.get("headers") is .Some(.Obj(entries)) {
-        for e in entries {
-            match e.1 {
-                .Str(s) => headers.push((e.0.clone(), s.clone()))
-                other => headers.push((e.0.clone(), other.to_json()))
-            }
-        }
-    }
-    let body_lit = match v.get("body") {
-        .Some(.Str(s)) => s.clone()
-        .Some(other) => other.to_json()
-        .None => ""
-    }
-    RespondConfig {
-        status: v.i64_or("status", 200),
-        content_type: v.str_or("content_type", "application/json"),
-        body_from: v.str_or("body_from", ""),
-        body_literal: body_lit,
-        headers: move headers,
+    let v = dagblood.json.parse_strict(config_json)?
+    parse_respond_config_val(v)?
+}
+
+priv fn parse_state_graph_node(item: dagblood.json.JsonVal) -> StateGraphNodeSpec fails { dagblood.json.JsonError } {
+    let ctx = "state_graph.nodes[]"
+    reject_unknown_keys(item, ["id", "task", "next_node", "pause_before", "terminal"], ctx)?
+    StateGraphNodeSpec {
+        id: opt_str(item, "id", "", ctx)?,
+        task: opt_str(item, "task", "", ctx)?,
+        next_node: opt_str(item, "next_node", "", ctx)?,
+        pause_before: opt_bool(item, "pause_before", false, ctx)?,
+        terminal: opt_bool(item, "terminal", false, ctx)?,
     }
 }
 
-/// Parse a `StateGraphStepConfig` from JSON text.
-pub fn parse_state_graph_config(config_json: str) -> StateGraphStepConfig fails { dagblood.json.JsonError } {
-    if config_json.trim().is_empty() {
-        fail dagblood.json.JsonError { message: "state_graph config must not be empty" }
-    }
-    let v = dagblood.json.parse(config_json)?
-    if !(v is .Obj(_)) {
-        fail dagblood.json.JsonError { message: "state_graph config must be a JSON object" }
-    }
-    let graph_name = v.str_or("graph_name", "")
-    let entry_node = v.str_or("entry_node", "")
-    let max_steps = v.i64_or("max_steps", 16)
+/// Parse a `StateGraphStepConfig` directly from an already-parsed JSON object.
+pub fn parse_state_graph_config_val(v: dagblood.json.JsonVal) -> StateGraphStepConfig fails { dagblood.json.JsonError } {
+    let ctx = "state_graph config"
+    reject_unknown_keys(v, ["graph_name", "entry_node", "max_steps", "nodes"], ctx)?
+    let graph_name = opt_str(v, "graph_name", "", ctx)?
+    let entry_node = opt_str(v, "entry_node", "", ctx)?
+    let max_steps = opt_i64(v, "max_steps", 16, ctx)?
     let nodes: Vec<StateGraphNodeSpec> = []
     match v.get("nodes") {
         .Some(.Arr(items)) => {
             for item in items {
-                if !(item is .Obj(_)) {
-                    fail dagblood.json.JsonError { message: "state_graph.nodes entries must be objects" }
-                }
-                nodes.push(StateGraphNodeSpec {
-                    id: item.str_or("id", ""),
-                    task: item.str_or("task", ""),
-                    next_node: item.str_or("next_node", ""),
-                    pause_before: item.bool_or("pause_before", false),
-                    terminal: item.bool_or("terminal", false),
-                })
+                nodes.push(parse_state_graph_node(item)?)
             }
         }
         .None | .Some(.Null) => ()
@@ -901,83 +1132,133 @@ pub fn parse_state_graph_config(config_json: str) -> StateGraphStepConfig fails 
     }
 }
 
-/// Parse a `WorkflowDef` from JSON text.
-// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
-pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonError } {
-    let v = dagblood.json.parse(raw)?
-    if !(v is .Obj(_)) {
-        fail dagblood.json.JsonError { message: "workflow definition must be a JSON object" }
+/// Parse a `StateGraphStepConfig` from JSON text.
+pub fn parse_state_graph_config(config_json: str) -> StateGraphStepConfig fails { dagblood.json.JsonError } {
+    if config_json.trim().is_empty() {
+        fail dagblood.json.JsonError { message: "state_graph config must not be empty" }
     }
-    let name = v.str_or("name", "")
-    let version = v.str_or("version", "1.0")
-    let timeout_ms = parse_duration_field(v, "timeout")?
-    let priority = v.i64_or("priority", 0)
+    let v = dagblood.json.parse_strict(config_json)?
+    parse_state_graph_config_val(v)?
+}
 
-    let default_retry: Option<RetryPolicy> = match v.get("default_retry") {
-        .Some(rv) if !(rv is .Null) => .Some(parse_retry_policy(rv)?)
-        _ => .None
+priv fn validate_step_config_shape(
+    step_id: str,
+    step_type: StepType,
+    cfg: dagblood.json.JsonVal,
+) fails { dagblood.json.JsonError } {
+    let ctx = "step '$step_id' config"
+    ensure_obj(cfg, ctx)?
+    match step_type {
+        .Normal | .Agent | .Planner => validate_common_step_config_val(cfg, ctx, true)?
+        .AgentLoop => { let _ = parse_agent_loop_config_val(cfg)? }
+        .Map => { let _ = parse_map_config_val(cfg)? }
+        .Sleep => { let _ = parse_sleep_config_val(cfg)? }
+        .SubWorkflow => { let _ = parse_sub_workflow_config_val(cfg)? }
+        .WaitForEvent => { let _ = parse_wait_for_event_config_val(cfg)? }
+        .Approval => { let _ = parse_approval_config_val(cfg)? }
+        .Respond => { let _ = parse_respond_config_val(cfg)? }
+        .StateGraph => { let _ = parse_state_graph_config_val(cfg)? }
     }
+}
 
-    let concurrency = match v.get("concurrency") {
-        .Some(cv) if cv is .Obj(_) => ConcurrencyLimit {
-            max_runs: cv.i64_or("max_runs", 0),
-            max_steps: cv.i64_or("max_steps", 0),
-        }
-        _ => ConcurrencyLimit {}
-    }
-
-    let (cancel_on, _) = parse_opt_str_array_field(v, "cancel_on")?
-
-    let labels: Vec<(str, str)> = []
-    if v.get("labels") is .Some(.Obj(entries)) {
-        for e in entries {
-            match e.1 {
-                .Str(s) => labels.push((e.0.clone(), s.clone()))
-                other => labels.push((e.0.clone(), other.to_json()))
-            }
-        }
-    }
-
+priv fn parse_wf_triggers(v: dagblood.json.JsonVal) -> Vec<TriggerDef> fails { dagblood.json.JsonError } {
     let triggers: Vec<TriggerDef> = []
     match v.get("triggers") {
-        .None | .Some(.Null) => ()
+        .None | .Some(.Null) => move triggers
         .Some(.Arr(items)) => {
             for item in items {
-                if !(item is .Obj(_)) {
-                    fail dagblood.json.JsonError { message: "each trigger must be a JSON object" }
+                let ctx = "trigger"
+                ensure_obj(item, ctx)?
+                let has_nested_cfg = match item.get("config") {
+                    .Some(c) if !(c is .Null) => {
+                        ensure_obj(c, "trigger.config")?
+                        true
+                    }
+                    _ => false,
                 }
-                let kind = item.str_or("kind", item.str_or("type", ""))
-                let id = item.str_or("id", "")
-                let enabled = item.bool_or("enabled", true)
+                if has_nested_cfg {
+                    reject_unknown_keys(item, ["id", "kind", "type", "enabled", "config"], ctx)?
+                } else {
+                    reject_unknown_keys(item, ["id", "kind", "type", "enabled", "cron", "expr", "schedule", "timezone", "tz", "path", "method", "timeout", "subject", "filter", "source_workflow", "workflow", "status", "event", "event_type", "pattern"], ctx)?
+                }
+                let k1 = opt_str(item, "kind", "", ctx)?
+                let kind = if !k1.is_empty() { k1 } else { opt_str(item, "type", "", ctx)? }
+                let id = opt_str(item, "id", "", ctx)?
+                let enabled = opt_bool(item, "enabled", true, ctx)?
                 let cfg = match item.get("config") {
                     .Some(c) if !(c is .Null) => c.to_json()
                     _ => item.to_json()
                 }
                 triggers.push(TriggerDef { id, kind, config_json: cfg, enabled })
             }
+            move triggers
         }
-        _ => fail dagblood.json.JsonError { message: "field 'triggers' must be an array of objects" },
+        _ => {
+            fail dagblood.json.JsonError { message: "field 'triggers' must be an array of objects" }
+            move triggers
+        }
     }
+}
 
-    let steps: Vec<StepDef> = []
-    if v.get("steps") is .Some(.Arr(items)) {
-        for item in items {
-            if !(item is .Obj(_)) {
-                fail dagblood.json.JsonError { message: "each step must be a JSON object" }
+priv fn parse_wf_concurrency(v: dagblood.json.JsonVal) -> ConcurrencyLimit fails { dagblood.json.JsonError } {
+    match opt_obj_field(v, "concurrency", "workflow")? {
+        .None => ConcurrencyLimit {}
+        .Some(cv) => {
+            reject_unknown_keys(cv, ["max_runs", "max_steps"], "concurrency")?
+            ConcurrencyLimit {
+                max_runs: opt_i64(cv, "max_runs", 0, "concurrency")?,
+                max_steps: opt_i64(cv, "max_steps", 0, "concurrency")?,
             }
-            steps.push(parse_step_val(item)?)
         }
     }
+}
 
-    let (grants, has_grants) = parse_opt_str_array_field(v, "grants")?
+priv fn parse_wf_steps(v: dagblood.json.JsonVal) -> Vec<StepDef> fails { dagblood.json.JsonError } {
+    let steps: Vec<StepDef> = []
+    match v.get("steps") {
+        .None | .Some(.Null) => move steps
+        .Some(.Arr(items)) => {
+            for item in items {
+                steps.push(parse_step_val(item)?)
+            }
+            move steps
+        }
+        _ => {
+            fail dagblood.json.JsonError { message: "workflow: field 'steps' must be an array of objects" }
+            move steps
+        }
+    }
+}
+
+/// Parse a `WorkflowDef` strictly from an already-parsed JSON object.
+pub fn parse_workflow_val(v: dagblood.json.JsonVal) -> WorkflowDef fails { dagblood.json.JsonError } {
+    let ctx = "workflow"
+    reject_unknown_keys(v, ["name", "version", "timeout", "priority", "default_retry", "concurrency", "cancel_on", "labels", "triggers", "steps", "grants", "middleware", "workspace", "quotas", "input_schema"], ctx)?
+    let name = opt_str(v, "name", "", ctx)?
+    let version = opt_str(v, "version", "1.0", ctx)?
+    let timeout_ms = parse_duration_field(v, "timeout", ctx)?
+    let priority = opt_i64(v, "priority", 0, ctx)?
+    let default_retry: Option<RetryPolicy> = match opt_obj_field(v, "default_retry", ctx)? {
+        .Some(rv) => .Some(parse_retry_policy(rv, "default_retry")?)
+        .None => .None
+    }
+    let concurrency = parse_wf_concurrency(v)?
+    let (cancel_on, _) = parse_opt_str_array_field(v, "cancel_on", ctx)?
+    let labels = parse_str_map_field(v, "labels", ctx)?
+    let triggers = parse_wf_triggers(v)?
+    let steps = parse_wf_steps(v)?
+    let (grants, has_grants) = parse_opt_str_array_field(v, "grants", ctx)?
     let middleware_json = match v.get("middleware") {
         .None | .Some(.Null) => "[]"
         .Some(.Arr(items)) => dagblood.json.JsonVal.Arr(items).to_json()
-        .Some(_) => fail dagblood.json.JsonError { message: "field 'middleware' must be a JSON array" },
+        .Some(_) => fail dagblood.json.JsonError { message: "workflow: field 'middleware' must be a JSON array" },
     }
     let workspace = parse_workspace_field(v)?
     let quotas = parse_quotas_field(v)?
-
+    let input_schema_json = match opt_obj_field(v, "input_schema", ctx)? {
+        .Some(s) => s.to_json()
+        .None => ""
+    }
     WorkflowDef {
         name,
         version,
@@ -994,68 +1275,61 @@ pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonEr
         middleware_json,
         workspace: move workspace,
         quotas,
+        input_schema_json,
     }
 }
 
-priv fn parse_opt_quota_int(obj: dagblood.json.JsonVal, key: str) -> i64 fails { dagblood.json.JsonError } {
-    match obj.get(key) {
-        .None | .Some(.Null) => 0
-        .Some(.Int(n)) => n
-        .Some(_) => fail dagblood.json.JsonError { message: "field 'quotas.$key' must be an integer" },
+/// Strictly parse, canonicalize, and hash a workflow definition in a single JSON pass.
+pub fn parse_workflow_canonical(raw: str) -> ParsedWorkflow fails { dagblood.json.JsonError } {
+    let root = dagblood.json.parse_strict_with_limits(raw, workflow_parse_limits())?
+    let wf = parse_workflow_val(root)?
+    let canonical_json = canonical_json_from_val(root)
+    let def_hash = dagblood.snapshots.blake3_hex(std.bytes.of_str(canonical_json).view_of())
+    ParsedWorkflow {
+        wf: move wf,
+        root: move root,
+        canonical_json,
+        def_hash,
     }
 }
 
-priv fn parse_opt_quota_cost(obj: dagblood.json.JsonVal) -> f64 fails { dagblood.json.JsonError } {
-    match obj.get("cost") {
-        .None | .Some(.Null) => 0.0
-        .Some(.Int(n)) => n.to_f64()
-        .Some(.Num(f)) if f == f => f
-        .Some(_) => fail dagblood.json.JsonError { message: "field 'quotas.cost' must be a finite number" },
-    }
+/// Parse a `WorkflowDef` strictly from JSON text.
+pub fn parse_workflow_json(raw: str) -> WorkflowDef fails { dagblood.json.JsonError } {
+    let v = dagblood.json.parse_strict_with_limits(raw, workflow_parse_limits())?
+    parse_workflow_val(v)?
 }
 
 priv fn parse_quotas_field(v: dagblood.json.JsonVal) -> Option<QuotaConfig> fails { dagblood.json.JsonError } {
-    let raw = match v.get("quotas") {
-        .None | .Some(.Null) => return .None
-        .Some(obj) if obj is .Obj(_) => obj
-        .Some(_) => fail dagblood.json.JsonError { message: "field 'quotas' must be a JSON object" },
-    }
+    let .Some(raw) = opt_obj_field(v, "quotas", "workflow")? else { return .None }
+    reject_unknown_keys(raw, ["tokens", "cost", "calls", "bytes"], "quotas")?
     .Some(QuotaConfig {
-        tokens: parse_opt_quota_int(raw, "tokens")?,
-        cost: parse_opt_quota_cost(raw)?,
-        calls: parse_opt_quota_int(raw, "calls")?,
-        bytes: parse_opt_quota_int(raw, "bytes")?,
+        tokens: opt_i64(raw, "tokens", 0, "quotas")?,
+        cost: opt_f64(raw, "cost", 0.0, "quotas")?,
+        calls: opt_i64(raw, "calls", 0, "quotas")?,
+        bytes: opt_i64(raw, "bytes", 0, "quotas")?,
     })
 }
 
 priv fn parse_workspace_field(v: dagblood.json.JsonVal) -> Option<WorkspaceConfig> fails { dagblood.json.JsonError } {
-    let raw = match v.get("workspace") {
-        .None | .Some(.Null) => return .None
-        .Some(obj) if obj is .Obj(_) => obj
-        .Some(_) => fail dagblood.json.JsonError { message: "field 'workspace' must be a JSON object" },
-    }
-    let (quota_bytes, has_quota): (i64, bool) = match raw.get("quota_bytes") {
-        .None | .Some(.Null) => (0i64, false)
-        .Some(.Int(n)) => (n, true)
-        .Some(_) => fail dagblood.json.JsonError { message: "field 'workspace.quota_bytes' must be an integer" },
+    let .Some(raw) = opt_obj_field(v, "workspace", "workflow")? else { return .None }
+    reject_unknown_keys(raw, ["quota_bytes", "initial_files"], "workspace")?
+    let (quota_bytes, has_quota): (i64, bool) = match raw.get_i64_strict("quota_bytes") {
+        .Ok(.None) => (0i64, false)
+        .Ok(.Some(n)) => (n, true)
+        .Err(_) => fail dagblood.json.JsonError { message: "field 'workspace.quota_bytes' must be an integer" },
     }
     let initial_files: Vec<WorkspaceSeedFile> = []
     match raw.get("initial_files") {
         .None | .Some(.Null) => ()
         .Some(.Arr(items)) => {
             for item in items {
-                if !(item is .Obj(_)) {
-                    fail dagblood.json.JsonError { message: "each entry in 'workspace.initial_files' must be an object" }
-                }
+                let fctx = "workspace.initial_files[]"
+                reject_unknown_keys(item, ["path", "content"], fctx)?
                 let path = match item.get("path") {
                     .Some(.Str(s)) => s.clone()
                     _ => fail dagblood.json.JsonError { message: "workspace.initial_files[].path must be a string" },
                 }
-                let content = match item.get("content") {
-                    .None | .Some(.Null) => ""
-                    .Some(.Str(s)) => s.clone()
-                    _ => fail dagblood.json.JsonError { message: "workspace.initial_files[].content must be a string" },
-                }
+                let content = opt_str(item, "content", "", fctx)?
                 initial_files.push(WorkspaceSeedFile { path, content })
             }
         }
@@ -1067,6 +1341,7 @@ priv fn parse_workspace_field(v: dagblood.json.JsonVal) -> Option<WorkspaceConfi
 priv fn parse_opt_str_array_field(
     obj: dagblood.json.JsonVal,
     key: str,
+    ctx: str,
 ) -> (Vec<str>, bool) fails { dagblood.json.JsonError } {
     match obj.get(key) {
         .None | .Some(.Null) => ([], false)
@@ -1075,117 +1350,137 @@ priv fn parse_opt_str_array_field(
             for item in items {
                 match item {
                     .Str(s) => out.push(s.clone())
-                    _ => fail dagblood.json.JsonError { message: "field '$key' elements must be strings" }
+                    _ => fail dagblood.json.JsonError { message: "$ctx: field '$key' elements must be strings" },
                 }
             }
             (move out, true)
         }
-        _ => fail dagblood.json.JsonError { message: "field '$key' must be an array of strings" }
+        _ => fail dagblood.json.JsonError { message: "$ctx: field '$key' must be an array of strings" },
     }
 }
 
 pub fn parse_step_json(raw: str) -> StepDef fails { dagblood.json.JsonError } {
-    let v = dagblood.json.parse(raw)?
+    let v = dagblood.json.parse_strict_with_limits(raw, workflow_parse_limits())?
     parse_step_val(v)?
 }
 
-// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
-priv fn parse_step_val(item: dagblood.json.JsonVal) -> StepDef fails { dagblood.json.JsonError } {
-    let id = item.str_or("id", "")
-    let task = item.str_or("task", "")
-    let type_str = item.str_or("type", "normal")
+priv fn parse_step_skip_if(
+    item: dagblood.json.JsonVal,
+    ctx: str,
+) -> Option<ParentCond> fails { dagblood.json.JsonError } {
+    let .Some(sc) = opt_obj_field(item, "skip_if", ctx)? else { return .None }
+    let sctx = "$ctx skip_if"
+    reject_unknown_keys(sc, ["step_id", "field", "op", "value"], sctx)?
+    .Some(ParentCond {
+        step_id: opt_str(sc, "step_id", "", sctx)?,
+        field: opt_str(sc, "field", "", sctx)?,
+        op: opt_str(sc, "op", "", sctx)?,
+        value_json: match sc.get("value") {
+            .Some(vv) => vv.to_json()
+            .None => "null"
+        },
+    })
+}
+
+priv fn parse_step_rate_limit(
+    item: dagblood.json.JsonVal,
+    ctx: str,
+) -> Option<RateLimit> fails { dagblood.json.JsonError } {
+    let .Some(rl) = opt_obj_field(item, "rate_limit", ctx)? else { return .None }
+    let rctx = "$ctx rate_limit"
+    reject_unknown_keys(rl, ["limit", "period"], rctx)?
+    .Some(RateLimit {
+        limit: opt_i64(rl, "limit", 0, rctx)?,
+        period_ms: parse_duration_field(rl, "period", rctx)?,
+    })
+}
+
+priv fn parse_step_keyed_rate_limit(
+    item: dagblood.json.JsonVal,
+    ctx: str,
+) -> Option<KeyedRateLimit> fails { dagblood.json.JsonError } {
+    let .Some(rl) = opt_obj_field(item, "keyed_rate_limit", ctx)? else { return .None }
+    let rctx = "$ctx keyed_rate_limit"
+    reject_unknown_keys(rl, ["key", "limit", "period", "units"], rctx)?
+    .Some(KeyedRateLimit {
+        key: opt_str(rl, "key", "", rctx)?,
+        limit: opt_i64(rl, "limit", 0, rctx)?,
+        period_ms: parse_duration_field(rl, "period", rctx)?,
+        units: opt_i64(rl, "units", 1, rctx)?,
+    })
+}
+
+priv fn parse_step_tool_pin(
+    item: dagblood.json.JsonVal,
+    ctx: str,
+) -> Option<ToolPin> fails { dagblood.json.JsonError } {
+    let .Some(tv) = opt_obj_field(item, "tool", ctx)? else { return .None }
+    let tctx = "$ctx tool"
+    reject_unknown_keys(tv, ["name", "version"], tctx)?
+    let tname = match tv.get("name") {
+        .Some(.Str(s)) => s.clone()
+        _ => fail dagblood.json.JsonError { message: "$tctx: field 'name' must be a string" },
+    }
+    let tver = match tv.get("version") {
+        .Some(.Str(s)) => s.clone()
+        _ => fail dagblood.json.JsonError { message: "$tctx: field 'version' must be a string" },
+    }
+    .Some(ToolPin { name: tname, version: tver })
+}
+
+/// Parse a `StepDef` strictly from an already-parsed JSON object.
+pub fn parse_step_val(item: dagblood.json.JsonVal) -> StepDef fails { dagblood.json.JsonError } {
+    reject_unknown_keys(item, ["id", "task", "type", "depends_on", "retries", "timeout", "config", "skip_if", "metadata", "retry", "worker_group", "on_failure", "compensate", "rate_limit", "keyed_rate_limit", "max_task_concurrency", "singleton", "sticky", "priority", "required_capabilities", "grants", "output_schema", "tool"], "step")?
+    let id = opt_str(item, "id", "", "step")?
+    let ctx = "step '$id'"
+    let task = opt_str(item, "task", "", ctx)?
+    let type_str = opt_str(item, "type", "normal", ctx)?
     let .Some(step_type) = StepType.parse(type_str) else {
-        fail dagblood.json.JsonError { message: "step '$id': unknown type '$type_str'" }
+        fail dagblood.json.JsonError { message: "$ctx: unknown type '$type_str'" }
     }
-    let (depends_on, _) = parse_opt_str_array_field(item, "depends_on")?
-    let retries = item.i64_or("retries", 0)
-    let timeout_ms = parse_duration_field(item, "timeout")?
-    let config_json = match item.get("config") {
-        .Some(c) if !(c is .Null) => c.to_json()
-        _ => ""
-    }
-    let skip_if: Option<ParentCond> = match item.get("skip_if") {
-        .Some(sc) if sc is .Obj(_) => .Some(ParentCond {
-            step_id: sc.str_or("step_id", ""),
-            field: sc.str_or("field", ""),
-            op: sc.str_or("op", ""),
-            value_json: match sc.get("value") {
-                .Some(vv) => vv.to_json()
-                .None => "null"
-            },
-        })
-        _ => .None
-    }
-    let metadata: Vec<(str, str)> = []
-    if item.get("metadata") is .Some(.Obj(entries)) {
-        for e in entries {
-            match e.1 {
-                .Str(s) => metadata.push((e.0.clone(), s.clone()))
-                other => metadata.push((e.0.clone(), other.to_json()))
-            }
+    let (depends_on, _) = parse_opt_str_array_field(item, "depends_on", ctx)?
+    let config_json = match opt_obj_field(item, "config", ctx)? {
+        .Some(c) => {
+            validate_step_config_shape(id, step_type, c)?
+            c.to_json()
         }
+        .None => ""
     }
-    let retry: Option<RetryPolicy> = match item.get("retry") {
-        .Some(rv) if !(rv is .Null) => .Some(parse_retry_policy(rv)?)
-        _ => .None
+    let skip_if = parse_step_skip_if(item, ctx)?
+    let metadata = parse_str_map_field(item, "metadata", ctx)?
+    let retry: Option<RetryPolicy> = match opt_obj_field(item, "retry", ctx)? {
+        .Some(rv) => .Some(parse_retry_policy(rv, "$ctx retry")?)
+        .None => .None
     }
-    let rate_limit: Option<RateLimit> = match item.get("rate_limit") {
-        .Some(rl) if rl is .Obj(_) => .Some(RateLimit {
-            limit: rl.i64_or("limit", 0),
-            period_ms: parse_duration_field(rl, "period")?,
-        })
-        _ => .None
-    }
-    let keyed_rate_limit: Option<KeyedRateLimit> = match item.get("keyed_rate_limit") {
-        .Some(rl) if rl is .Obj(_) => .Some(KeyedRateLimit {
-            key: rl.str_or("key", ""),
-            limit: rl.i64_or("limit", 0),
-            period_ms: parse_duration_field(rl, "period")?,
-            units: rl.i64_or("units", 1),
-        })
-        _ => .None
-    }
-    let (required_capabilities, _) = parse_opt_str_array_field(item, "required_capabilities")?
-    let (grants, has_grants) = parse_opt_str_array_field(item, "grants")?
-    let tool_pin: Option<ToolPin> = match item.get("tool") {
-        .None | .Some(.Null) => .None
-        .Some(tv) if tv is .Obj(_) => {
-            let tname = match tv.get("name") {
-                .Some(.Str(s)) => s.clone()
-                _ => fail dagblood.json.JsonError { message: "step '$id': tool.name must be a string" }
-            }
-            let tver = match tv.get("version") {
-                .Some(.Str(s)) => s.clone()
-                _ => fail dagblood.json.JsonError { message: "step '$id': tool.version must be a string" }
-            }
-            .Some(ToolPin { name: tname, version: tver })
-        }
-        _ => fail dagblood.json.JsonError { message: "step '$id': tool must be an object with name and version" }
-    }
-    let output_schema_json = match item.get("output_schema") {
-        .Some(s) if !(s is .Null) => s.to_json()
-        _ => ""
+    let rate_limit = parse_step_rate_limit(item, ctx)?
+    let keyed_rate_limit = parse_step_keyed_rate_limit(item, ctx)?
+    let (required_capabilities, _) = parse_opt_str_array_field(item, "required_capabilities", ctx)?
+    let (grants, has_grants) = parse_opt_str_array_field(item, "grants", ctx)?
+    let tool_pin = parse_step_tool_pin(item, ctx)?
+    let output_schema_json = match opt_obj_field(item, "output_schema", ctx)? {
+        .Some(s) => s.to_json()
+        .None => ""
     }
     StepDef {
         id,
         task,
         depends_on: move depends_on,
-        retries,
-        timeout_ms,
+        retries: opt_i64(item, "retries", 0, ctx)?,
+        timeout_ms: parse_duration_field(item, "timeout", ctx)?,
         step_type,
         config_json,
         skip_if: move skip_if,
         metadata: move metadata,
         retry,
-        worker_group: item.str_or("worker_group", ""),
-        on_failure: item.str_or("on_failure", ""),
-        compensate: item.str_or("compensate", ""),
+        worker_group: opt_str(item, "worker_group", "", ctx)?,
+        on_failure: opt_str(item, "on_failure", "", ctx)?,
+        compensate: opt_str(item, "compensate", "", ctx)?,
         rate_limit,
         keyed_rate_limit: move keyed_rate_limit,
-        max_task_concurrency: item.i64_or("max_task_concurrency", 0),
-        singleton: item.bool_or("singleton", false),
-        sticky: item.bool_or("sticky", false),
-        priority: item.i64_or("priority", 0),
+        max_task_concurrency: opt_i64(item, "max_task_concurrency", 0, ctx)?,
+        singleton: opt_bool(item, "singleton", false, ctx)?,
+        sticky: opt_bool(item, "sticky", false, ctx)?,
+        priority: opt_i64(item, "priority", 0, ctx)?,
         required_capabilities: move required_capabilities,
         grants: move grants,
         has_grants,
@@ -1543,13 +1838,17 @@ priv fn push_wf_meta_json(mut out: std.text.Builder, wf: WorkflowDef) {
     }
 }
 
-/// Serialize a `WorkflowDef` losslessly to compact JSON (used by builder & API).
-pub fn WorkflowDef.to_json(wf: WorkflowDef) -> str {
-    let out = std.text.Builder.new()
+priv fn push_wf_identity_json(mut out: std.text.Builder, wf: WorkflowDef) {
     out.push_str("{\"name\":")
     out.push_str(dagblood.json.quote(wf.name))
     out.push_str(",\"version\":")
     out.push_str(dagblood.json.quote(wf.version))
+}
+
+/// Serialize a `WorkflowDef` losslessly to compact JSON (used by builder & API).
+pub fn WorkflowDef.to_json(wf: WorkflowDef) -> str {
+    let out = std.text.Builder.new()
+    push_wf_identity_json(mut out, wf)
     push_wf_meta_json(mut out, wf)
     if wf.has_grants {
         out.push_str(",\"grants\":")
@@ -1566,10 +1865,69 @@ pub fn WorkflowDef.to_json(wf: WorkflowDef) -> str {
     if wf.quotas is .Some(q) {
         out.push_str(",\"quotas\":{\"tokens\":${q.tokens},\"cost\":${q.cost},\"calls\":${q.calls},\"bytes\":${q.bytes}}")
     }
+    if !wf.input_schema_json.is_empty() {
+        out.push_str(",\"input_schema\":")
+        out.push_str(wf.input_schema_json)
+    }
     out.push_str(",\"steps\":[")
     for i in 0..wf.steps.len() {
         if i > 0 { out.push_byte(',') }
         push_step_json(mut out, wf.steps[i])
+    }
+    out.push_str("]}")
+    out.finish()
+}
+
+priv fn push_step_core_json(mut out: std.text.Builder, st: StepDef) {
+    out.push_str("{\"id\":")
+    out.push_str(dagblood.json.quote(st.id))
+    out.push_str(",\"type\":")
+    out.push_str(dagblood.json.quote(st.step_type.as_str()))
+    if !st.task.is_empty() {
+        out.push_str(",\"task\":")
+        out.push_str(dagblood.json.quote(st.task))
+    }
+    if !st.depends_on.is_empty() {
+        out.push_str(",\"depends_on\":")
+        out.push_str(dagblood.json.str_array_json(st.depends_on))
+    }
+}
+
+priv fn push_step_routing_json(mut out: std.text.Builder, st: StepDef) {
+    if !st.worker_group.is_empty() {
+        out.push_str(",\"worker_group\":")
+        out.push_str(dagblood.json.quote(st.worker_group))
+    }
+    if !st.on_failure.is_empty() {
+        out.push_str(",\"on_failure\":")
+        out.push_str(dagblood.json.quote(st.on_failure))
+    }
+    if !st.compensate.is_empty() {
+        out.push_str(",\"compensate\":")
+        out.push_str(dagblood.json.quote(st.compensate))
+    }
+}
+
+priv fn push_step_summary_json(mut out: std.text.Builder, st: StepDef) {
+    push_step_core_json(mut out, st)
+    push_step_routing_json(mut out, st)
+    if st.tool is .Some(tp) {
+        out.push_str(",\"tool\":")
+        out.push_str(dagblood.json.quote("${tp.name}@${tp.version}"))
+    }
+    out.push_byte('}')
+}
+
+/// Emit a compact agent-friendly graph projection of a workflow definition.
+pub fn workflow_summary_json(wf: WorkflowDef, def_hash: str) -> str {
+    let out = std.text.Builder.new()
+    push_wf_identity_json(mut out, wf)
+    out.push_str(",\"def_hash\":")
+    out.push_str(dagblood.json.quote(def_hash))
+    out.push_str(",\"step_count\":${wf.steps.len()},\"steps\":[")
+    for i in 0..wf.steps.len() {
+        if i > 0 { out.push_byte(',') }
+        push_step_summary_json(mut out, wf.steps[i])
     }
     out.push_str("]}")
     out.finish()
@@ -1640,18 +1998,7 @@ priv fn push_step_limits_json(mut out: std.text.Builder, st: StepDef) {
 }
 
 priv fn push_step_governance_json(mut out: std.text.Builder, st: StepDef) {
-    if !st.worker_group.is_empty() {
-        out.push_str(",\"worker_group\":")
-        out.push_str(dagblood.json.quote(st.worker_group))
-    }
-    if !st.on_failure.is_empty() {
-        out.push_str(",\"on_failure\":")
-        out.push_str(dagblood.json.quote(st.on_failure))
-    }
-    if !st.compensate.is_empty() {
-        out.push_str(",\"compensate\":")
-        out.push_str(dagblood.json.quote(st.compensate))
-    }
+    push_step_routing_json(mut out, st)
     if !st.required_capabilities.is_empty() {
         out.push_str(",\"required_capabilities\":")
         out.push_str(dagblood.json.str_array_json(st.required_capabilities))
@@ -1681,18 +2028,7 @@ pub fn StepDef.to_json(st: StepDef) -> str {
 }
 
 priv fn push_step_json(mut out: std.text.Builder, st: StepDef) {
-    out.push_str("{\"id\":")
-    out.push_str(dagblood.json.quote(st.id))
-    out.push_str(",\"type\":")
-    out.push_str(dagblood.json.quote(st.step_type.as_str()))
-    if !st.task.is_empty() {
-        out.push_str(",\"task\":")
-        out.push_str(dagblood.json.quote(st.task))
-    }
-    if !st.depends_on.is_empty() {
-        out.push_str(",\"depends_on\":")
-        out.push_str(dagblood.json.str_array_json(st.depends_on))
-    }
+    push_step_core_json(mut out, st)
     if st.timeout_ms > 0 {
         out.push_str(",\"timeout\":")
         out.push_str(dagblood.json.quote(dagblood.duration.format_ms(st.timeout_ms)))

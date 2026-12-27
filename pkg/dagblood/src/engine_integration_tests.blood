@@ -340,3 +340,72 @@ test "agent_inputs payload is consumed and delivered when agent_loop resumes" {
         assert dagblood.engine.complete_step(run.id, "loop", t1.dispatch_nonce, "{\"done\":true}", now + 30, t1.claim_epoch)? is .Ok(())
     }
 }
+
+test "canonical workflow persistence strict errors and planner unknown key rejection" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
+        dagblood.store.migrate()?
+        let now = 30_000i64
+
+        // Pretty, unsorted workflow JSON is persisted canonically with blake3(def_json) == def_hash.
+        let raw_wf = "{\n  \"version\": \"2.0\",\n  \"steps\": [ { \"task\": \"c.work\", \"id\": \"s1\" } ],\n  \"name\": \"canon-store\"\n}"
+        let .Ok(row) = dagblood.engine.register_workflow(raw_wf, "test", now)? else { assert false; return }
+        assert dagblood.snapshots.blake3_hex(std.bytes.of_str(row.def_json).view_of()) == row.def_hash
+        let rev_json = sql"SELECT def_json FROM workflow_def_revisions WHERE def_hash = ${row.def_hash}".scalar<str>()?
+        assert rev_json == row.def_json
+        assert rev_json == "{\"name\":\"canon-store\",\"steps\":[{\"id\":\"s1\",\"task\":\"c.work\"}],\"version\":\"2.0\"}"
+
+        // Re-registering equivalent formatting is idempotent (still 1 revision row).
+        let equiv = "{\"name\":\"canon-store\",\"steps\":[{\"id\":\"s1\",\"task\":\"c.work\"}],\"version\":\"2.0\"}"
+        let .Ok(row2) = dagblood.engine.register_workflow(equiv, "test", now + 1)? else { assert false; return }
+        assert row2.def_hash == row.def_hash
+        assert sql"SELECT count(*) FROM workflow_def_revisions WHERE name = ${"canon-store"}".scalar<i64>()? == 1
+
+        // 400 for duplicate key / unknown key; 422 for invalid schema definition / unknown trigger kind / negative max_retries.
+        let before_cnt = dagblood.store.count_table("workflow_defs")?
+        let dup_res = dagblood.engine.register_workflow("{\"name\":\"d\",\"name\":\"d2\",\"steps\":[{\"id\":\"s\",\"task\":\"t\"}]}", "test", now)?
+        assert dup_res is .Err(e) && e.status == 400
+        let unk_res = dagblood.engine.register_workflow("{\"name\":\"u\",\"bogus\":1,\"steps\":[{\"id\":\"s\",\"task\":\"t\"}]}", "test", now)?
+        assert unk_res is .Err(e) && e.status == 400
+        let bad_in_schema = dagblood.engine.register_workflow("{\"name\":\"bs1\",\"input_schema\":{\"type\":\"nope\"},\"steps\":[{\"id\":\"s\",\"task\":\"t\"}]}", "test", now)?
+        assert bad_in_schema is .Err(e) && e.status == 422
+        let bad_out_schema = dagblood.engine.register_workflow("{\"name\":\"bs2\",\"steps\":[{\"id\":\"s\",\"task\":\"t\",\"output_schema\":{\"enum\":[]}}]}", "test", now)?
+        assert bad_out_schema is .Err(e) && e.status == 422
+        let bad_trig_kind = dagblood.engine.register_workflow("{\"name\":\"btk\",\"triggers\":[{\"id\":\"t1\",\"kind\":\"bogus\",\"config\":{}}],\"steps\":[{\"id\":\"s\",\"task\":\"t\"}]}", "test", now)?
+        assert bad_trig_kind is .Err(e) && e.status == 422
+        let neg_mr = dagblood.engine.register_workflow("{\"name\":\"nmr\",\"steps\":[{\"id\":\"s\",\"task\":\"t\",\"config\":{\"max_retries\":-1}}]}", "test", now)?
+        assert neg_mr is .Err(e) && e.status == 422
+        assert dagblood.store.count_table("workflow_defs")? == before_cnt
+
+        // Planner dynamic step with unknown key emits planner.rejected and materializes zero steps.
+        let p_wf = "{\"name\":\"plan-strict\",\"steps\":[{\"id\":\"p\",\"type\":\"planner\",\"task\":\"ps.gen\"}]}"
+        assert dagblood.engine.register_workflow(p_wf, "test", now)? is .Ok(_)
+        let .Ok(prun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "plan-strict" }, now)? else { assert false; return }
+        let .Some(tp) = dagblood.store.claim_next_task("pw1", ["ps.gen"], [], 5_000, now)? else { assert false; return }
+        assert dagblood.engine.complete_step(prun.id, "p", tp.dispatch_nonce, "{\"steps\":[{\"id\":\"d1\",\"task\":\"d.ok\",\"dependsOn\":[\"p\"]}]}", now + 1, tp.claim_epoch)? is .Ok(())
+        assert sql"SELECT count(*) FROM events WHERE run_id = ${prun.id} AND event_type = ${"planner.rejected"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM step_states WHERE run_id = ${prun.id}".scalar<i64>()? == 1
+
+        // Malformed planner JSON and negative step config limit both emit planner.rejected.
+        let .Ok(prun_bad) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "plan-strict" }, now + 2)? else { assert false; return }
+        let .Some(tp_bad) = dagblood.store.claim_next_task("pw1", ["ps.gen"], [], 5_000, now + 2)? else { assert false; return }
+        assert dagblood.engine.complete_step(prun_bad.id, "p", tp_bad.dispatch_nonce, "{not valid json", now + 3, tp_bad.claim_epoch)? is .Ok(())
+        assert sql"SELECT count(*) FROM events WHERE run_id = ${prun_bad.id} AND event_type = ${"planner.rejected"}".scalar<i64>()? == 1
+
+        let .Ok(prun_lim) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "plan-strict" }, now + 4)? else { assert false; return }
+        let .Some(tp_lim) = dagblood.store.claim_next_task("pw1", ["ps.gen"], [], 5_000, now + 4)? else { assert false; return }
+        assert dagblood.engine.complete_step(prun_lim.id, "p", tp_lim.dispatch_nonce, "{\"steps\":[{\"id\":\"d2\",\"task\":\"d.ok\",\"config\":{\"max_retries\":-1}}]}", now + 5, tp_lim.claim_epoch)? is .Ok(())
+        assert sql"SELECT count(*) FROM events WHERE run_id = ${prun_lim.id} AND event_type = ${"planner.rejected"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM step_states WHERE run_id = ${prun_lim.id}".scalar<i64>()? == 1
+
+        // input_schema is enforced at start_run (422) and labels_json is parsed strictly (400).
+        let sch_wf = "{\"name\":\"in-schema-wf\",\"input_schema\":{\"type\":\"object\",\"required\":[\"req_id\"],\"properties\":{\"req_id\":{\"type\":\"string\"}}},\"steps\":[{\"id\":\"s1\",\"task\":\"in.ok\"}]}"
+        assert dagblood.engine.register_workflow(sch_wf, "test", now)? is .Ok(_)
+        let bad_in = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "in-schema-wf", input_json: "{}" }, now)?
+        assert bad_in is .Err(e) && e.status == 422
+        let bad_lbl = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "in-schema-wf", input_json: "{\"req_id\":\"ok\"}", labels_json: "{\"env\":123}" }, now)?
+        assert bad_lbl is .Err(e) && e.status == 400
+        let ok_in = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "in-schema-wf", input_json: "{\"req_id\":\"ok\"}", labels_json: "{\"env\":\"prod\"}" }, now)?
+        assert ok_in is .Ok(_)
+    }
+}
+

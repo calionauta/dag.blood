@@ -16,7 +16,7 @@ priv fn compute_initial_next_fire(kind: str, config_json: str, now_ms: i64) -> R
     if kind != "cron" {
         return .Ok(0)
     }
-    let cfg = try { dagblood.json.parse(config_json)? } catch {
+    let cfg = try { dagblood.json.parse_strict(config_json)? } catch {
         dagblood.json.JsonError { message } => return .Err("invalid trigger config JSON: $message")
     }
     let expr = cfg.str_or("cron", cfg.str_or("expr", cfg.str_or("schedule", "")))
@@ -38,7 +38,7 @@ pub fn create_trigger(
     if kind != "cron" && kind != "webhook" && kind != "subject" && kind != "http" && kind != "run_terminal" && kind != "event" {
         return .Err(dagblood.errors.EngineError.bad_request("unknown trigger kind '$kind'"))
     }
-    let cfg_val = try { dagblood.json.parse(req.config_json)? } catch {
+    let cfg_val = try { dagblood.json.parse_strict(req.config_json)? } catch {
         dagblood.json.JsonError { message } => return .Err(dagblood.errors.EngineError.bad_request("invalid config_json: $message"))
     }
     // Kind-specific validation

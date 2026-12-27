@@ -45,10 +45,11 @@ pub fn register_workflow(
     actor: str,
     now_ms: i64,
 ) -> Result<dagblood.store.WorkflowRow, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let wf = try { dagblood.dag.parse_workflow_json(def_json)? } catch {
+    let parsed = try { dagblood.dag.parse_workflow_canonical(def_json)? } catch {
         dagblood.json.JsonError { message } => return .Err(dagblood.errors.EngineError.bad_request("invalid workflow JSON: $message"))
     }
-    try { dagblood.dag.validate(wf)? } catch {
+    let wf = parsed.wf
+    try { dagblood.dag.validate_with_ast(wf, parsed.root)? } catch {
         dagblood.dag.ValidationError { message } => return .Err(dagblood.errors.EngineError.unprocessable(message))
     }
     for st in wf.steps {
@@ -58,32 +59,39 @@ pub fn register_workflow(
             }
         }
     }
-    let hash = dagblood.dag.def_hash(def_json)
+    let hash = parsed.def_hash
+    let canon = parsed.canonical_json
 
-    // Store immutable revision
-    let rev_exists = sql"SELECT count(*) FROM workflow_def_revisions WHERE def_hash = $hash".scalar<i64>()?
-    if rev_exists == 0 {
-        let _ = sql"INSERT INTO workflow_def_revisions (def_hash, name, version, def_json, created_at_ms) VALUES ($hash, ${wf.name}, ${wf.version}, $def_json, $now_ms)".exec()?
+    let tx_id = dagblood.store.begin_immediate()?
+    let committed = false
+    defer {
+        if !committed { dagblood.store.rollback_tx_quiet(tx_id) }
     }
+    let row = provide { sql.InTx(tx_id) } {
+        // Store immutable canonical revision atomically
+        let _ = sql"INSERT OR IGNORE INTO workflow_def_revisions (def_hash, name, version, def_json, created_at_ms) VALUES ($hash, ${wf.name}, ${wf.version}, $canon, $now_ms)".exec()?
 
-    // Upsert active definition pointer
-    let existing = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs WHERE name = ${wf.name}".query_opt<dagblood.store.WorkflowRow>()?
-    match existing {
-        .Some(_) => {
-            let _ = sql"UPDATE workflow_defs SET version = ${wf.version}, def_hash = $hash, def_json = $def_json, updated_at_ms = $now_ms WHERE name = ${wf.name}".exec()?
+        // Upsert active definition pointer
+        let existing = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs WHERE name = ${wf.name}".query_opt<dagblood.store.WorkflowRow>()?
+        match existing {
+            .Some(_) => {
+                let _ = sql"UPDATE workflow_defs SET version = ${wf.version}, def_hash = $hash, def_json = $canon, updated_at_ms = $now_ms WHERE name = ${wf.name}".exec()?
+            }
+            .None => {
+                let _ = sql"INSERT INTO workflow_defs (name, version, def_hash, def_json, created_at_ms, updated_at_ms) VALUES (${wf.name}, ${wf.version}, $hash, $canon, $now_ms, $now_ms)".exec()?
+            }
         }
-        .None => {
-            let _ = sql"INSERT INTO workflow_defs (name, version, def_hash, def_json, created_at_ms, updated_at_ms) VALUES (${wf.name}, ${wf.version}, $hash, $def_json, $now_ms, $now_ms)".exec()?
+
+        // Sync inline triggers declared in workflow JSON
+        if !wf.triggers.is_empty() {
+            dagblood.engine.sync_inline_triggers(wf.name, wf.triggers, actor, now_ms)?
         }
-    }
 
-    // Sync inline triggers declared in workflow JSON
-    if !wf.triggers.is_empty() {
-        dagblood.engine.sync_inline_triggers(wf.name, wf.triggers, actor, now_ms)?
+        dagblood.store.record_audit(actor, "workflow.register", "workflow", wf.name, "{\"version\":${dagblood.json.quote(wf.version)},\"def_hash\":${dagblood.json.quote(hash)}}", now_ms)?
+        sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs WHERE name = ${wf.name}".query_one<dagblood.store.WorkflowRow>()?
     }
-
-    dagblood.store.record_audit(actor, "workflow.register", "workflow", wf.name, "{\"version\":${dagblood.json.quote(wf.version)},\"def_hash\":${dagblood.json.quote(hash)}}", now_ms)?
-    let row = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs WHERE name = ${wf.name}".query_one<dagblood.store.WorkflowRow>()?
+    dagblood.store.commit_tx(tx_id)?
+    committed = true
     .Ok(move row)
 }
 
@@ -168,6 +176,30 @@ priv fn inherit_parent_limits(
     (eff_q, eff_ws)
 }
 
+priv fn validate_start_run_payload(
+    wf: dagblood.dag.WorkflowDef,
+    raw_input: str,
+    raw_labels: str,
+) -> Result<(str, str), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let norm_labels = if raw_labels.trim().is_empty() { "{}" } else { raw_labels.clone() }
+    let label_pairs = match dagblood.dag.parse_str_map_strict(norm_labels, "labels") {
+        .Ok(p) => p
+        .Err(e) => return .Err(dagblood.errors.EngineError.bad_request(e.message)),
+    }
+    try { dagblood.dag.validate_labels(label_pairs)? } catch {
+        dagblood.dag.ValidationError { message } => return .Err(dagblood.errors.EngineError.bad_request(message))
+    }
+    let norm_input = if raw_input.trim().is_empty() { "{}" } else { raw_input.clone() }
+    if !wf.input_schema_json.is_empty() {
+        if dagblood.json.validate_schema(wf.input_schema_json, norm_input) is .Err(e) {
+            return .Err(dagblood.errors.EngineError.unprocessable("workflow input failed input_schema validation: $e"))
+        }
+    }
+    let input_json = dagblood.store.redact_text(norm_input)?
+    let labels_json = dagblood.store.redact_text(norm_labels)?
+    .Ok((input_json, labels_json))
+}
+
 /// Start (or schedule / queue) a workflow run with immutable def pinning.
 pub fn start_run(
     req: StartRunRequest,
@@ -181,17 +213,10 @@ pub fn start_run(
         dagblood.json.JsonError { message } => return .Err(dagblood.errors.EngineError.unprocessable("corrupt workflow def: $message"))
     }
 
-    // Validate labels
-    let label_pairs = dagblood.json.parse_str_map(req.labels_json)
-    try { dagblood.dag.validate_labels(label_pairs)? } catch {
-        dagblood.dag.ValidationError { message } => return .Err(dagblood.errors.EngineError.bad_request(message))
+    let (input_json, labels_json) = match validate_start_run_payload(wf, req.input_json, req.labels_json)? {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e),
     }
-
-    // Normalize and redact input JSON and labels JSON
-    let raw_input_json = if req.input_json.trim().is_empty() { "{}" } else { req.input_json.clone() }
-    let input_json = dagblood.store.redact_text(raw_input_json)?
-    let raw_labels_json = if req.labels_json.trim().is_empty() { "{}" } else { req.labels_json.clone() }
-    let labels_json = dagblood.store.redact_text(raw_labels_json)?
 
     // Validate workspace quota override and seed size before inserting the run (SQLite-only).
     let child_ws_quota = match dagblood.workspace.check_start_run_workspace(wf, req.workspace_quota_bytes, now_ms)? {

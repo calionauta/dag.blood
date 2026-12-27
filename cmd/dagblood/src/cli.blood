@@ -88,6 +88,7 @@ priv fn is_value_flag(a: str) -> bool {
         || a == "--owner" || a == "--parent" || a == "--reason"
         || a == "--desc" || a == "--input" || a == "--def-hash"
         || a == "--keep" || a == "--grace-ms" || a == "--env"
+        || a == "--view" || a == "--format" || a == "--after-seq" || a == "--after-id"
 }
 
 /// Filter out known global and subcommand flags to return positional command tokens.
@@ -134,9 +135,10 @@ USAGE:
   dagblood demo
   dagblood init <name>
   dagblood status
-  dagblood workflow list | register <file> | inspect <name> | delete <name> [--force]
+  dagblood workflow list | register <file> | inspect <name> [--view=full|summary] | delete <name> [--force]
   dagblood run start <wf> [input-json] | status <id> | inspect <id> | list [--workflow=X] [--state=S]
-  dagblood run events <id> [--type=T] [--step=S] | output <id> | cancel <id> | signal <id> <name> <data>
+  dagblood run events <id> [--type=T] [--step=S] [--after-seq=N] [--limit=N] [--format=json|ndjson] | logs <id> [--after-id=N] [--limit=N] [--format=json|ndjson]
+  dagblood run output <id> | cancel <id> | signal <id> <name> <data>
   dagblood run approve <id> <step> <token> | reject <id> <step> <token>
   dagblood run migrate <id> <def_hash> | pause <id> | resume <id> | revert <id> <revision>
   dagblood run fork <id> <revision> [--input=<json>] [--def-hash=<hash>] [--actor=<a>]
@@ -152,7 +154,7 @@ USAGE:
   dagblood storage stats | prune [--keep=<n>] [--grace-ms=<n>]
   dagblood trigger create <wf> (--cron=... | --webhook=... | --subject=... | --http-path=... [--http-method=POST] | --on-run-terminal=...)
   dagblood trigger list | enable <id> | disable <id> | test <cron-expr> [--tz=UTC] [--count=5] | delete <id>
-  dagblood dlq list [--run=<id>] | replay <seq|--run=<id>> | discard <seq>
+  dagblood dlq list [--run=<id>] [--format=json|ndjson] | replay <seq|--run=<id>> | discard <seq>
 
 FLAGS:
   --server URL   Target dagblood server (env: DAGBLOOD_SERVER, default: http://127.0.0.1:8080)
@@ -352,6 +354,22 @@ priv fn dispatch_remote_trigger(
     }
 }
 
+priv fn build_opt_query(args: Vec<str>, pairs: [(str, str)]) -> str {
+    let out = std.text.Builder.new()
+    let first = true
+    for pair in pairs {
+        let val = flag_value(args, pair.0) ?? ""
+        if !val.is_empty() {
+            out.push_byte(if first { '?' } else { '&' })
+            out.push_str(pair.1)
+            out.push_byte('=')
+            out.push_str(dagblood.html.url_encode(val))
+            first = false
+        }
+    }
+    out.finish()
+}
+
 priv fn dispatch_remote_wf_run(
     cmd: str,
     sub: str,
@@ -361,7 +379,11 @@ priv fn dispatch_remote_wf_run(
 ) -> Result<(u16, str), i32> needs { std.sys.Stdio, std.sys.Fs, http.Client } fails { std.sys.IoError, http.ClientError } {
     match (cmd, sub) {
         ("workflow", "list") => .Ok(http_call(.Get, "$base/v1/workflows", "")?)
-        ("workflow", "inspect") if pos.len() > 2 => .Ok(http_call(.Get, "$base/workflows/${pos[2]}", "")?)
+        ("workflow", "inspect") if pos.len() > 2 => {
+            let view = flag_value(args, "--view") ?? ""
+            let qs = if view.is_empty() { "" } else { "?view=${dagblood.html.url_encode(view)}" }
+            .Ok(http_call(.Get, "$base/workflows/${pos[2]}$qs", "")?)
+        }
         ("workflow", "register") if pos.len() > 2 => {
             let text = try { std.sys.Fs.read_text(pos[2])? } catch {
                 std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error reading $path"); return .Err(1) }
@@ -386,9 +408,12 @@ priv fn dispatch_remote_wf_run(
             .Ok(http_call(.Get, "$base/v1/runs?workflow=${dagblood.html.url_encode(wf)}&status=${dagblood.html.url_encode(st)}", "")?)
         }
         ("run", "events") if pos.len() > 2 => {
-            let ty = flag_value(args, "--type") ?? ""
-            let sp = flag_value(args, "--step") ?? ""
-            .Ok(http_call(.Get, "$base/runs/${pos[2]}/events?type=${dagblood.html.url_encode(ty)}&step=${dagblood.html.url_encode(sp)}", "")?)
+            let qs = build_opt_query(args, [("--type", "type"), ("--step", "step"), ("--format", "format"), ("--after-seq", "after_seq"), ("--limit", "limit")])
+            .Ok(http_call(.Get, "$base/runs/${pos[2]}/events$qs", "")?)
+        }
+        ("run", "logs") if pos.len() > 2 => {
+            let qs = build_opt_query(args, [("--format", "format"), ("--after-id", "after_id"), ("--limit", "limit")])
+            .Ok(http_call(.Get, "$base/runs/${pos[2]}/logs$qs", "")?)
         }
         ("run", "cancel") if pos.len() > 2 => .Ok(http_call(.Post, "$base/runs/${pos[2]}/cancel", "{}")?)
         ("run", "migrate") if pos.len() > 3 => {
@@ -457,7 +482,9 @@ priv fn dispatch_remote_ops(
         ("trigger", _) => dispatch_remote_trigger(sub, args, pos, base)?
         ("dlq", "list") => {
             let rid = flag_value(args, "--run") ?? ""
-            .Ok(http_call(.Get, "$base/dlq?run=${dagblood.html.url_encode(rid)}", "")?)
+            let fmt = flag_value(args, "--format") ?? ""
+            let fmt_q = if fmt.is_empty() { "" } else { "&format=${dagblood.html.url_encode(fmt)}" }
+            .Ok(http_call(.Get, "$base/dlq?run=${dagblood.html.url_encode(rid)}$fmt_q", "")?)
         }
         ("dlq", "replay") => {
             if flag_value(args, "--run") is .Some(rid) {
@@ -519,7 +546,8 @@ pub fn run_remote(
     let base = if server.ends_with("/") { server[0..server.len() - 1].clone() } else { server.clone() }
     let cmd = pos[0]
     let sub = if pos.len() > 1 { pos[1] } else { "" }
-    let want_json = has_flag(args, "--json")
+    let fmt = dagblood.text.to_lower_ascii(flag_value(args, "--format") ?? "")
+    let want_raw = has_flag(args, "--json") || fmt == "ndjson" || fmt == "jsonl"
     let pair: (u16, str) = match dispatch_remote_gov(cmd, sub, args, pos, base)? {
         .Some(p) => (p.0, p.1.clone())
         .None => match dispatch_remote_core(cmd, sub, args, pos, base)? {
@@ -533,7 +561,7 @@ pub fn run_remote(
     }
     let status = pair.0
     let body = pair.1
-    let rendered = format_cli_output(cmd, sub, status, body, want_json)
+    let rendered = format_cli_output(cmd, sub, status, body, want_raw)
     std.sys.Stdio.write_out("$rendered\n")?
     if status >= 400 { 1 } else { 0 }
 }

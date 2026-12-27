@@ -18,43 +18,118 @@ pub struct JsonError {
     pub message: str,
 }
 
-/// Escape a string for safe embedding inside double quotes in JSON.
-pub fn escape_str(s: str) -> str {
-    let out = std.text.Builder.new()
-    let raw = std.bytes.of_str(s)
-    let bytes = raw.view_of()
-    let n = bytes.len()
+/// Structural safety bounds enforced by strict JSON parsing.
+@derive(Copy, Eq, Show)
+pub struct JsonParseLimits {
+    pub max_bytes: u64 = 4_194_304,
+    pub max_depth: u64 = 64,
+    pub max_nodes: u64 = 65_536,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ParseState {
+    strict: bool,
+    max_depth: u64,
+    max_nodes: u64,
+    nodes: u64,
+}
+
+priv fn format_pos(bytes: [u8], pos: u64) -> str {
+    let limit = if pos < bytes.len() { pos } else { bytes.len() }
+    let line: u64 = 1
+    let col: u64 = 1
     let i: u64 = 0
-    while i < n {
-        let b = bytes[i]
-        match b {
-            '"' => out.push_str("\\\"")
-            '\\' => out.push_str("\\\\")
-            '\n' => out.push_str("\\n")
-            '\r' => out.push_str("\\r")
-            '\t' => out.push_str("\\t")
-            8 => out.push_str("\\b")
-            12 => out.push_str("\\f")
-            c if c < 32 => {
-                let hi = hex_digit(c >> 4)
-                let lo = hex_digit(c & 0x0f)
-                out.push_str("\\u00")
-                out.push_byte(hi)
-                out.push_byte(lo)
-            }
-            c if c < 128 => out.push_byte(c)
-            _ => {
-                i = dagblood.text.push_utf8_sequence(mut out, bytes, i)
-                continue
-            }
+    while i < limit {
+        if bytes[i] == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
         }
         i += 1
     }
-    out.finish()
+    "line $line, col $col"
+}
+
+priv fn fail_at(bytes: [u8], pos: u64, msg: str) fails { JsonError } {
+    fail JsonError { message: "$msg at ${format_pos(bytes, pos)}" }
+}
+
+priv fn bump_node(mut st: ParseState, bytes: [u8], pos: u64) fails { JsonError } {
+    st.nodes += 1
+    if st.nodes > st.max_nodes {
+        fail_at(bytes, pos, "JSON node count limit (${st.max_nodes}) exceeded")?
+    }
+}
+
+priv fn is_finite_f64(f: f64) -> bool {
+    (f - f) == 0.0
 }
 
 priv fn hex_digit(v: u8) -> u8 {
     if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+priv fn push_escaped_byte(mut out: std.text.Builder, b: u8) {
+    match b {
+        '"' => out.push_str("\\\"")
+        '\\' => out.push_str("\\\\")
+        '\n' => out.push_str("\\n")
+        '\r' => out.push_str("\\r")
+        '\t' => out.push_str("\\t")
+        8 => out.push_str("\\b")
+        12 => out.push_str("\\f")
+        c => {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 0x0f))
+        }
+    }
+}
+
+priv fn needs_json_escape(b: u8) -> bool {
+    b < 32 || b == '"' || b == '\\' || b >= 128
+}
+
+/// Escape a string for safe embedding inside double quotes in JSON.
+pub fn escape_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    let first: u64 = 0
+    while first < n && !needs_json_escape(bytes[first]) {
+        first += 1
+    }
+    if first == n {
+        return s.clone()
+    }
+    let out = std.text.Builder.new()
+    if first > 0 {
+        out.push_str(s[0..first])
+    }
+    let i = first
+    let span = first
+    while i < n {
+        let b = bytes[i]
+        if !needs_json_escape(b) {
+            i += 1
+            continue
+        }
+        if i > span {
+            out.push_str(s[span..i])
+        }
+        if b < 128 {
+            push_escaped_byte(mut out, b)
+            i += 1
+        } else {
+            i = dagblood.text.push_utf8_sequence(mut out, bytes, i)
+        }
+        span = i
+    }
+    if n > span {
+        out.push_str(s[span..n])
+    }
+    out.finish()
 }
 
 /// Quote a string as a JSON string literal.
@@ -149,103 +224,248 @@ priv fn hex_val(b: u8) -> Option<u32> {
 
 priv fn parse_hex4(src: [u8], pos: u64) -> u32 fails { JsonError } {
     if pos + 4 > src.len() {
-        fail JsonError { message: "truncated \\u escape" }
+        fail_at(src, pos, "truncated \\u escape")?
     }
     let acc: u32 = 0
     for i in 0..4u64 {
         let .Some(d) = hex_val(src[pos + i]) else {
-            fail JsonError { message: "invalid hex digit in \\u escape" }
+            fail_at(src, pos + i, "invalid hex digit in \\u escape")?
+            return 0
         }
         acc = (acc << 4) | d
     }
     acc
 }
 
-// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
-priv fn parse_str_raw(src: [u8], start: u64) -> (str, u64) fails { JsonError } {
-    let n = src.len()
-    if start >= n || src[start] != '"' {
-        fail JsonError { message: "expected '\"'" }
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xc0u8) == 0x80u8
+}
+
+priv fn utf8_len3(bytes: [u8], pos: u64, b0: u8) -> Option<u64> {
+    if pos + 2 >= bytes.len() { return .None }
+    let b1 = bytes[pos + 1]
+    let b2 = bytes[pos + 2]
+    if !is_utf8_cont(b1) || !is_utf8_cont(b2) { return .None }
+    if b0 == 0xe0u8 && b1 < 0xa0u8 { return .None }
+    if b0 == 0xedu8 && b1 >= 0xa0u8 { return .None }
+    .Some(3u64)
+}
+
+priv fn utf8_len4(bytes: [u8], pos: u64, b0: u8) -> Option<u64> {
+    if pos + 3 >= bytes.len() { return .None }
+    let b1 = bytes[pos + 1]
+    let b2 = bytes[pos + 2]
+    let b3 = bytes[pos + 3]
+    if !is_utf8_cont(b1) || !is_utf8_cont(b2) || !is_utf8_cont(b3) { return .None }
+    if b0 == 0xf0u8 && b1 < 0x90u8 { return .None }
+    if b0 == 0xf4u8 && b1 > 0x8fu8 { return .None }
+    .Some(4u64)
+}
+
+priv fn utf8_seq_len(bytes: [u8], pos: u64) -> Option<u64> {
+    let b0 = bytes[pos]
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+        if pos + 1 < bytes.len() && is_utf8_cont(bytes[pos + 1]) { .Some(2u64) } else { .None }
+    } else if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+        utf8_len3(bytes, pos, b0)
+    } else if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+        utf8_len4(bytes, pos, b0)
+    } else {
+        .None
     }
-    let out = std.text.Builder.new()
+}
+
+priv fn parse_str_u_escape(
+    bytes: [u8],
+    u_pos: u64,
+    strict: bool,
+    mut out: std.text.Builder,
+) -> u64 fails { JsonError } {
+    let hi = parse_hex4(bytes, u_pos + 1)?
+    let next = u_pos + 5
+    if hi >= 0xd800u32 && hi <= 0xdbffu32 {
+        if next + 6 <= bytes.len() && bytes[next] == '\\' && bytes[next + 1] == 'u' {
+            let lo = parse_hex4(bytes, next + 2)?
+            if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                let cp = 0x10000u32 + (((hi - 0xd800u32) << 10) | (lo - 0xdc00u32))
+                out.push_scalar(cp)
+                return next + 6
+            }
+        }
+        if strict {
+            fail_at(bytes, u_pos - 1, "unpaired high surrogate in \\u escape")?
+        }
+        out.push_scalar(0xfffdu32)
+        return next
+    }
+    if hi >= 0xdc00u32 && hi <= 0xdfffu32 {
+        if strict {
+            fail_at(bytes, u_pos - 1, "unpaired low surrogate in \\u escape")?
+        }
+        out.push_scalar(0xfffdu32)
+        return next
+    }
+    out.push_scalar(hi)
+    next
+}
+
+priv fn parse_str_escape(
+    bytes: [u8],
+    esc_pos: u64,
+    strict: bool,
+    mut out: std.text.Builder,
+) -> u64 fails { JsonError } {
+    if esc_pos >= bytes.len() {
+        fail_at(bytes, esc_pos, "unterminated escape sequence")?
+    }
+    match bytes[esc_pos] {
+        '"' => { out.push_byte('"'); esc_pos + 1 }
+        '\\' => { out.push_byte('\\'); esc_pos + 1 }
+        '/' => { out.push_byte('/'); esc_pos + 1 }
+        'b' => { out.push_byte(8); esc_pos + 1 }
+        'f' => { out.push_byte(12); esc_pos + 1 }
+        'n' => { out.push_byte('\n'); esc_pos + 1 }
+        'r' => { out.push_byte('\r'); esc_pos + 1 }
+        't' => { out.push_byte('\t'); esc_pos + 1 }
+        'u' => parse_str_u_escape(bytes, esc_pos, strict, mut out)?
+        _ => {
+            fail_at(bytes, esc_pos, "invalid escape sequence")?
+            esc_pos + 1
+        }
+    }
+}
+
+priv fn scan_str_fast(bytes: [u8], start: u64, strict: bool) -> (u64, bool) fails { JsonError } {
+    let n = bytes.len()
     let pos = start + 1
     while pos < n {
-        let b = src[pos]
+        let b = bytes[pos]
+        if b == '"' { return (pos, true) }
+        if b == '\\' { return (pos, false) }
+        if b < 0x20u8 {
+            if strict { fail_at(bytes, pos, "unescaped control character in string")? }
+            pos += 1
+        } else if b < 128u8 {
+            pos += 1
+        } else {
+            match utf8_seq_len(bytes, pos) {
+                .Some(step) => pos += step
+                .None => {
+                    if strict { fail_at(bytes, pos, "invalid UTF-8 byte sequence in string")? }
+                    return (pos, false)
+                }
+            }
+        }
+    }
+    fail_at(bytes, start, "unterminated string")?
+    (pos, false)
+}
+
+priv fn consume_slow_non_ascii(
+    src: str,
+    bytes: [u8],
+    pos: u64,
+    span: u64,
+    strict: bool,
+    mut out: std.text.Builder,
+) -> (u64, u64) fails { JsonError } {
+    match utf8_seq_len(bytes, pos) {
+        .Some(step) => (pos + step, span)
+        .None => {
+            if strict { fail_at(bytes, pos, "invalid UTF-8 byte sequence in string")? }
+            if pos > span { out.push_str(src[span..pos]) }
+            let next = dagblood.text.push_utf8_sequence(mut out, bytes, pos)
+            (next, next)
+        }
+    }
+}
+
+priv fn parse_str_slow(
+    src: str,
+    bytes: [u8],
+    start: u64,
+    first_pos: u64,
+    strict: bool,
+) -> (str, u64) fails { JsonError } {
+    let n = bytes.len()
+    let out = std.text.Builder.new()
+    if first_pos > start + 1 {
+        out.push_str(src[start + 1..first_pos])
+    }
+    let pos = first_pos
+    let span = first_pos
+    while pos < n {
+        let b = bytes[pos]
         if b == '"' {
+            if pos > span { out.push_str(src[span..pos]) }
             return (out.finish(), pos + 1)
         }
         if b == '\\' {
+            if pos > span { out.push_str(src[span..pos]) }
+            pos = parse_str_escape(bytes, pos + 1, strict, mut out)?
+            span = pos
+        } else if b < 0x20u8 {
+            if strict { fail_at(bytes, pos, "unescaped control character in string")? }
             pos += 1
-            if pos >= n {
-                fail JsonError { message: "unterminated escape sequence" }
-            }
-            let esc = src[pos]
-            match esc {
-                '"' => { out.push_byte('"'); pos += 1 }
-                '\\' => { out.push_byte('\\'); pos += 1 }
-                '/' => { out.push_byte('/'); pos += 1 }
-                'b' => { out.push_byte(8); pos += 1 }
-                'f' => { out.push_byte(12); pos += 1 }
-                'n' => { out.push_byte('\n'); pos += 1 }
-                'r' => { out.push_byte('\r'); pos += 1 }
-                't' => { out.push_byte('\t'); pos += 1 }
-                'u' => {
-                    let hi = parse_hex4(src, pos + 1)?
-                    pos += 5
-                    if hi >= 0xd800 && hi <= 0xdbff {
-                        if pos + 6 <= n && src[pos] == '\\' && src[pos + 1] == 'u' {
-                            let lo = parse_hex4(src, pos + 2)?
-                            if lo >= 0xdc00 && lo <= 0xdfff {
-                                pos += 6
-                                let cp = 0x10000u32 + (((hi - 0xd800u32) << 10) | (lo - 0xdc00u32))
-                                out.push_scalar(cp)
-                            } else {
-                                out.push_scalar(0xfffdu32)
-                            }
-                        } else {
-                            out.push_scalar(0xfffdu32)
-                        }
-                    } else if hi >= 0xdc00 && hi <= 0xdfff {
-                        out.push_scalar(0xfffdu32)
-                    } else {
-                        out.push_scalar(hi)
-                    }
-                }
-                _ => fail JsonError { message: "invalid escape sequence" }
-            }
-        } else if b < 128 {
-            out.push_byte(b)
+        } else if b < 128u8 {
             pos += 1
         } else {
-            let s0 = pos
-            pos += 1
-            while pos < n && (src[pos] & 0xc0u8) == 0x80u8 {
-                pos += 1
-            }
-            out.push_utf8_lossy(src[s0..pos])
+            let (next_pos, next_span) = consume_slow_non_ascii(src, bytes, pos, span, strict, mut out)?
+            pos = next_pos
+            span = next_span
         }
     }
-    fail JsonError { message: "unterminated string" }
+    fail_at(bytes, start, "unterminated string")?
+    ("", pos)
 }
 
-// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
-priv fn parse_num(src: str, bytes: [u8], start: u64) -> (JsonVal, u64) fails { JsonError } {
+priv fn parse_str_raw(src: str, bytes: [u8], start: u64, strict: bool) -> (str, u64) fails { JsonError } {
+    if start >= bytes.len() || bytes[start] != '"' {
+        fail_at(bytes, start, "expected '\"'")?
+    }
+    let (pos, clean) = scan_str_fast(bytes, start, strict)?
+    if clean {
+        return (src[start + 1..pos].clone(), pos + 1)
+    }
+    parse_str_slow(src, bytes, start, pos, strict)?
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn scan_digits(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let pos = start
+    while pos < n && is_digit(bytes[pos]) {
+        pos += 1
+    }
+    pos
+}
+
+priv fn scan_num_end(bytes: [u8], start: u64) -> (u64, bool) fails { JsonError } {
     let n = bytes.len()
     let pos = start
     let is_float = false
     if pos < n && bytes[pos] == '-' { pos += 1 }
-    if pos >= n {
-        fail JsonError { message: "unexpected end in number" }
+    if pos >= n || !is_digit(bytes[pos]) {
+        fail_at(bytes, pos, "invalid number")?
     }
-    while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+    if bytes[pos] == '0' {
         pos += 1
+        if pos < n && is_digit(bytes[pos]) {
+            fail_at(bytes, pos, "leading zero in number")?
+        }
+    } else {
+        pos = scan_digits(bytes, pos + 1)
     }
     if pos < n && bytes[pos] == '.' {
         is_float = true
         pos += 1
-        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
-            pos += 1
+        if pos >= n || !is_digit(bytes[pos]) {
+            fail_at(bytes, pos, "expected digit after decimal point")?
         }
+        pos = scan_digits(bytes, pos + 1)
     }
     if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
         is_float = true
@@ -253,140 +473,237 @@ priv fn parse_num(src: str, bytes: [u8], start: u64) -> (JsonVal, u64) fails { J
         if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') {
             pos += 1
         }
-        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
-            pos += 1
+        if pos >= n || !is_digit(bytes[pos]) {
+            fail_at(bytes, pos, "expected digit in exponent")?
         }
+        pos = scan_digits(bytes, pos + 1)
     }
+    (pos, is_float)
+}
+
+priv fn parse_num(src: str, bytes: [u8], start: u64) -> (JsonVal, u64) fails { JsonError } {
+    let (pos, is_float) = scan_num_end(bytes, start)?
     let slice = src[start..pos]
     if !is_float {
-        let parsed_int = try { std.num.parse_i64(slice)? } catch {
-            _ => {
-                let f = try { std.num.parse_f64(slice)? } catch {
-                    _ => fail JsonError { message: "invalid number: $slice" }
-                }
-                return (.Num(f), pos)
-            }
+        let int_opt: Option<i64> = try std.num.parse_i64(slice)
+        if int_opt is .Some(parsed_int) {
+            return (.Int(parsed_int), pos)
         }
-        return (.Int(parsed_int), pos)
     }
     let f = try { std.num.parse_f64(slice)? } catch {
-        _ => fail JsonError { message: "invalid number: $slice" }
+        _ => {
+            fail_at(bytes, start, "invalid number: $slice")?
+            0.0
+        }
+    }
+    if !is_finite_f64(f) {
+        fail_at(bytes, start, "non-finite number: $slice")?
     }
     (.Num(f), pos)
 }
 
-// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
-priv fn parse_val(src: str, bytes: [u8], start: u64, depth: u64) -> (JsonVal, u64) fails { JsonError } {
-    if depth > 64 {
-        fail JsonError { message: "JSON nesting depth exceeded" }
+priv fn entries_has_key(entries: Vec<(str, JsonVal)>, key: str) -> bool {
+    for entry in entries {
+        if entry.0 == key { return true }
     }
+    false
+}
+
+priv fn record_obj_key(
+    entries: Vec<(str, JsonVal)>,
+    mut seen: Set<str>,
+    key: str,
+    bytes: [u8],
+    key_pos: u64,
+    strict: bool,
+) fails { JsonError } {
+    if !strict { return }
+    let n = entries.len()
+    if n < 16 {
+        if entries_has_key(entries, key) {
+            fail_at(bytes, key_pos, "duplicate object key '$key'")?
+        }
+        return
+    }
+    if n == 16 {
+        for entry in entries {
+            let _ = seen.insert(entry.0.clone())
+        }
+    }
+    if seen.contains(key) {
+        fail_at(bytes, key_pos, "duplicate object key '$key'")?
+    }
+    let _ = seen.insert(key.clone())
+}
+
+priv fn parse_obj(
+    src: str,
+    bytes: [u8],
+    start: u64,
+    depth: u64,
+    mut st: ParseState,
+) -> (JsonVal, u64) fails { JsonError } {
     let n = bytes.len()
-    let pos = skip_ws(bytes, start)
-    if pos >= n {
-        fail JsonError { message: "unexpected end of JSON" }
+    let pos = skip_ws(bytes, start + 1)
+    let entries: Vec<(str, JsonVal)> = []
+    if pos < n && bytes[pos] == '}' {
+        return (.Obj(move entries), pos + 1)
     }
-    let b = bytes[pos]
-    match b {
+    let seen: Set<str> = Set.new()
+    loop {
+        let key_pos = skip_ws(bytes, pos)
+        let (key, after_key) = parse_str_raw(src, bytes, key_pos, st.strict)?
+        record_obj_key(entries, mut seen, key, bytes, key_pos, st.strict)?
+        pos = skip_ws(bytes, after_key)
+        if pos >= n || bytes[pos] != ':' {
+            fail_at(bytes, pos, "expected ':' after object key")?
+        }
+        let (val, after_val) = parse_val(src, bytes, pos + 1, depth + 1, mut st)?
+        entries.push((key, move val))
+        pos = skip_ws(bytes, after_val)
+        if pos >= n {
+            fail_at(bytes, start, "unterminated object")?
+        }
+        if bytes[pos] == ',' {
+            pos += 1
+            continue
+        }
+        if bytes[pos] == '}' {
+            break (.Obj(move entries), pos + 1)
+        }
+        fail_at(bytes, pos, "expected ',' or '}' in object")?
+    }
+}
+
+priv fn parse_arr(
+    src: str,
+    bytes: [u8],
+    start: u64,
+    depth: u64,
+    mut st: ParseState,
+) -> (JsonVal, u64) fails { JsonError } {
+    let n = bytes.len()
+    let pos = skip_ws(bytes, start + 1)
+    let items: Vec<JsonVal> = []
+    if pos < n && bytes[pos] == ']' {
+        return (.Arr(move items), pos + 1)
+    }
+    loop {
+        let (val, after_val) = parse_val(src, bytes, pos, depth + 1, mut st)?
+        items.push(move val)
+        pos = skip_ws(bytes, after_val)
+        if pos >= n {
+            fail_at(bytes, start, "unterminated array")?
+        }
+        if bytes[pos] == ',' {
+            pos += 1
+            continue
+        }
+        if bytes[pos] == ']' {
+            break (.Arr(move items), pos + 1)
+        }
+        fail_at(bytes, pos, "expected ',' or ']' in array")?
+    }
+}
+
+priv fn parse_literal(
+    bytes: [u8],
+    pos: u64,
+    lit: str,
+    val: JsonVal,
+) -> (JsonVal, u64) fails { JsonError } {
+    let lit_raw = std.bytes.of_str(lit)
+    let lit_bytes = lit_raw.view_of()
+    let end = pos + lit_bytes.len()
+    if end <= bytes.len() {
+        let matched = true
+        for i in 0..lit_bytes.len() {
+            if bytes[pos + i] != lit_bytes[i] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return (val.dup(), end)
+        }
+    }
+    fail_at(bytes, pos, "invalid literal")?
+    (.Null, pos)
+}
+
+priv fn parse_val(
+    src: str,
+    bytes: [u8],
+    start: u64,
+    depth: u64,
+    mut st: ParseState,
+) -> (JsonVal, u64) fails { JsonError } {
+    if depth > st.max_depth {
+        fail_at(bytes, start, "JSON nesting depth limit (${st.max_depth}) exceeded")?
+    }
+    let pos = skip_ws(bytes, start)
+    if pos >= bytes.len() {
+        fail_at(bytes, pos, "unexpected end of JSON")?
+    }
+    bump_node(mut st, bytes, pos)?
+    match bytes[pos] {
         '"' => {
-            let (s, next) = parse_str_raw(bytes, pos)?
+            let (s, next) = parse_str_raw(src, bytes, pos, st.strict)?
             (.Str(s), next)
         }
-        '{' => {
-            pos = skip_ws(bytes, pos + 1)
-            let entries: Vec<(str, JsonVal)> = []
-            if pos < n && bytes[pos] == '}' {
-                return (.Obj(move entries), pos + 1)
-            }
-            loop {
-                pos = skip_ws(bytes, pos)
-                let (key, after_key) = parse_str_raw(bytes, pos)?
-                pos = skip_ws(bytes, after_key)
-                if pos >= n || bytes[pos] != ':' {
-                    fail JsonError { message: "expected ':' after object key" }
-                }
-                let (val, after_val) = parse_val(src, bytes, pos + 1, depth + 1)?
-                entries.push((key, move val))
-                pos = skip_ws(bytes, after_val)
-                if pos >= n {
-                    fail JsonError { message: "unterminated object" }
-                }
-                if bytes[pos] == ',' {
-                    pos += 1
-                    continue
-                }
-                if bytes[pos] == '}' {
-                    break (.Obj(move entries), pos + 1)
-                }
-                fail JsonError { message: "expected ',' or '}' in object" }
-            }
-        }
-        '[' => {
-            pos = skip_ws(bytes, pos + 1)
-            let items: Vec<JsonVal> = []
-            if pos < n && bytes[pos] == ']' {
-                return (.Arr(move items), pos + 1)
-            }
-            loop {
-                let (val, after_val) = parse_val(src, bytes, pos, depth + 1)?
-                items.push(move val)
-                pos = skip_ws(bytes, after_val)
-                if pos >= n {
-                    fail JsonError { message: "unterminated array" }
-                }
-                if bytes[pos] == ',' {
-                    pos += 1
-                    continue
-                }
-                if bytes[pos] == ']' {
-                    break (.Arr(move items), pos + 1)
-                }
-                fail JsonError { message: "expected ',' or ']' in array" }
-            }
-        }
-        't' => {
-            if pos + 4 <= n && src[pos..pos + 4] == "true" {
-                (.Bool(true), pos + 4)
-            } else {
-                fail JsonError { message: "invalid literal" }
-            }
-        }
-        'f' => {
-            if pos + 5 <= n && src[pos..pos + 5] == "false" {
-                (.Bool(false), pos + 5)
-            } else {
-                fail JsonError { message: "invalid literal" }
-            }
-        }
-        'n' => {
-            if pos + 4 <= n && src[pos..pos + 4] == "null" {
-                (.Null, pos + 4)
-            } else {
-                fail JsonError { message: "invalid literal" }
-            }
-        }
-        _ => {
-            if b == '-' || (b >= '0' && b <= '9') {
+        '{' => parse_obj(src, bytes, pos, depth, mut st)?
+        '[' => parse_arr(src, bytes, pos, depth, mut st)?
+        't' => parse_literal(bytes, pos, "true", .Bool(true))?
+        'f' => parse_literal(bytes, pos, "false", .Bool(false))?
+        'n' => parse_literal(bytes, pos, "null", .Null)?
+        b => {
+            if b == '-' || is_digit(b) {
                 parse_num(src, bytes, pos)?
             } else {
-                fail JsonError { message: "unexpected token in JSON" }
+                fail_at(bytes, pos, "unexpected token in JSON")?
+                (.Null, pos)
             }
         }
     }
 }
 
-/// Parse a JSON string into a `JsonVal`.
-pub fn parse(src: str) -> JsonVal fails { JsonError } {
+priv fn parse_inner(src: str, strict: bool, limits: JsonParseLimits) -> JsonVal fails { JsonError } {
     let raw = std.bytes.of_str(src)
     let bytes = raw.view_of()
-    let (val, pos) = parse_val(src, bytes, 0, 0)?
+    if strict && bytes.len() > limits.max_bytes {
+        fail JsonError { message: "JSON payload exceeds max_bytes limit (${limits.max_bytes})" }
+    }
+    let st = ParseState {
+        strict,
+        max_depth: limits.max_depth,
+        max_nodes: limits.max_nodes,
+        nodes: 0,
+    }
+    let (val, pos) = parse_val(src, bytes, 0, 0, mut st)?
     let end = skip_ws(bytes, pos)
     if end != bytes.len() {
-        fail JsonError { message: "trailing characters after JSON value" }
+        fail_at(bytes, end, "trailing characters after JSON value")?
     }
     move val
 }
 
-/// Look up an object field by key (last match wins for duplicate keys).
+/// Parse a JSON string into a `JsonVal` (RFC 8259 numbers, bounded depth/nodes, line:col errors).
+pub fn parse(src: str) -> JsonVal fails { JsonError } {
+    parse_inner(src, false, JsonParseLimits {})?
+}
+
+/// Parse a JSON string strictly under default bounds: rejects duplicate object keys,
+/// unescaped control chars, invalid UTF-8, unpaired surrogates, and non-finite numbers.
+pub fn parse_strict(src: str) -> JsonVal fails { JsonError } {
+    parse_inner(src, true, JsonParseLimits {})?
+}
+
+/// Parse a JSON string strictly with explicit byte, depth, and node limits.
+pub fn parse_strict_with_limits(src: str, limits: JsonParseLimits) -> JsonVal fails { JsonError } {
+    parse_inner(src, true, limits)?
+}
+
+/// Look up an object field by key (last match wins for duplicate keys in non-strict trees).
 pub fn JsonVal.get(v: JsonVal, key: str) -> Option<JsonVal> {
     match v {
         .Obj(entries) => {
@@ -419,6 +736,15 @@ pub fn JsonVal.get_i64(v: JsonVal, key: str) -> Option<i64> {
         .Some(.Int(n)) => .Some(n)
         .Some(.Num(f)) => .Some(f.to_i64())
         _ => .None
+    }
+}
+
+/// Extract an optional integer field strictly, rejecting floats and non-integer values.
+pub fn JsonVal.get_i64_strict(v: JsonVal, key: str) -> Result<Option<i64>, JsonError> {
+    match v.get(key) {
+        .None | .Some(.Null) => .Ok(.None)
+        .Some(.Int(n)) => .Ok(.Some(n))
+        .Some(_) => .Err(JsonError { message: "field '$key' must be an integer" }),
     }
 }
 
@@ -557,16 +883,100 @@ priv fn compare_vals(actual: JsonVal, op: str, expected: JsonVal) -> bool {
     }
 }
 
-/// Validate a JSON payload against a lightweight JSON Schema (`type`, `required`, `properties`),
-/// matching `dagnats/dag/schema.go`.
+priv fn is_valid_schema_type(t: str) -> bool {
+    match t {
+        "object" | "array" | "string" | "number" | "integer" | "boolean" | "null" => true
+        _ => false
+    }
+}
+
+priv fn validate_schema_def_at(schema: JsonVal, depth: u64) -> Result<(), str> {
+    if depth > 64 {
+        return .Err("schema nesting depth exceeded")
+    }
+    if !(schema is .Obj(_)) {
+        return .Err("schema must be a JSON object")
+    }
+    validate_schema_def_type_and_req(schema)?
+    validate_schema_def_nested(schema, depth)
+}
+
+priv fn validate_schema_def_type_and_req(schema: JsonVal) -> Result<(), str> {
+    match schema.get("type") {
+        .None => ()
+        .Some(.Str(t)) => {
+            if !is_valid_schema_type(t) {
+                return .Err("invalid schema type \"$t\"")
+            }
+        }
+        .Some(_) => return .Err("schema 'type' must be a string"),
+    }
+    match schema.get("required") {
+        .None => ()
+        .Some(.Arr(reqs)) => {
+            for r in reqs {
+                if !(r is .Str(_)) {
+                    return .Err("schema 'required' entries must be strings")
+                }
+            }
+        }
+        .Some(_) => return .Err("schema 'required' must be an array of strings"),
+    }
+    match schema.get("enum") {
+        .None => ()
+        .Some(.Arr(vals)) => {
+            if vals.is_empty() {
+                return .Err("schema 'enum' must be a non-empty array")
+            }
+        }
+        .Some(_) => return .Err("schema 'enum' must be an array"),
+    }
+    .Ok(())
+}
+
+priv fn validate_schema_def_nested(schema: JsonVal, depth: u64) -> Result<(), str> {
+    match schema.get("properties") {
+        .None => ()
+        .Some(.Obj(props)) => {
+            for entry in props {
+                validate_schema_def_at(entry.1.dup(), depth + 1)?
+            }
+        }
+        .Some(_) => return .Err("schema 'properties' must be an object"),
+    }
+    match schema.get("additionalProperties") {
+        .None | .Some(.Bool(_)) => ()
+        .Some(sub) if sub is .Obj(_) => validate_schema_def_at(sub, depth + 1)?
+        .Some(_) => return .Err("schema 'additionalProperties' must be a boolean or object"),
+    }
+    match schema.get("items") {
+        .None => .Ok(())
+        .Some(sub) => validate_schema_def_at(sub, depth + 1),
+    }
+}
+
+/// Validate that a parsed JSON value is a structurally valid lightweight JSON Schema.
+pub fn validate_schema_definition(schema: JsonVal) -> Result<(), str> {
+    validate_schema_def_at(schema, 0)
+}
+
+/// Validate a parsed JSON value against a parsed lightweight JSON Schema
+/// (`type`, `required`, `properties`, `additionalProperties`, `enum`, `items`).
+pub fn validate_schema_val(schema: JsonVal, data: JsonVal) -> Result<(), str> {
+    validate_schema_def_at(schema.dup(), 0)?
+    validate_node(schema, data, "")
+}
+
+/// Validate a JSON payload against a lightweight JSON Schema (`type`, `required`, `properties`,
+/// `additionalProperties`, `enum`, `items`).
 pub fn validate_schema(schema_json: str, data_json: str) -> Result<(), str> {
-    let schema = try { parse(schema_json)? } catch {
+    let schema = try { parse_strict(schema_json)? } catch {
         JsonError { message } => return .Err("invalid schema: $message")
     }
-    let data = try { parse(data_json)? } catch {
+    let data = try { parse_strict(data_json)? } catch {
         JsonError { message } => return .Err("invalid data: $message")
     }
-    validate_node(schema, data, "")
+    validate_schema_val(schema, data)
 }
 
 priv fn json_type_name(v: JsonVal) -> str {
@@ -583,51 +993,156 @@ priv fn json_type_name(v: JsonVal) -> str {
 priv fn is_whole_number(v: JsonVal) -> bool {
     match v {
         .Int(_) => true
-        .Num(f) => f == f && f.trunc() == f
+        .Num(f) => is_finite_f64(f) && f.trunc() == f
         _ => false
     }
 }
 
-// bandage-ignore-next-line high-complexity -- single-pass parser/validator keeps cursor and error context together
-priv fn validate_node(schema: JsonVal, data: JsonVal, path: str) -> Result<(), str> {
-    let label = if path.is_empty() { "(root)" } else { path }
-    if schema.get_str("type") is .Some(expected) {
-        if expected == "integer" {
-            if !is_whole_number(data) {
-                return .Err("$label: expected type \"integer\", got \"${json_type_name(data)}\"")
-            }
-        } else {
-            let actual = json_type_name(data)
-            if actual != expected {
-                return .Err("$label: expected type \"$expected\", got \"$actual\"")
-            }
+priv fn entries_get(entries: Vec<(str, JsonVal)>, key: str) -> Option<JsonVal> {
+    let found: Option<JsonVal> = .None
+    for entry in entries {
+        if entry.0 == key {
+            found = .Some(entry.1.dup())
         }
     }
-    if data is .Obj(_) {
-        if schema.get("required") is .Some(.Arr(reqs)) {
-            for r in reqs {
-                if r is .Str(k) {
-                    if data.get(k) is .None {
-                        return .Err("$label: missing required field \"$k\"")
-                    }
-                }
+    found
+}
+
+priv fn json_val_eq(a: JsonVal, b: JsonVal) -> bool {
+    if (a.as_f64() is .Some(fa)) && (b.as_f64() is .Some(fb)) {
+        return fa == fb
+    }
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool(x), .Bool(y)) => x == y
+        (.Str(x), .Str(y)) => x == y
+        (.Arr(xs), .Arr(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !json_val_eq(xs[i].dup(), ys[i].dup()) { return false }
             }
+            true
         }
-        if schema.get("properties") is .Some(.Obj(props)) {
-            for entry in props {
-                let key = entry.0
-                let prop_schema = entry.1.dup()
-                if data.get(key) is .Some(val) {
-                    let child_path = if path.is_empty() { key } else { "$path.$key" }
-                    match validate_node(prop_schema, val, child_path) {
-                        .Ok(()) => ()
-                        .Err(e) => return .Err(e)
-                    }
-                }
+        (.Obj(xs), .Obj(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for entry in xs {
+                let .Some(other_v) = entries_get(ys, entry.0) else { return false }
+                if !json_val_eq(entry.1.dup(), other_v) { return false }
             }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn validate_schema_type(schema: JsonVal, data: JsonVal, label: str) -> Result<(), str> {
+    let .Some(expected) = schema.get_str("type") else { return .Ok(()) }
+    if expected == "integer" {
+        if !is_whole_number(data) {
+            return .Err("$label: expected type \"integer\", got \"${json_type_name(data)}\"")
+        }
+        return .Ok(())
+    }
+    let actual = json_type_name(data)
+    if actual != expected {
+        return .Err("$label: expected type \"$expected\", got \"$actual\"")
+    }
+    .Ok(())
+}
+
+priv fn validate_schema_enum(schema: JsonVal, data: JsonVal, label: str) -> Result<(), str> {
+    let .Some(.Arr(choices)) = schema.get("enum") else { return .Ok(()) }
+    for choice in choices {
+        if json_val_eq(choice, data.dup()) {
+            return .Ok(())
+        }
+    }
+    .Err("$label: value is not in allowed enum")
+}
+
+priv fn is_declared_prop(props_opt: Option<JsonVal>, key: str) -> bool {
+    match props_opt {
+        .Some(p) => p.get(key) is .Some(_)
+        _ => false,
+    }
+}
+
+priv fn validate_required_props(schema: JsonVal, data: JsonVal, label: str) -> Result<(), str> {
+    let .Some(.Arr(reqs)) = schema.get("required") else { return .Ok(()) }
+    for r in reqs {
+        if r is .Str(k) && data.get(k) is .None {
+            return .Err("$label: missing required field \"$k\"")
         }
     }
     .Ok(())
+}
+
+priv fn validate_additional_props(
+    schema: JsonVal,
+    props_opt: Option<JsonVal>,
+    entries: Vec<(str, JsonVal)>,
+    path: str,
+    label: str,
+) -> Result<(), str> {
+    match schema.get("additionalProperties") {
+        .Some(.Bool(false)) => {
+            for entry in entries {
+                if !is_declared_prop(props_opt, entry.0) {
+                    return .Err("$label: unexpected property \"${entry.0}\"")
+                }
+            }
+        }
+        .Some(sub) if sub is .Obj(_) => {
+            for entry in entries {
+                if !is_declared_prop(props_opt, entry.0) {
+                    let child_path = if path.is_empty() { entry.0 } else { "$path.${entry.0}" }
+                    validate_node(sub.dup(), entry.1.dup(), child_path)?
+                }
+            }
+        }
+        _ => ()
+    }
+    .Ok(())
+}
+
+priv fn validate_object_node(
+    schema: JsonVal,
+    data: JsonVal,
+    entries: Vec<(str, JsonVal)>,
+    path: str,
+    label: str,
+) -> Result<(), str> {
+    validate_required_props(schema.dup(), data.dup(), label)?
+    let props_opt = schema.get("properties")
+    if props_opt is .Some(.Obj(props)) {
+        for entry in props {
+            if data.get(entry.0) is .Some(val) {
+                let child_path = if path.is_empty() { entry.0 } else { "$path.${entry.0}" }
+                validate_node(entry.1.dup(), val, child_path)?
+            }
+        }
+    }
+    validate_additional_props(schema, props_opt, entries, path, label)
+}
+
+priv fn validate_array_node(schema: JsonVal, items: Vec<JsonVal>, path: str) -> Result<(), str> {
+    let .Some(item_schema) = schema.get("items") else { return .Ok(()) }
+    for i in 0..items.len() {
+        let child_path = if path.is_empty() { "[$i]" } else { "$path[$i]" }
+        validate_node(item_schema.dup(), items[i].dup(), child_path)?
+    }
+    .Ok(())
+}
+
+priv fn validate_node(schema: JsonVal, data: JsonVal, path: str) -> Result<(), str> {
+    let label = if path.is_empty() { "(root)" } else { path }
+    validate_schema_type(schema.dup(), data.dup(), label)?
+    validate_schema_enum(schema.dup(), data.dup(), label)?
+    match data.dup() {
+        .Obj(entries) => validate_object_node(schema, data, entries, path, label)
+        .Arr(items) => validate_array_node(schema, items, path)
+        _ => .Ok(()),
+    }
 }
 
 /// Helper to build a JSON object string from string key/raw-json-value pairs.

@@ -243,7 +243,7 @@ priv fn validate_http_method(method: str) -> Result<str, dagblood.errors.EngineE
 priv fn parse_json_or_bad(label: str, raw: str, fallback: str) -> Result<dagblood.json.JsonVal, dagblood.errors.EngineError> {
     let src = if raw.trim().is_empty() { fallback } else { raw }
     try {
-        .Ok(dagblood.json.parse(src)?)
+        .Ok(dagblood.json.parse_strict(src)?)
     } catch {
         dagblood.json.JsonError { message } => {
             .Err(dagblood.errors.EngineError.bad_request("$label must be valid JSON: $message"))

@@ -29,21 +29,6 @@ pub struct RecordEffectResult {
     pub max_retries: i64,
 }
 
-priv fn to_lower_ascii(s: str) -> str {
-    let raw = std.bytes.of_str(s)
-    let buf: Vec<u8> = []
-    for b in raw.view_of() {
-        if b >= 'A' && b <= 'Z' {
-            buf.push(b + 32u8)
-        } else {
-            buf.push(b)
-        }
-    }
-    let out = std.text.Builder.new()
-    out.push_utf8_lossy(buf.view_of())
-    out.finish()
-}
-
 priv fn has_any_needle(text: str, needles: [str]) -> bool {
     for n in needles {
         if text.contains(n) {
@@ -71,8 +56,8 @@ pub fn classify_outcome(
     if status_code >= 400 && status_code <= 499 {
         return "permanent"
     }
-    let code_l = to_lower_ascii(error_code)
-    let msg_l = to_lower_ascii(error_message)
+    let code_l = dagblood.text.to_lower_ascii(error_code)
+    let msg_l = dagblood.text.to_lower_ascii(error_message)
     let combined = "${code_l} ${msg_l}"
     let perm_words = ["validation", "invalid", "bad_request", "unauthorized", "unauthenticated", "forbidden", "auth", "not_found", "unprocessable", "permanent", "schema", "denied", "permission"]
     if has_any_needle(combined, perm_words) {

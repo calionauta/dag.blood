@@ -533,9 +533,10 @@ priv fn gsec_verify_ws_time_travel_and_revert(
     assert sql"SELECT count(*) FROM workspace_files WHERE run_id = $no_snap_run AND rel_path = ${"late.txt"}".scalar<i64>()? == 0
     assert !(std.sys.Fs.exists("$data_dir/workspaces/$no_snap_run/late.txt")?)
 
-    // Quota 0 means unlimited; cancelled and skipped artifact producers return 409.
+    // Quota 0 means unlimited; invalid skip_if string rejected 400; cancelled artifact producers return 409.
     dagblood.store.app_setting_put("dagblood_workspace_quota_bytes", "0")?
-    assert http.call(.Post, "/workflows", "", "{\"name\":\"gsec-unlim\",\"steps\":[{\"id\":\"c1\",\"task\":\"gu.c\"},{\"id\":\"k1\",\"task\":\"gu.k\",\"skip_if\":\"true\"}]}").status == 201
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"gsec-bad-skip\",\"steps\":[{\"id\":\"k1\",\"task\":\"gu.k\",\"skip_if\":\"true\"}]}").status == 400
+    assert http.call(.Post, "/workflows", "", "{\"name\":\"gsec-unlim\",\"steps\":[{\"id\":\"c1\",\"task\":\"gu.c\"},{\"id\":\"k1\",\"task\":\"gu.k\"}]}").status == 201
     let u_run = gsec_start_run("gsec-unlim")?
     assert dagblood.workspace.effective_run_quota_bytes(u_run, -1)? == 0
     assert dagblood.workspace.write_workspace_file(data_dir, u_run, "big.txt", std.bytes.of_str("01234567890123456789").view_of().to_vec(), "c1", -1, 2_000)? is .Ok(_)

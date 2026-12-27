@@ -397,7 +397,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         // Workflows
         R_WF_LIST | R_V1_WF_LIST => handle_wf_list()?
         R_WF_CREATE | R_V1_WF_CREATE => handle_wf_create(body, now)?
-        R_WF_GET => handle_wf_get(p0)?
+        R_WF_GET => handle_wf_get(p0, query)?
         R_WF_DEL => handle_wf_delete(p0, query, now)?
 
         // Runs & Governance
@@ -407,8 +407,8 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         R_RUN_BULK_CANCEL => handle_run_bulk_cancel(body, now)?
         R_RUN_BULK_RETRY => handle_run_bulk_retry(body, now)?
         R_RUN_GET => handle_run_get(p0)?
-        R_RUN_EVENTS => handle_run_events(p0, query)?
-        R_RUN_LOGS => handle_run_logs(p0)?
+        R_RUN_EVENTS => handle_run_events(p0, query, req.header("Accept"))?
+        R_RUN_LOGS => handle_run_logs(p0, query, req.header("Accept"))?
         R_RUN_EFFECTS => handle_run_effects(p0)?
         R_RUN_FUTURES => handle_run_futures(p0)?
         R_RUN_STREAM => handle_run_stream(p0, query, req.header("Last-Event-ID"), req.header("Accept"))?
@@ -436,7 +436,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         R_TRG_ENABLE => handle_trigger_set_enabled(p0, true, now)?
         R_TRG_DISABLE => handle_trigger_set_enabled(p0, false, now)?
         R_TRG_FIRE => handle_trigger_fire(p0, body, cfg, now)?
-        R_DLQ_LIST => handle_dlq_list(query)?
+        R_DLQ_LIST => handle_dlq_list(query, req.header("Accept"))?
         R_DLQ_REPLAY_RUN => handle_dlq_replay_run(body, now)?
         R_DLQ_REPLAY_SEQ => handle_dlq_replay_seq(p0, now)?
         R_DLQ_DISCARD => handle_dlq_discard(p0, query, now)?
