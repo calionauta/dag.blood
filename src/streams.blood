@@ -129,8 +129,11 @@ priv fn scrub_json_val(move v: dagblood.json.JsonVal) -> dagblood.json.JsonVal {
     }
 }
 
-/// Remove fence/token/secret fields recursively and redact stored secret values.
-pub fn scrub_stream_json_str(payload_json: str) -> str needs { sql.Db } fails { sql.Error } {
+/// Remove fence/token/secret fields recursively and redact using a pre-loaded `RedactionIndex`.
+pub fn scrub_stream_json_str_with_index(
+    idx: dagblood.store.RedactionIndex,
+    payload_json: str,
+) -> str {
     let trimmed = payload_json.trim()
     if trimmed.is_empty() {
         return "{}"
@@ -140,7 +143,13 @@ pub fn scrub_stream_json_str(payload_json: str) -> str needs { sql.Db } fails { 
         .Some(v) => scrub_json_val(move v).to_json()
         .None => trimmed.clone()
     }
-    dagblood.store.redact_text(scrubbed)?
+    dagblood.store.redact_with_index(idx, scrubbed)
+}
+
+/// Remove fence/token/secret fields recursively and redact stored secret values.
+pub fn scrub_stream_json_str(payload_json: str) -> str needs { sql.Db } fails { sql.Error } {
+    let idx = dagblood.store.load_redaction_index()?
+    scrub_stream_json_str_with_index(idx, payload_json)
 }
 
 priv fn has_obj_key(entries: Vec<(str, dagblood.json.JsonVal)>, key: str) -> bool {
@@ -315,7 +324,48 @@ pub fn set_run_fork_lineage(
     .Ok(())
 }
 
-/// Idempotently append a typed stream event into the unified `events` log.
+priv fn append_stream_event_in_tx(
+    run_id: str,
+    key: str,
+    event_type: str,
+    payload_json: str,
+    source: str,
+    actor: str,
+    step_id: str,
+    attempt: i64,
+    iteration: i64,
+    ts: i64,
+) -> Result<StreamAppendResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return .Err(dagblood.errors.EngineError.not_found("run not found"))
+    }
+    let existing = sql"SELECT event_seq, event_type FROM stream_idempotency WHERE run_id = $run_id AND idempotency_key = $key".query_opt<StreamIdemRow>()?
+    if existing is .Some(prev) {
+        return .Ok(StreamAppendResult {
+            run_id: run_id.clone(),
+            idempotency_key: key.clone(),
+            seq: prev.event_seq,
+            event_type: prev.event_type,
+            duplicate: true,
+        })
+    }
+    let etype = if event_type.trim().is_empty() { "stream.chunk" } else { event_type.trim().clone() }
+    let prepared = prepare_stream_payload(payload_json, source, actor)
+    dagblood.store.append_event(run_id, step_id, etype, attempt, iteration, prepared, ts)?
+    let seq = sql"SELECT last_insert_rowid()".scalar<i64>()?
+    let _ = sql"INSERT INTO stream_idempotency (run_id, idempotency_key, event_seq, event_type, created_at_ms) VALUES ($run_id, $key, $seq, $etype, $ts)".exec()?
+    .Ok(StreamAppendResult {
+        run_id: run_id.clone(),
+        idempotency_key: key.clone(),
+        seq,
+        event_type: etype,
+        duplicate: false,
+    })
+}
+
+/// Idempotently append a typed stream event into the unified `events` log inside a transaction.
+/// Duplicate `idempotency_key` returns the existing sequence without inserting an orphaned event row.
 pub fn append_stream_event(
     run_id: str,
     idempotency_key: str,
@@ -332,54 +382,27 @@ pub fn append_stream_event(
     if key.is_empty() {
         return .Err(dagblood.errors.EngineError.bad_request("idempotency_key is required"))
     }
-    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
-    if exists == 0 {
-        return .Err(dagblood.errors.EngineError.not_found("run not found"))
-    }
-    let existing = sql"SELECT event_seq, event_type FROM stream_idempotency WHERE run_id = $run_id AND idempotency_key = $key".query_opt<StreamIdemRow>()?
-    if existing is .Some(prev) {
-        return .Ok(StreamAppendResult {
-            run_id: run_id.clone(),
-            idempotency_key: key,
-            seq: prev.event_seq,
-            event_type: prev.event_type,
-            duplicate: true,
-        })
-    }
-    let etype = if event_type.trim().is_empty() { "stream.chunk" } else { event_type.trim().clone() }
-    let prepared = prepare_stream_payload(payload_json, source, actor)
     let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
-    dagblood.store.append_event(run_id, step_id, etype, attempt, iteration, prepared, ts)?
-    let seq = sql"SELECT last_insert_rowid()".scalar<i64>()?
-    let inserted = try {
-        sql"INSERT INTO stream_idempotency (run_id, idempotency_key, event_seq, event_type, created_at_ms) VALUES ($run_id, $key, $seq, $etype, $ts)".exec()?
-    } catch {
-        _ => 0
+    let tx_id = dagblood.store.begin_immediate()?
+    let committed = false
+    defer {
+        if !committed { dagblood.store.rollback_tx_quiet(tx_id) }
     }
-    if inserted == 0 {
-        // Concurrent duplicate won the PRIMARY KEY race: clean up nothing if impossible, return winner.
-        let winner = sql"SELECT event_seq, event_type FROM stream_idempotency WHERE run_id = $run_id AND idempotency_key = $key".query_opt<StreamIdemRow>()?
-        if winner is .Some(prev) {
-            return .Ok(StreamAppendResult {
-                run_id: run_id.clone(),
-                idempotency_key: key,
-                seq: prev.event_seq,
-                event_type: prev.event_type,
-                duplicate: true,
-            })
-        }
+    let res = provide { sql.InTx(tx_id) } {
+        append_stream_event_in_tx(run_id, key, event_type, payload_json, source, actor, step_id, attempt, iteration, ts)?
     }
-    .Ok(StreamAppendResult {
-        run_id: run_id.clone(),
-        idempotency_key: key,
-        seq,
-        event_type: etype,
-        duplicate: false,
-    })
+    if res is .Ok(_) {
+        dagblood.store.commit_tx(tx_id)?
+        committed = true
+    }
+    res
 }
 
-priv fn db_row_to_stream_item(r: StreamEventDbRow) -> StreamEventItem needs { sql.Db } fails { sql.Error } {
-    let safe_payload = scrub_stream_json_str(r.payload_json)?
+priv fn db_row_to_stream_item(
+    r: StreamEventDbRow,
+    r_idx: dagblood.store.RedactionIndex,
+) -> StreamEventItem {
+    let safe_payload = scrub_stream_json_str_with_index(r_idx, r.payload_json)
     StreamEventItem {
         seq: r.seq,
         run_id: r.run_id.clone(),
@@ -420,11 +443,12 @@ pub fn read_run_stream(
         }))
     }
     let rows = sql"SELECT seq, run_id, step_id, event_type, payload_json, created_at_ms FROM events WHERE run_id = $run_id AND seq > $after_seq ORDER BY seq ASC LIMIT $eff_limit".query_as<StreamEventDbRow>()?
+    let r_idx = dagblood.store.load_redaction_index()?
     let items: Vec<StreamEventItem> = []
     let next_seq = after_seq
     for r in rows {
         next_seq = r.seq
-        items.push(db_row_to_stream_item(r)?)
+        items.push(db_row_to_stream_item(r, r_idx))
     }
     .Ok(StreamPage {
         run_id: run_id.clone(),
@@ -445,11 +469,12 @@ pub fn list_recent_stream_events(
     let eff_limit = if limit <= 0 { 50 } else if limit > 500 { 500 } else { limit }
     let max_seq = sql"SELECT coalesce(max(seq), 0) FROM events WHERE run_id = $run_id".scalar<i64>()?
     let desc_rows = sql"SELECT seq, run_id, step_id, event_type, payload_json, created_at_ms FROM events WHERE run_id = $run_id ORDER BY seq DESC LIMIT $eff_limit".query_as<StreamEventDbRow>()?
+    let r_idx = dagblood.store.load_redaction_index()?
     let items: Vec<StreamEventItem> = []
     let i = desc_rows.len()
     while i > 0 {
         i -= 1
-        items.push(db_row_to_stream_item(desc_rows[i])?)
+        items.push(db_row_to_stream_item(desc_rows[i], r_idx))
     }
     (max_seq, move items)
 }

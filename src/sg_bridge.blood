@@ -364,8 +364,57 @@ priv fn release_sg_handle(move h: std.sync.Shared<std.sync.Mutex<SgBridgeState>>
     })
 }
 
-/// Record a governance checkpoint into `sg_runs`/`sg_checkpoints` via `SnapshotStateGraphStore`.
-/// Auto-creates the `sg_runs` head at revision 0 if absent; otherwise appends `latest + 1`.
+priv fn record_checkpoint_in_tx(
+    run_id: str,
+    graph_name: str,
+    node_id: str,
+    next_node_id: str,
+    branch: str,
+    status: str,
+    state_json: str,
+    now_ms: i64,
+) -> stategraph.CheckpointRecord needs { sql.Db } fails { sql.Error } {
+    let head_rev_opt = sql"SELECT current_revision FROM sg_runs WHERE id = $run_id".scalar_opt<i64>()?
+    let (is_new, rev, parent_rev) = match head_rev_opt {
+        .None => (true, 0i64, -1i64)
+        .Some(cur_rev) => {
+            let max_rev = sql"SELECT coalesce(max(revision), $cur_rev) FROM sg_checkpoints WHERE run_id = $run_id".scalar<i64>()?
+            (false, max_rev + 1, max_rev)
+        }
+    }
+    if is_new {
+        let _ = sql"INSERT INTO sg_runs (id, graph_name, status, current_revision, current_node, parent_run_id, parent_revision, created_at_ms, updated_at_ms) VALUES ($run_id, $graph_name, $status, 0, $node_id, ${""}, -1, $now_ms, $now_ms)".exec()?
+    }
+    let step_key = "${run_id}:rev${rev}:${branch}:${node_id}"
+    let parent_run_id = if parent_rev >= 0 { run_id.clone() } else { "" }
+    let rec = stategraph.CheckpointRecord {
+        run_id: run_id.clone(),
+        revision: rev,
+        parent_run_id: parent_run_id.clone(),
+        parent_revision: parent_rev,
+        node_id: node_id.clone(),
+        next_node_id: next_node_id.clone(),
+        branch: branch.clone(),
+        status: status.clone(),
+        step_key: step_key.clone(),
+        state_json: state_json.clone(),
+        pause_token: "",
+        pause_reason: "",
+        pause_prompt_json: "",
+        resume_answer_json: "",
+        error_text: "",
+        created_at_ms: now_ms,
+    }
+    let _ = sql"INSERT INTO sg_checkpoints (run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms) VALUES (${rec.run_id}, ${rec.revision}, ${rec.parent_run_id}, ${rec.parent_revision}, ${rec.node_id}, ${rec.next_node_id}, ${rec.branch}, ${rec.status}, ${rec.step_key}, ${rec.state_json}, ${rec.pause_token}, ${rec.pause_reason}, ${rec.pause_prompt_json}, ${rec.resume_answer_json}, ${rec.error_text}, ${rec.created_at_ms})".exec()?
+    if !is_new {
+        let _ = sql"UPDATE sg_runs SET status = $status, current_revision = $rev, current_node = $node_id, updated_at_ms = $now_ms WHERE id = $run_id".exec()?
+    }
+    rec
+}
+
+/// Record a governance checkpoint into `sg_runs`/`sg_checkpoints` in O(1) SQL inside a transaction.
+/// Auto-creates the `sg_runs` head at revision 0 if absent; otherwise appends `max(revision) + 1`.
+/// Full-lineage `SnapshotStateGraphStore` hydration is reserved for revert/inspect/trace calls.
 pub fn record_checkpoint(
     run_id: str,
     graph_name: str,
@@ -376,66 +425,17 @@ pub fn record_checkpoint(
     state_json: str,
     now_ms: i64,
 ) -> Result<stategraph.CheckpointRecord, stategraph.GraphError> needs { sql.Db } fails { sql.Error } {
-    let handle = hydrate_sg_state(run_id)?
-    defer release_sg_handle(move handle)
-    let res: Result<stategraph.CheckpointRecord, stategraph.GraphError> = provide { SnapshotStateGraphStore(handle) } {
-        try {
-            let head_opt = stategraph.Store.load_run(run_id)?
-            let (rev, parent_rev) = match head_opt {
-                .None => {
-                    stategraph.Store.insert_run(stategraph.RunRecord {
-                        id: run_id.clone(),
-                        graph_name: graph_name.clone(),
-                        status: status.clone(),
-                        current_revision: 0,
-                        current_node: node_id.clone(),
-                        parent_run_id: "",
-                        parent_revision: -1,
-                        created_at_ms: now_ms,
-                        updated_at_ms: now_ms,
-                    })?
-                    (0i64, -1i64)
-                }
-                .Some(run) => {
-                    let latest_rev = match stategraph.Store.load_latest_checkpoint(run_id)? {
-                        .Some(ck) => ck.revision
-                        .None => run.current_revision
-                    }
-                    (latest_rev + 1, latest_rev)
-                }
-            }
-            let step_key = "${run_id}:rev${rev}:${branch}:${node_id}"
-            let rec = stategraph.CheckpointRecord {
-                run_id: run_id.clone(),
-                revision: rev,
-                parent_run_id: if parent_rev >= 0 { run_id.clone() } else { "" },
-                parent_revision: parent_rev,
-                node_id: node_id.clone(),
-                next_node_id: next_node_id.clone(),
-                branch: branch.clone(),
-                status: status.clone(),
-                step_key,
-                state_json: state_json.clone(),
-                pause_token: "",
-                pause_reason: "",
-                pause_prompt_json: "",
-                resume_answer_json: "",
-                error_text: "",
-                created_at_ms: now_ms,
-            }
-            stategraph.Store.append_checkpoint(rec)?
-            if head_opt is .Some(_) {
-                stategraph.Store.update_run_head(run_id, status, rev, node_id, now_ms)?
-            }
-            Result.Ok(rec)
-        } catch {
-            e => Result.Err(e)
-        }
+    let tx_id = dagblood.store.begin_immediate()?
+    let committed = false
+    defer {
+        if !committed { dagblood.store.rollback_tx_quiet(tx_id) }
     }
-    if res is .Ok(_) {
-        flush_sg_deltas(handle)?
+    let rec = provide { sql.InTx(tx_id) } {
+        record_checkpoint_in_tx(run_id, graph_name, node_id, next_node_id, branch, status, state_json, now_ms)?
     }
-    res
+    dagblood.store.commit_tx(tx_id)?
+    committed = true
+    Result.Ok(rec)
 }
 
 /// Return true if `sg_runs` already has a row for `run_id`.
@@ -527,21 +527,25 @@ priv fn sg_load_step_rows(run_id: str) -> Vec<dagblood.store.StepStateRow> needs
     sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id ORDER BY created_at_ms ASC, step_id ASC".query_as<dagblood.store.StepStateRow>()?
 }
 
-priv fn step_snapshot_json(st: dagblood.store.StepStateRow) -> str needs { sql.Db } fails { sql.Error } {
-    let safe_out = dagblood.store.redact_text(st.output_json)?
-    let safe_err = dagblood.store.redact_text(st.error_text)?
-    let safe_ckpt = dagblood.store.redact_text(st.checkpoint_data)?
+priv fn step_snapshot_json(
+    st: dagblood.store.StepStateRow,
+    r_idx: dagblood.store.RedactionIndex,
+) -> str {
+    let safe_out = dagblood.store.redact_with_index(r_idx, st.output_json)
+    let safe_err = dagblood.store.redact_with_index(r_idx, st.error_text)
+    let safe_ckpt = dagblood.store.redact_with_index(r_idx, st.checkpoint_data)
     "{\"step_id\":${dagblood.json.quote(st.step_id)},\"step_type\":${dagblood.json.quote(st.step_type)},\"task_name\":${dagblood.json.quote(st.task_name)},\"status\":${dagblood.json.quote(st.status)},\"attempt\":${st.attempt},\"iteration\":${st.iteration},\"output_json\":${dagblood.json.quote(safe_out)},\"error_text\":${dagblood.json.quote(safe_err)},\"checkpoint_data\":${dagblood.json.quote(safe_ckpt)}}"
 }
 
 /// Serialize a run's current `def_hash`, `output_json`, and `step_states` for StateGraph checkpoints.
 pub fn capture_run_snapshot_json(run: dagblood.store.RunRow) -> str needs { sql.Db } fails { sql.Error } {
     let steps = sg_load_step_rows(run.id)?
+    let r_idx = dagblood.store.load_redaction_index()?
     let step_items: Vec<str> = []
     for st in steps {
-        step_items.push(step_snapshot_json(st)?)
+        step_items.push(step_snapshot_json(st, r_idx))
     }
-    let safe_out = dagblood.store.redact_text(run.output_json)?
+    let safe_out = dagblood.store.redact_with_index(r_idx, run.output_json)
     "{\"def_hash\":${dagblood.json.quote(run.def_hash)},\"output_json\":${dagblood.json.quote(safe_out)},\"step_states\":${dagblood.json.raw_array_json(step_items)}}"
 }
 

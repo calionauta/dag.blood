@@ -487,6 +487,21 @@ pub fn app_setting_put(key: str, value: str) needs { sql.Db } fails { sql.Error 
     let _ = sql"INSERT OR REPLACE INTO app_settings (key, value) VALUES ($key, $value)".exec()?
 }
 
+/// Begin an immediate write transaction (or a nested savepoint when already inside `sql.InTx`).
+pub fn begin_immediate() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.Db.begin(sql.TxMode.Immediate)?
+}
+
+/// Commit a transaction (or release a nested savepoint) opened by `begin_immediate`.
+pub fn commit_tx(tx_id: u64) needs { sql.Db } fails { sql.Error } {
+    sql.Db.commit(tx_id)?
+}
+
+/// Roll back a transaction (or nested savepoint) best-effort without failing.
+pub fn rollback_tx_quiet(tx_id: u64) needs { sql.Db } {
+    let _ = (try sql.Db.rollback(tx_id)).ok()
+}
+
 /// Parse and validate a worker protocol version (absent/empty = v1).
 pub fn protocol_version_from_json(parsed: dagblood.json.JsonVal) -> Result<str, dagblood.errors.EngineError> {
     match parsed.get("protocol_version") {
@@ -623,6 +638,9 @@ pub fn verify_claim_fence(
     if task.claim_epoch != ep || task.dispatch_nonce != nonce {
         return .Err(dagblood.errors.EngineError.conflict("stale claim_epoch or dispatch_nonce"))
     }
+    if task.run_id.is_empty() && task.step_id.is_empty() {
+        return .Ok(claim_fence_from_task(task))
+    }
     let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = ${task.run_id} AND step_id = ${task.step_id}".query_opt<StepStateRow>()?
     let .Some(st) = st_opt else {
         return .Err(dagblood.errors.EngineError.conflict("step state missing for claim"))
@@ -695,43 +713,127 @@ priv fn replace_all_literal(haystack: str, needle: str, replacement: str) -> str
     if !changed { haystack.clone() } else { out.finish() }
 }
 
+/// Compiled secret-redaction index for one batch/render pass.
+/// Eliminates N+1 `secret_revisions` queries with zero global mutable state
+/// and full multi-DB test isolation.
+pub struct RedactionIndex {
+    priv generation: str,
+    priv needles: Vec<str>,
+}
+
+/// Construct an empty `RedactionIndex` (zero-cost no-op).
+pub fn RedactionIndex.empty() -> RedactionIndex {
+    RedactionIndex { generation: "", needles: [] }
+}
+
+/// Return true when this index holds zero secret needles.
+pub fn RedactionIndex.is_empty(idx: RedactionIndex) -> bool {
+    idx.needles.is_empty()
+}
+
+/// Return the number of unique compiled needles (raw + JSON-escaped + HTML-escaped).
+pub fn RedactionIndex.needle_count(idx: RedactionIndex) -> u64 {
+    idx.needles.len()
+}
+
+/// Return the DB generation stamp captured when this index was loaded (`""` when no secrets).
+pub fn RedactionIndex.generation(idx: RedactionIndex) -> str {
+    idx.generation.clone()
+}
+
+/// Bump the DB's `secrets_redaction_gen` token and mark `secrets_has_any = "1"`.
+/// Called whenever a secret or secret revision is created.
+pub fn bump_redaction_generation(
+    now_ms: i64,
+    secret_name: str,
+    revision: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let prev = app_setting_get("secrets_redaction_gen", "")?
+    let raw = std.bytes.of_str("${prev}:${now_ms}:${secret_name}:${revision}")
+    let gen = dagblood.html.to_hex(std.hash.blake3(raw.view_of()))
+    app_setting_put("secrets_redaction_gen", gen)?
+    app_setting_put("secrets_has_any", "1")?
+}
+
 priv fn sort_desc_len(move xs: Vec<str>) -> Vec<str> {
-    let n = xs.len()
-    let i: u64 = 1
-    while i < n {
-        let key = xs[i].clone()
-        let j = i
-        while j > 0 && xs[j - 1].len() < key.len() {
-            xs[j] = xs[j - 1].clone()
-            j -= 1
-        }
-        xs[j] = key
-        i += 1
+    if xs.len() <= 1 {
+        return move xs
     }
+    xs.sort_by({ a, b =>
+        let la = a.len()
+        let lb = b.len()
+        if la > lb { std.Ordering.Less }
+        else if la < lb { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
     move xs
 }
 
-priv fn load_redaction_needles() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+priv fn push_unique_needle(mut seen: Set<str>, mut needles: Vec<str>, candidate: str) {
+    if !candidate.is_empty() && seen.insert(candidate.clone()) {
+        needles.push(candidate.clone())
+    }
+}
+
+priv fn resolve_redaction_gen() -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let gen_opt = sql"SELECT value FROM app_settings WHERE key = ${"secrets_redaction_gen"}".scalar_opt<str>()?
+    match gen_opt {
+        .Some(g) if !g.is_empty() => return .Some(g)
+        _ => ()
+    }
+    // Backfill generation token if rows were inserted directly into `secret_revisions`
+    // bypassing `secrets.create_secret` (keeps direct-SQL tests 100% accurate).
+    let has_any = sql"SELECT 1 FROM secret_revisions WHERE value != '' LIMIT 1".scalar_opt<i64>()?
+    if has_any is .None {
+        return .None
+    }
+    let cnt = sql"SELECT count(*) FROM secret_revisions".scalar<i64>()?
+    let raw = std.bytes.of_str("backfill:${cnt}")
+    let gen = dagblood.html.to_hex(std.hash.blake3(raw.view_of()))
+    app_setting_put("secrets_redaction_gen", gen)?
+    app_setting_put("secrets_has_any", "1")?
+    .Some(gen)
+}
+
+/// Load a compiled `RedactionIndex` once per batch/render pass.
+/// Zero-secret DBs exit immediately after indexed lookups with zero escaping or sorting.
+pub fn load_redaction_index() -> RedactionIndex needs { sql.Db } fails { sql.Error } {
+    let .Some(gen) = resolve_redaction_gen()? else {
+        return RedactionIndex.empty()
+    }
     let rows = sql"SELECT DISTINCT value FROM secret_revisions WHERE value != ''".query_as<SecretValueOnly>()?
+    if rows.is_empty() {
+        return RedactionIndex.empty()
+    }
+    let seen = Set.new<str>()
     let needles: Vec<str> = []
     for row in rows {
         let raw = row.value.clone()
-        if !raw.is_empty() && !list_contains(needles, raw) {
-            needles.push(raw.clone())
-        }
+        push_unique_needle(mut seen, mut needles, raw.clone())
         let quoted = dagblood.json.quote(raw)
         if quoted.len() >= 2 {
             let inner = quoted[1..quoted.len() - 1].clone()
-            if !inner.is_empty() && !list_contains(needles, inner) {
-                needles.push(inner)
-            }
+            push_unique_needle(mut seen, mut needles, inner)
         }
         let escaped = dagblood.html.esc(raw)
-        if !escaped.is_empty() && !list_contains(needles, escaped) {
-            needles.push(escaped)
-        }
+        push_unique_needle(mut seen, mut needles, escaped)
     }
-    sort_desc_len(move needles)
+    RedactionIndex {
+        generation: gen,
+        needles: sort_desc_len(move needles),
+    }
+}
+
+/// Redact `text` against a pre-loaded `RedactionIndex` with zero SQL queries.
+pub fn redact_with_index(idx: RedactionIndex, text: str) -> str {
+    if text.is_empty() || idx.needles.is_empty() {
+        return text.clone()
+    }
+    let cur = text.clone()
+    for needle in idx.needles {
+        cur = replace_all_literal(cur, needle, "[REDACTED]")
+    }
+    cur
 }
 
 /// Replace all stored secret plaintext values (raw, JSON-escaped, HTML-escaped) with `[REDACTED]`.
@@ -739,15 +841,8 @@ pub fn redact_text(text: str) -> str needs { sql.Db } fails { sql.Error } {
     if text.is_empty() {
         return text.clone()
     }
-    let needles = load_redaction_needles()?
-    if needles.is_empty() {
-        return text.clone()
-    }
-    let cur = text.clone()
-    for needle in needles {
-        cur = replace_all_literal(cur, needle, "[REDACTED]")
-    }
-    cur
+    let idx = load_redaction_index()?
+    redact_with_index(idx, text)
 }
 
 /// Persist step `checkpoint_data` with all known secret values redacted.
@@ -822,8 +917,30 @@ pub fn release_lease(lease_key: str, holder_id: str) needs { sql.Db } fails { sq
     let _ = sql"DELETE FROM leases WHERE lease_key = $lease_key AND holder_id = $holder_id".exec()?
 }
 
-/// Check and record a sliding-window rate limit hit in SQLite (returns true if allowed).
-pub fn rate_limit_allow(
+priv fn insert_rate_limit_hits_batched(
+    bucket_key: str,
+    units: i64,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let rem = units
+    while rem > 0 {
+        let batch = if rem > 128 { 128 } else { rem }
+        let ops: Vec<sql.BatchOp> = []
+        let i: i64 = 0
+        while i < batch {
+            ops.push(sql.BatchOp {
+                kind: sql.BatchKind.Exec,
+                sql: "INSERT INTO rate_limit_hits (bucket_key, hit_at_ms) VALUES (?, ?)",
+                params: [sql.Val.Text(bucket_key.clone()), sql.Val.Int(now_ms)],
+            })
+            i += 1
+        }
+        let _ = sql.Db.run_batch(sql.TxScope.Auto, ops.view_of())?
+        rem -= batch
+    }
+}
+
+priv fn rate_limit_allow_in_tx(
     bucket_key: str,
     limit: i64,
     period_ms: i64,
@@ -836,12 +953,31 @@ pub fn rate_limit_allow(
     if used + units > limit {
         return false
     }
-    let i: i64 = 0
-    while i < units {
-        let _ = sql"INSERT INTO rate_limit_hits (bucket_key, hit_at_ms) VALUES ($bucket_key, $now_ms)".exec()?
-        i += 1
+    if units > 0 {
+        insert_rate_limit_hits_batched(bucket_key, units, now_ms)?
     }
     true
+}
+
+/// Check and record a sliding-window rate limit hit atomically in SQLite (returns true if allowed).
+pub fn rate_limit_allow(
+    bucket_key: str,
+    limit: i64,
+    period_ms: i64,
+    units: i64,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let tx_id = begin_immediate()?
+    let committed = false
+    defer {
+        if !committed { rollback_tx_quiet(tx_id) }
+    }
+    let allowed = provide { sql.InTx(tx_id) } {
+        rate_limit_allow_in_tx(bucket_key, limit, period_ms, units, now_ms)?
+    }
+    commit_tx(tx_id)?
+    committed = true
+    allowed
 }
 
 /// Upsert a worker heartbeat record.
@@ -876,14 +1012,52 @@ pub fn worker_grants_json(worker_id: str) -> str needs { sql.Db } fails { sql.Er
     opt ?? ""
 }
 
-priv fn list_contains(xs: Vec<str>, target: str) -> bool {
-    for x in xs {
-        if x == target { return true }
+priv fn select_next_claimable_task(
+    worker_id: str,
+    task_names: Vec<str>,
+    worker_groups: Vec<str>,
+    now_ms: i64,
+) -> Option<TaskRow> needs { sql.Db } fails { sql.Error } {
+    let pending = "pending"
+    let has_tasks = !task_names.is_empty()
+    let has_groups = !worker_groups.is_empty()
+    if has_tasks && has_groups {
+        sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = $pending AND visible_at_ms <= $now_ms AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = task_queue.run_id AND r.paused != 0) AND (sticky_worker_id = '' OR sticky_worker_id = $worker_id) AND task_name IN ${sql.list(task_names.view_of())} AND (worker_group = '' OR worker_group IN ${sql.list(worker_groups.view_of())}) ORDER BY priority DESC, id ASC LIMIT 1".query_opt<TaskRow>()?
+    } else if has_tasks {
+        sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = $pending AND visible_at_ms <= $now_ms AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = task_queue.run_id AND r.paused != 0) AND (sticky_worker_id = '' OR sticky_worker_id = $worker_id) AND task_name IN ${sql.list(task_names.view_of())} AND worker_group = '' ORDER BY priority DESC, id ASC LIMIT 1".query_opt<TaskRow>()?
+    } else if has_groups {
+        sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = $pending AND visible_at_ms <= $now_ms AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = task_queue.run_id AND r.paused != 0) AND (sticky_worker_id = '' OR sticky_worker_id = $worker_id) AND (worker_group = '' OR worker_group IN ${sql.list(worker_groups.view_of())}) ORDER BY priority DESC, id ASC LIMIT 1".query_opt<TaskRow>()?
+    } else {
+        sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = $pending AND visible_at_ms <= $now_ms AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = task_queue.run_id AND r.paused != 0) AND (sticky_worker_id = '' OR sticky_worker_id = $worker_id) AND worker_group = '' ORDER BY priority DESC, id ASC LIMIT 1".query_opt<TaskRow>()?
     }
-    false
+}
+
+priv fn claim_next_task_in_tx(
+    worker_id: str,
+    task_names: Vec<str>,
+    worker_groups: Vec<str>,
+    lease_ms: i64,
+    now_ms: i64,
+) -> Option<TaskRow> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = select_next_claimable_task(worker_id, task_names, worker_groups, now_ms)? else {
+        return .None
+    }
+    let expires = now_ms + lease_ms
+    let next_epoch = row.claim_epoch + 1
+    let new_nonce = rotate_dispatch_nonce(row.dispatch_nonce.clone(), next_epoch, row.id)
+    let new_payload = update_task_payload_fence(row.payload_json.clone(), new_nonce.clone(), next_epoch)
+    let updated = sql"UPDATE task_queue SET status = ${"claimed"}, claimed_by = $worker_id, claimed_at_ms = $now_ms, lease_expires_ms = $expires, claim_epoch = $next_epoch, dispatch_nonce = $new_nonce, payload_json = $new_payload WHERE id = ${row.id} AND status = ${"pending"}".exec()?
+    if updated == 0 {
+        return .None
+    }
+    if !row.run_id.is_empty() && !row.step_id.is_empty() {
+        let _ = sql"UPDATE step_states SET dispatch_nonce = $new_nonce, claim_epoch = $next_epoch WHERE run_id = ${row.run_id} AND step_id = ${row.step_id}".exec()?
+    }
+    sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE id = ${row.id}".query_opt<TaskRow>()?
 }
 
 /// Claim the highest-priority ready task matching the worker's task names and groups.
+/// Filtering runs directly in SQL (eliminating head-of-line starvation) and excludes paused runs.
 pub fn claim_next_task(
     worker_id: str,
     task_names: Vec<str>,
@@ -891,24 +1065,17 @@ pub fn claim_next_task(
     lease_ms: i64,
     now_ms: i64,
 ) -> Option<TaskRow> needs { sql.Db } fails { sql.Error } {
-    let candidates = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = ${"pending"} AND visible_at_ms <= $now_ms ORDER BY priority DESC, id ASC LIMIT 64".query_as<TaskRow>()?
-    for row in candidates {
-        let task_ok = task_names.is_empty() || list_contains(task_names, row.task_name)
-        let group_ok = row.worker_group.is_empty() || list_contains(worker_groups, row.worker_group)
-        let sticky_ok = row.sticky_worker_id.is_empty() || row.sticky_worker_id == worker_id
-        if task_ok && group_ok && sticky_ok {
-            let expires = now_ms + lease_ms
-            let next_epoch = row.claim_epoch + 1
-            let new_nonce = rotate_dispatch_nonce(row.dispatch_nonce.clone(), next_epoch, row.id)
-            let new_payload = update_task_payload_fence(row.payload_json.clone(), new_nonce.clone(), next_epoch)
-            let updated = sql"UPDATE task_queue SET status = ${"claimed"}, claimed_by = $worker_id, claimed_at_ms = $now_ms, lease_expires_ms = $expires, claim_epoch = $next_epoch, dispatch_nonce = $new_nonce, payload_json = $new_payload WHERE id = ${row.id} AND status = ${"pending"}".exec()?
-            if updated > 0 {
-                let _ = sql"UPDATE step_states SET dispatch_nonce = $new_nonce, claim_epoch = $next_epoch WHERE run_id = ${row.run_id} AND step_id = ${row.step_id}".exec()?
-                return sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE id = ${row.id}".query_opt<TaskRow>()?
-            }
-        }
+    let tx_id = begin_immediate()?
+    let committed = false
+    defer {
+        if !committed { rollback_tx_quiet(tx_id) }
     }
-    .None
+    let claimed = provide { sql.InTx(tx_id) } {
+        claim_next_task_in_tx(worker_id, task_names, worker_groups, lease_ms, now_ms)?
+    }
+    commit_tx(tx_id)?
+    committed = true
+    claimed
 }
 
 /// Extend a claimed task's lease.
@@ -936,24 +1103,39 @@ pub fn append_task_log(
     let _ = sql"INSERT INTO task_logs (run_id, step_id, attempt, stream, line, created_at_ms) VALUES ($run_id, $step_id, $attempt, $stream, $safe_line, $now_ms)".exec()?
 }
 
+/// Single-source-of-truth list of all SQLite tables managed by `dag.blood`.
+pub fn all_table_names() -> Vec<str> {
+    [
+        "workflow_defs", "workflow_def_revisions", "runs", "step_states", "events",
+        "task_queue", "timers", "signals", "agent_inputs", "triggers",
+        "trigger_history", "http_responses", "http_idempotency", "dlq",
+        "task_logs", "workers", "leases", "audit_log", "worker_tokens",
+        "subject_events", "rate_limit_hits", "app_settings",
+        "authority_cards", "authority_revocations",
+        "secrets", "secret_revisions",
+        "tools", "tools_revisions",
+        "policy_approvals", "policy_replay_decisions", "usage_ledger",
+        "step_effects", "stream_idempotency",
+        "blobs", "run_snapshots", "snapshot_blob_refs",
+        "workspace_files", "sg_runs", "sg_checkpoints", "step_futures",
+    ]
+}
+
+priv fn is_known_table(table: str) -> bool {
+    for t in all_table_names() {
+        if t == table {
+            return true
+        }
+    }
+    false
+}
+
 /// Read a table row count for diagnostics/storage console.
 pub fn count_table(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    let safe = match table {
-        "workflow_defs" | "workflow_def_revisions" | "runs" | "step_states" | "events"
-        | "task_queue" | "timers" | "signals" | "agent_inputs" | "triggers"
-        | "trigger_history" | "http_responses" | "http_idempotency" | "dlq"
-        | "task_logs" | "workers" | "leases" | "audit_log" | "worker_tokens"
-        | "subject_events" | "rate_limit_hits" | "app_settings"
-        | "authority_cards" | "authority_revocations"
-        | "secrets" | "secret_revisions"
-        | "tools" | "tools_revisions"
-        | "policy_approvals" | "policy_replay_decisions" | "usage_ledger"
-        | "step_effects" | "stream_idempotency"
-        | "blobs" | "run_snapshots" | "snapshot_blob_refs"
-        | "workspace_files" | "sg_runs" | "sg_checkpoints" | "step_futures" => table
-        _ => return 0
+    if !is_known_table(table) {
+        return 0
     }
-    sql"SELECT count(*) FROM ${sql.unsafe_raw(safe)}".scalar<i64>()?
+    sql"SELECT count(*) FROM ${sql.unsafe_raw(table)}".scalar<i64>()?
 }
 
 /// Check whether a run has persistent operator pause enabled (`runs.paused = 1`).
@@ -972,4 +1154,64 @@ pub fn run_paused_at_ms(run_id: str) -> i64 needs { sql.Db } fails { sql.Error }
     }
     let opt = sql"SELECT paused_at_ms FROM runs WHERE id = $run_id".scalar_opt<i64>()?
     opt ?? 0
+}
+
+/// List all provisioned worker tokens ordered newest-first.
+pub fn list_worker_tokens() -> Vec<WorkerTokenRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT token_hash, name, scopes_json, created_at_ms, revoked_at_ms FROM worker_tokens ORDER BY created_at_ms DESC".query_as<WorkerTokenRow>()?
+}
+
+/// Provision a new worker bearer token, storing only its hash. Returns `(raw_token, token_hash)`.
+pub fn create_worker_token(
+    name: str,
+    scopes_json: str,
+    now_ms: i64,
+) -> (str, str) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let raw_tok = gen_secret_token()
+    let hash = hash_token(raw_tok)
+    let _ = sql"INSERT INTO worker_tokens (token_hash, name, scopes_json, created_at_ms, revoked_at_ms) VALUES ($hash, $name, $scopes_json, $now_ms, 0)".exec()?
+    (raw_tok, hash)
+}
+
+/// Revoke a worker token by its stored hash. Returns `true` when an existing row was updated.
+pub fn revoke_worker_token(
+    token_hash: str,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"UPDATE worker_tokens SET revoked_at_ms = $now_ms WHERE token_hash = $token_hash".exec()?
+    n > 0
+}
+
+/// True when at least one non-revoked worker token exists in the database.
+pub fn has_active_worker_tokens() -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM worker_tokens WHERE revoked_at_ms = 0".scalar<i64>()?
+    n > 0
+}
+
+/// Verify an HTTP `Authorization: Bearer <token>` header against active `worker_tokens`.
+pub fn verify_worker_bearer_token(
+    auth_header: Option<str>,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(raw_hdr) = auth_header else {
+        return false
+    }
+    let hdr = raw_hdr.trim()
+    if !hdr.starts_with("Bearer ") && !hdr.starts_with("bearer ") {
+        return false
+    }
+    let tok = hdr[7..hdr.len()].trim()
+    if tok.is_empty() {
+        return false
+    }
+    let candidate = hash_token(tok)
+    let cand_bytes = std.bytes.of_str(candidate)
+    let rows = sql"SELECT token_hash, name, scopes_json, created_at_ms, revoked_at_ms FROM worker_tokens WHERE revoked_at_ms = 0".query_as<WorkerTokenRow>()?
+    let matched = false
+    for row in rows {
+        let h_bytes = std.bytes.of_str(row.token_hash)
+        if std.crypto.ct_eq(cand_bytes.view_of(), h_bytes.view_of()) {
+            matched = true
+        }
+    }
+    matched
 }

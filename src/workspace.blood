@@ -3,7 +3,6 @@ namespace dagblood.workspace
 pub const DEFAULT_WORKSPACE_QUOTA_BYTES: i64 = 67_108_864
 pub const DEFAULT_ARTIFACT_WAIT_MS: i64 = 5_000
 priv const MAX_WORKSPACE_FILE_BYTES: u64 = 67_108_864
-priv const ARTIFACT_POLL_INTERVAL_MS: i64 = 20
 
 /// Metadata row for a committed file tracked in a run's workspace.
 @derive(sql.Row)
@@ -581,7 +580,80 @@ priv fn build_workspace_state_json(files: Vec<WorkspaceFileRow>) -> str {
     "{\"workspace_files\":${dagblood.json.raw_array_json(items)}}"
 }
 
+/// Look up committed workspace file metadata (SQLite-only, zero disk I/O) after path validation.
+pub fn lookup_workspace_file_meta(
+    run_id: str,
+    rel_path: str,
+) -> Result<Option<WorkspaceFileRow>, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    if ensure_run_exists(run_id)? is .Err(e) {
+        return .Err(e)
+    }
+    let norm = match normalize_rel_path(rel_path) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    .Ok(select_committed_file_row(run_id, norm)?)
+}
+
+priv enum PreparedSnapshotPart {
+    Reused((str, dagblood.snapshots.BlobMeta)),
+    Hashed(dagblood.snapshots.BlobPart),
+}
+
+priv fn prepare_snapshot_part(
+    data_dir: str,
+    ws_root: str,
+    row: WorkspaceFileRow,
+) -> Result<PreparedSnapshotPart, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    // Fast zero-copy path: committed row already points to a valid content-addressed blob.
+    if !row.blob_hash.is_empty() && dagblood.snapshots.is_valid_blake3_hex(row.blob_hash) {
+        let meta_opt = sql"SELECT hash, size_bytes, content_type, rel_path, created_at_ms FROM blobs WHERE hash = ${row.blob_hash}".query_opt<dagblood.snapshots.BlobMeta>()?
+        if meta_opt is .Some(meta) {
+            return .Ok(.Reused((row.rel_path.clone(), meta)))
+        }
+    }
+    let (_norm, full_path) = match check_path_and_symlinks(ws_root, row.rel_path) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let bytes = match read_disk_file_nofollow(full_path, row.rel_path) {
+        .Ok(v) => v
+        .Err(_) => {
+            if !row.blob_hash.is_empty() {
+                match dagblood.snapshots.get_blob(data_dir, row.blob_hash)? {
+                    .Ok(b) => b
+                    .Err(e) => return .Err(e)
+                }
+            } else {
+                std.bytes.of_str(row.seed_content).view_of().to_vec()
+            }
+        }
+    }
+    .Ok(.Hashed(dagblood.snapshots.BlobPart {
+        name: row.rel_path.clone(),
+        content_type: "application/octet-stream",
+        data: move bytes,
+    }))
+}
+
+priv fn update_hashed_workspace_blobs(
+    run_id: str,
+    snap_id: i64,
+    hashed_names: Set<str>,
+) needs { sql.Db } fails { sql.Error } {
+    if hashed_names.is_empty() {
+        return
+    }
+    let refs = sql"SELECT snapshot_id, part_name, blob_hash FROM snapshot_blob_refs WHERE snapshot_id = $snap_id".query_as<dagblood.snapshots.SnapshotBlobRefRow>()?
+    for r in refs {
+        if hashed_names.contains(r.part_name) {
+            let _ = sql"UPDATE workspace_files SET blob_hash = ${r.blob_hash} WHERE run_id = $run_id AND rel_path = ${r.part_name}".exec()?
+        }
+    }
+}
+
 /// Snapshot all committed workspace files into a multipart checkpoint via `dagblood.snapshots`.
+/// Reuses existing valid `blobs` entries zero-copy without re-reading or re-hashing files on disk.
 pub fn snapshot_run_workspace(
     data_dir: str,
     run_id: str,
@@ -594,42 +666,68 @@ pub fn snapshot_run_workspace(
     }
     let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
     let rows = sql"SELECT run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms FROM workspace_files WHERE run_id = $run_id AND committed = 1 ORDER BY rel_path ASC".query_as<WorkspaceFileRow>()?
-    let parts: Vec<dagblood.snapshots.BlobPart> = []
+    let existing_refs: Vec<(str, dagblood.snapshots.BlobMeta)> = []
+    let new_parts: Vec<dagblood.snapshots.BlobPart> = []
+    let hashed_names = Set.new<str>()
     for row in rows {
-        let (_norm, full_path) = match check_path_and_symlinks(ws_root, row.rel_path) {
-            .Ok(pair) => pair
+        match prepare_snapshot_part(data_dir, ws_root, row)? {
+            .Ok(.Reused(pair)) => existing_refs.push(pair)
+            .Ok(.Hashed(part)) => {
+                hashed_names.insert(part.name.clone())
+                new_parts.push(move part)
+            }
             .Err(e) => return .Err(e)
         }
-        let disk_res = read_disk_file_nofollow(full_path, row.rel_path)
-        let bytes = match disk_res {
-            .Ok(v) => v
-            .Err(_) => {
-                if !row.blob_hash.is_empty() {
-                    match dagblood.snapshots.get_blob(data_dir, row.blob_hash)? {
-                        .Ok(b) => b
-                        .Err(e) => return .Err(e)
-                    }
-                } else {
-                    std.bytes.of_str(row.seed_content).view_of().to_vec()
-                }
-            }
-        }
-        parts.push(dagblood.snapshots.BlobPart {
-            name: row.rel_path.clone(),
-            content_type: "application/octet-stream",
-            data: move bytes,
-        })
     }
     let state_json = build_workspace_state_json(rows)
-    let snap = match dagblood.snapshots.save_multipart_checkpoint(data_dir, run_id, step_id, "workspace", state_json, parts, ts)? {
+    let snap = match dagblood.snapshots.save_snapshot_with_refs(data_dir, run_id, step_id, "workspace", state_json, existing_refs, new_parts, ts)? {
         .Ok(s) => s
         .Err(e) => return .Err(e)
     }
-    let refs = sql"SELECT snapshot_id, part_name, blob_hash FROM snapshot_blob_refs WHERE snapshot_id = ${snap.id}".query_as<dagblood.snapshots.SnapshotBlobRefRow>()?
-    for r in refs {
-        let _ = sql"UPDATE workspace_files SET blob_hash = ${r.blob_hash} WHERE run_id = $run_id AND rel_path = ${r.part_name}".exec()?
-    }
+    update_hashed_workspace_blobs(run_id, snap.id, hashed_names)?
     .Ok(snap)
+}
+
+/// Zero-copy share all committed `workspace_files` rows (`blob_hash` references) from
+/// `source_run_id` into `dest_run_id` without re-hashing or duplicating blobs.
+pub fn fork_workspace_files_db(
+    source_run_id: str,
+    dest_run_id: str,
+    now_ms: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT OR REPLACE INTO workspace_files (run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms) SELECT $dest_run_id, rel_path, size_bytes, blob_hash, producing_step_id, 1, seed_content, $now_ms FROM workspace_files WHERE run_id = $source_run_id AND committed = 1".exec()?
+}
+
+/// Materialize committed `workspace_files` rows onto disk under `<data_dir>/workspaces/<dest_run_id>`
+/// by reading shared content-addressed blobs (or `seed_content` when unhashed).
+pub fn materialize_forked_workspace(
+    data_dir: str,
+    dest_run_id: str,
+) -> Result<i64, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let rows = sql"SELECT run_id, rel_path, size_bytes, blob_hash, producing_step_id, committed, seed_content, updated_at_ms FROM workspace_files WHERE run_id = $dest_run_id AND committed = 1 ORDER BY rel_path ASC".query_as<WorkspaceFileRow>()?
+    if rows.is_empty() {
+        return .Ok(0)
+    }
+    let ws_root = match ensure_ws_dir_ready(data_dir, dest_run_id)? {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let written: i64 = 0
+    for row in rows {
+        let bytes = if !row.blob_hash.is_empty() && dagblood.snapshots.is_valid_blake3_hex(row.blob_hash) {
+            match dagblood.snapshots.get_blob(data_dir, row.blob_hash)? {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            std.bytes.of_str(row.seed_content).view_of().to_vec()
+        }
+        if write_under_ws_root(ws_root, row.rel_path, bytes.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+        written += 1
+    }
+    .Ok(written)
 }
 
 priv fn parse_producer_map(state_json: str) -> Map<str, str> {
@@ -647,6 +745,21 @@ priv fn parse_producer_map(state_json: str) -> Map<str, str> {
         }
     }
     move out
+}
+
+/// Restore the latest `"workspace"` snapshot with `revision <= max_revision` if one exists.
+/// Returns `.Ok(0)` cleanly when no matching workspace snapshot exists.
+pub fn restore_latest_workspace_at_or_before(
+    data_dir: str,
+    run_id: str,
+    max_revision: i64,
+    now_ms: i64 = 0,
+) -> Result<i64, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let rev_opt = sql"SELECT revision FROM run_snapshots WHERE run_id = $run_id AND kind = ${"workspace"} AND revision <= $max_revision ORDER BY revision DESC LIMIT 1".scalar_opt<i64>()?
+    let .Some(rev) = rev_opt else {
+        return .Ok(0)
+    }
+    restore_run_workspace(data_dir, run_id, rev, now_ms)?
 }
 
 /// Restore workspace files onto `<data_dir>/workspaces/<run_id>` from a `"workspace"` snapshot
@@ -733,7 +846,7 @@ pub fn serve_run_artifact(
     }
     let wait_ms = effective_artifact_wait_ms(wait_ms_override)?
     let timer = std.time.Timer.start()
-    loop () {
+    loop (backoff_ms = dagblood.wakeup.BACKOFF_MIN_MS) {
         let row_opt = select_committed_file_row(run_id, norm)?
         let prod_step = if !step_id_param.trim().is_empty() {
             step_id_param.trim().clone()
@@ -759,11 +872,8 @@ pub fn serve_run_artifact(
                     return .Err(dagblood.errors.EngineError.gateway_timeout("artifact_wait_timeout", "timed out after ${wait_ms}ms waiting for step '$prod_step'"))
                 }
                 let rem = wait_ms - elapsed
-                let step = if rem < ARTIFACT_POLL_INTERVAL_MS { rem } else { ARTIFACT_POLL_INTERVAL_MS }
-                if step > 0 {
-                    std.time.sleep(std.time.millis(step))
-                }
-                continue()
+                let next_bo = dagblood.wakeup.sleep_backoff_ms(backoff_ms, rem)
+                continue(next_bo)
             }
         }
     }

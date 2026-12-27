@@ -336,7 +336,6 @@ CREATE INDEX IF NOT EXISTS idx_sg_checkpoints_run_rev ON sg_checkpoints (run_id,
         "CREATE TABLE step_effects (run_id TEXT NOT NULL, step_id TEXT NOT NULL, iteration INTEGER NOT NULL, seq INTEGER NOT NULL, effect_key TEXT NOT NULL, surface TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT NOT NULL DEFAULT '{}', error_kind TEXT NOT NULL DEFAULT '', error_message TEXT NOT NULL DEFAULT '', retry_count INTEGER NOT NULL DEFAULT 0, claim_epoch INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, step_id, iteration, seq, effect_key)); CREATE INDEX IF NOT EXISTS idx_step_effects_lookup ON step_effects (run_id, step_id, iteration, effect_key);",
     )?
     let _ = ensure_column("runs", "retained_min_seq", "INTEGER NOT NULL DEFAULT 0")?
-    let _ = ensure_column("runs", "parent_run_id", "TEXT NOT NULL DEFAULT ''")?
     let _ = ensure_column("runs", "parent_seq", "INTEGER NOT NULL DEFAULT 0")?
     let _ = ensure_table(
         "stream_idempotency",
@@ -377,6 +376,35 @@ CREATE INDEX IF NOT EXISTS idx_sg_checkpoints_run_rev ON sg_checkpoints (run_id,
         "step_futures",
         "CREATE TABLE step_futures (run_id TEXT NOT NULL, step_id TEXT NOT NULL, future_name TEXT NOT NULL, future_kind TEXT NOT NULL, wait_mode TEXT NOT NULL, child_run_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, step_id, future_name)); CREATE INDEX IF NOT EXISTS idx_step_futures_child ON step_futures (child_run_id);",
     )?
+    // Idempotent hot-path indexes created after all guarded tables and columns exist.
+    sql.exec_script("
+CREATE INDEX IF NOT EXISTS idx_events_type ON events (event_type);
+CREATE INDEX IF NOT EXISTS idx_events_created ON events (created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_tq_run_step_status ON task_queue (run_id, step_id, status);
+CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs (parent_run_id);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON runs (status);
+CREATE INDEX IF NOT EXISTS idx_triggers_kind_en ON triggers (kind, enabled);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log (action);
+CREATE INDEX IF NOT EXISTS idx_futures_run_step_status ON step_futures (run_id, step_id, status);
+")?
+    if column_exists("task_queue", "lease_expires_ms")? {
+        let _ = sql.exec_script("CREATE INDEX IF NOT EXISTS idx_tq_status_lease ON task_queue (status, lease_expires_ms);")?
+    }
+    if column_exists("step_states", "task_name")? {
+        let _ = sql.exec_script("CREATE INDEX IF NOT EXISTS idx_step_states_task_status ON step_states (task_name, status);")?
+    }
+    configure_connection_pragmas(false)
+}
+
+/// Apply best-effort SQLite connection pragmas for concurrency and temp performance.
+/// Unsupported pragmas (or calls inside an open transaction) are ignored gracefully.
+pub fn configure_connection_pragmas(is_memory: bool) needs { sql.Db } {
+    let _ = try sql.exec_script("PRAGMA busy_timeout = 5000;")
+    let _ = try sql.exec_script("PRAGMA temp_store = MEMORY;")
+    if !is_memory {
+        let _ = try sql.exec_script("PRAGMA journal_mode = WAL;")
+        let _ = try sql.exec_script("PRAGMA synchronous = NORMAL;")
+    }
 }
 
 /// Check whether a table exists through `sqlite_master`.
