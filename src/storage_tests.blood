@@ -97,7 +97,7 @@ priv fn storage_lint_cfg() -> datastar.lint.LintConfig {
 priv fn verify_config_parsers() {
     assert dagblood.snapshots.default_data_dir("/var/lib/dagblood/dagblood.db") == "/var/lib/dagblood/dagblood-data"
     assert dagblood.snapshots.default_data_dir("dagblood.db") == "./dagblood-data"
-    assert dagblood.snapshots.default_data_dir(":memory:") == "./dagblood-data"
+    assert dagblood.snapshots.default_data_dir(":memory:") == "/tmp/dagblood-mem-data"
     assert dagblood.snapshots.default_data_dir("/dagblood.db") == "/dagblood-data"
 
     assert dagblood.snapshots.parse_keep_events("") == .Ok(500)

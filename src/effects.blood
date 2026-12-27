@@ -244,6 +244,19 @@ pub fn step_max_retries(run_id: str, step_id: str) -> i64 needs { sql.Db } fails
     DEFAULT_MAX_RETRIES
 }
 
+priv fn extract_model_usage(result_json: str) -> (i64, f64) {
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(result_json)
+    let .Some(root) = parsed_opt else { return (0, 0.0) }
+    let usage = root.get("usage") ?? .Null
+    let tok_u = usage.i64_or("total_tokens", usage.i64_or("tokens", 0))
+    let tok = if tok_u > 0 { tok_u } else { root.i64_or("tokens", 0) }
+    let cost_u = usage.get_f64("cost") ?? 0.0
+    let cost = if cost_u > 0.0 { cost_u } else { root.get_f64("cost") ?? 0.0 }
+    let safe_tok: i64 = if tok > 0 { tok } else { 0 }
+    let safe_cost: f64 = if cost > 0.0 { cost } else { 0.0 }
+    (safe_tok, safe_cost)
+}
+
 priv fn insert_new_effect(
     req: RecordEffectRequest,
     max_retries: i64,
@@ -274,7 +287,8 @@ priv fn insert_new_effect(
         emit_effect_event("effect.recorded", row, 0, "recorded", now_ms)?
         if row.surface == "model" {
             let wf_name = sql"SELECT workflow_name FROM runs WHERE id = ${req.run_id}".scalar_opt<str>()? ?? ""
-            dagblood.metering.record_usage(req.run_id, wf_name, req.step_id, req.iteration, 0, 0.0, row.result_json.len().to_i64(), 1, "effect:model", now_ms)?
+            let (tok, cost) = extract_model_usage(row.result_json)
+            dagblood.metering.record_usage(req.run_id, wf_name, req.step_id, req.iteration, tok, cost, row.result_json.len().to_i64(), 1, "effect:model", now_ms)?
         }
         return RecordEffectResult { row, replayed: false, retryable: false, max_retries }
     }
@@ -345,7 +359,8 @@ priv fn update_existing_transient(
         emit_effect_event("effect.recorded", updated, existing.retry_count, "recovered", now_ms)?
         if updated.surface == "model" {
             let wf_name = sql"SELECT workflow_name FROM runs WHERE id = ${existing.run_id}".scalar_opt<str>()? ?? ""
-            dagblood.metering.record_usage(existing.run_id, wf_name, existing.step_id, existing.iteration, 0, 0.0, updated.result_json.len().to_i64(), 1, "effect:model", now_ms)?
+            let (tok, cost) = extract_model_usage(updated.result_json)
+            dagblood.metering.record_usage(existing.run_id, wf_name, existing.step_id, existing.iteration, tok, cost, updated.result_json.len().to_i64(), 1, "effect:model", now_ms)?
         }
         return RecordEffectResult { row: updated, replayed: false, retryable: false, max_retries }
     }
@@ -369,11 +384,11 @@ priv fn update_existing_transient(
     RecordEffectResult { row: updated, replayed: false, retryable, max_retries }
 }
 
-priv fn eval_if_model_recorded(
+priv fn eval_if_recorded(
     move res: RecordEffectResult,
     now_ms: i64,
 ) -> Result<RecordEffectResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
-    if res.row.surface == "model" && !res.replayed && res.row.status == "recorded" {
+    if !res.replayed && res.row.status == "recorded" && !res.row.run_id.is_empty() && res.row.surface == "model" {
         if dagblood.metering.evaluate_run_budgets_and_quotas(res.row.run_id, res.row.step_id, res.row.iteration, now_ms)? is .Err(e) {
             return .Err(e)
         }
@@ -381,7 +396,7 @@ priv fn eval_if_model_recorded(
     .Ok(move res)
 }
 
-/// First-write-wins record-or-replay in `step_effects`.
+/// First-write-wins record-or-replay in `step_effects` inside an immediate SQLite transaction.
 /// - Existing `recorded` row: replay unchanged with `"effect.replayed"` event and zero duplicate row.
 /// - Existing `permanent_error` row: stop immediately with `retryable: false`.
 /// - Existing `transient_error` row: allow retry only while `retry_count < max_retries` in the same iteration.
@@ -393,23 +408,29 @@ pub fn record_or_replay(
         return .Err(e)
     }
     let max_retries = effective_max_retries(req.max_retries)
-    match find_effect(req.run_id, req.step_id, req.iteration, req.effect_key, req.explicit_seq)? {
-        .None => {
-            let r = insert_new_effect(req, max_retries, now_ms)?
-            eval_if_model_recorded(move r, now_ms)?
-        }
-        .Some(existing) => {
-            if existing.status == "recorded" {
-                emit_replayed(existing.clone(), now_ms)?
-                .Ok(RecordEffectResult { row: existing, replayed: true, retryable: false, max_retries })
-            } else if existing.status == "permanent_error" {
-                .Ok(RecordEffectResult { row: existing, replayed: true, retryable: false, max_retries })
-            } else {
-                let r = update_existing_transient(existing, req, max_retries, now_ms)?
-                eval_if_model_recorded(move r, now_ms)?
+    let tx_id = dagblood.store.begin_immediate()?
+    let committed = false
+    defer {
+        if !committed { dagblood.store.rollback_tx_quiet(tx_id) }
+    }
+    let inner_res: RecordEffectResult = provide { sql.InTx(tx_id) } {
+        match find_effect(req.run_id, req.step_id, req.iteration, req.effect_key, req.explicit_seq)? {
+            .None => insert_new_effect(req, max_retries, now_ms)?
+            .Some(existing) => {
+                if existing.status == "recorded" {
+                    emit_replayed(existing.clone(), now_ms)?
+                    RecordEffectResult { row: existing, replayed: true, retryable: false, max_retries }
+                } else if existing.status == "permanent_error" {
+                    RecordEffectResult { row: existing, replayed: true, retryable: false, max_retries }
+                } else {
+                    update_existing_transient(existing, req, max_retries, now_ms)?
+                }
             }
         }
     }
+    dagblood.store.commit_tx(tx_id)?
+    committed = true
+    eval_if_recorded(move inner_res, now_ms)?
 }
 
 /// Serialize a `StepEffectRow` as redacted JSON.

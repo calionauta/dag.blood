@@ -1,0 +1,462 @@
+namespace dagblood.tests
+
+layer Wave2bLoopbackCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+        }
+    }
+}
+
+priv fn w2b_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn w2b_poll_task(worker_id: str, task_name: str) -> (i64, i64, str, str, str) needs { http.App } fails { dagblood.json.JsonError } {
+    let poll = http.call(
+        .Post,
+        "/v1/tasks/poll",
+        "",
+        "{\"worker_id\":\"$worker_id\",\"protocol_version\":\"v2\",\"tasks\":[\"$task_name\"],\"groups\":[]}",
+    )
+    assert poll.status == 200
+    let j = dagblood.json.parse(w2b_body_str(poll))?
+    let t = j.get("task") ?? .Null
+    (
+        j.i64_or("queue_id", 0),
+        j.i64_or("claim_epoch", t.i64_or("claim_epoch", 0)),
+        j.str_or("dispatch_nonce", t.str_or("dispatch_nonce", "")),
+        t.str_or("run_id", ""),
+        t.str_or("step_id", ""),
+    )
+}
+
+test "wave2b_time_travel_fork_and_ab_branching" {
+    let data_dir = "/tmp/dagblood-wave2b-fork-test"
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        Wave2bLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        dagblood.store.app_setting_put("dagblood_data_dir", data_dir)?
+
+        let v1_json = "{\"name\":\"abwf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"a\",\"task\":\"ab.a\"},{\"id\":\"b\",\"task\":\"ab.b\",\"depends_on\":[\"a\"]}]}"
+        let v2_json = "{\"name\":\"abwf\",\"version\":\"2.0\",\"steps\":[{\"id\":\"a\",\"task\":\"ab.a\"},{\"id\":\"b\",\"task\":\"ab.b\",\"depends_on\":[\"a\"]},{\"id\":\"c\",\"task\":\"ab.c\",\"depends_on\":[\"b\"]}]}"
+        let other_json = "{\"name\":\"otherwf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"a\",\"task\":\"ab.a\"}]}"
+
+        let r_v1 = http.call(.Post, "/workflows", "", v1_json)
+        assert r_v1.status == 201
+        let r_v2 = http.call(.Post, "/workflows", "", v2_json)
+        assert r_v2.status == 201
+        let v2_hash = dagblood.json.parse(w2b_body_str(r_v2))?.str_or("def_hash", "")
+        let r_other = http.call(.Post, "/workflows", "", other_json)
+        assert r_other.status == 201
+        let other_hash = dagblood.json.parse(w2b_body_str(r_other))?.str_or("def_hash", "")
+
+        // Re-pin abwf to v1 for parent run.
+        assert http.call(.Post, "/workflows", "", v1_json).status == 201
+        let run_r = http.call(.Post, "/runs", "", "{\"workflow\":\"abwf\",\"input\":{\"variant\":\"control\"}}")
+        assert run_r.status == 201
+        let parent_id = dagblood.json.parse(w2b_body_str(run_r))?.str_or("id", "")
+
+        // Complete step a and record an effect + committed workspace file before rev 1.
+        let (qa, ea, na, _ra, _sa) = w2b_poll_task("w1", "ab.a")?
+        let eff_a = dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: parent_id.clone(),
+            step_id: "a",
+            iteration: 0,
+            effect_key: "model:draft",
+            surface: "worker",
+            claim_epoch: ea,
+            result_json: "{\"draft\":\"hello-v1\"}",
+        }, dagblood.store.now_ms())?
+        assert eff_a is .Ok(_)
+        assert http.call(.Post, "/v1/tasks/${parent_id}.a/resolve", "", "{\"queue_id\":$qa,\"claim_epoch\":$ea,\"dispatch_nonce\":\"$na\",\"action\":\"complete\",\"output\":{\"a\":1}}").status == 200
+
+        // Write & snapshot workspace file backed by a content-addressed blob.
+        let ws_write = dagblood.workspace.write_workspace_file(data_dir, parent_id, "notes/plan.txt", std.bytes.of_str("plan-bytes-v1"), "a", -1, dagblood.store.now_ms())?
+        assert ws_write is .Ok(_)
+        let snap_res = dagblood.workspace.snapshot_run_workspace(data_dir, parent_id, "a", dagblood.store.now_ms())?
+        assert snap_res is .Ok(_)
+        let blobs_before = dagblood.store.count_table("blobs")?
+        let src_hash = sql"SELECT blob_hash FROM workspace_files WHERE run_id = $parent_id AND rel_path = ${"notes/plan.txt"}".scalar<str>()?
+        assert !src_hash.is_empty()
+
+        // Complete parent step b so parent is completed.
+        let (qb, eb, nb, _rb, _sb) = w2b_poll_task("w1", "ab.b")?
+        assert http.call(.Post, "/v1/tasks/${parent_id}.b/resolve", "", "{\"queue_id\":$qb,\"claim_epoch\":$eb,\"dispatch_nonce\":\"$nb\",\"action\":\"complete\",\"output\":{\"b\":\"control\"}}").status == 200
+        assert sql"SELECT status FROM runs WHERE id = $parent_id".scalar<str>()? == "completed"
+
+        // Cross-workflow fork and missing revision fail fast.
+        let bad_wf = dagblood.governance.fork_run(parent_id, 1, .None, .Some(other_hash), "op", dagblood.store.now_ms())?
+        assert bad_wf is .Err(e) && e.status == 409 && e.code == "migration_workflow_mismatch"
+        let bad_rev = dagblood.governance.fork_run(parent_id, 999, .None, .None, "op", dagblood.store.now_ms())?
+        assert bad_rev is .Err(e) && e.status == 404
+
+        // Fork at revision 1 with overridden input and A/B target_def_hash (v2 adding step c).
+        let fork_res = dagblood.governance.fork_run_with_workspace(
+            data_dir,
+            parent_id,
+            1,
+            .Some("{\"variant\":\"treatment\"}"),
+            .Some(v2_hash.clone()),
+            "operator",
+            dagblood.store.now_ms(),
+        )?
+        let .Ok(forked) = fork_res else {
+            assert false
+            return
+        }
+        let child_id = forked.run_id.clone()
+        assert child_id != parent_id
+        assert forked.parent_run_id == parent_id
+        assert forked.parent_revision == 1
+        assert forked.copied_effects == 1
+        assert forked.shared_workspace_files == 1
+        assert forked.materialized_files == 1
+        assert forked.def_hash == v2_hash
+
+        // Zero-copy blob sharing: blobs count unchanged, identical blob_hash, materialized on disk.
+        assert dagblood.store.count_table("blobs")? == blobs_before
+        let child_hash = sql"SELECT blob_hash FROM workspace_files WHERE run_id = $child_id AND rel_path = ${"notes/plan.txt"}".scalar<str>()?
+        assert child_hash == src_hash
+        let mat_bytes = std.sys.Fs.read_text("${data_dir}/workspaces/${child_id}/notes/plan.txt")?
+        assert mat_bytes == "plan-bytes-v1"
+
+        // Stream lineage & sg_runs fork lineage.
+        assert sql"SELECT parent_run_id FROM runs WHERE id = $child_id".scalar<str>()? == parent_id
+        assert sql"SELECT parent_seq FROM runs WHERE id = $child_id".scalar<i64>()? == forked.parent_seq
+        assert sql"SELECT parent_run_id FROM sg_runs WHERE id = $child_id".scalar<str>()? == parent_id
+        assert sql"SELECT parent_revision FROM sg_runs WHERE id = $child_id".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE run_id = $child_id AND event_type = ${"run.forked"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM audit_log WHERE action = ${"governance.fork"} AND target_id = $child_id".scalar<i64>()? == 1
+
+        // Copied step_effects replays deterministically on child run.
+        let eff_replay = dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: child_id.clone(),
+            step_id: "a",
+            iteration: 0,
+            effect_key: "model:draft",
+            surface: "worker",
+            result_json: "{\"draft\":\"SHOULD_NOT_OVERWRITE\"}",
+        }, dagblood.store.now_ms())?
+        assert eff_replay is .Ok(rr) && rr.replayed && rr.row.result_json.contains("hello-v1")
+
+        // Child advances independently: b and newly added c execute, while parent stays untouched.
+        dagblood.engine.advance_run(child_id, dagblood.store.now_ms())?
+        assert sql"SELECT status FROM step_states WHERE run_id = $child_id AND step_id = ${"b"}".scalar<str>()? == "running"
+        assert sql"SELECT status FROM step_states WHERE run_id = $child_id AND step_id = ${"c"}".scalar<str>()? == "pending"
+        let (qcb, ecb, ncb, _rcb, _scb) = w2b_poll_task("w2", "ab.b")?
+        assert http.call(.Post, "/v1/tasks/${child_id}.b/resolve", "", "{\"queue_id\":$qcb,\"claim_epoch\":$ecb,\"dispatch_nonce\":\"$ncb\",\"action\":\"complete\",\"output\":{\"b\":\"treatment\"}}").status == 200
+        let (qcc, ecc, ncc, _rcc, _scc) = w2b_poll_task("w2", "ab.c")?
+        assert http.call(.Post, "/v1/tasks/${child_id}.c/resolve", "", "{\"queue_id\":$qcc,\"claim_epoch\":$ecc,\"dispatch_nonce\":\"$ncc\",\"action\":\"complete\",\"output\":{\"c\":\"done\"}}").status == 200
+        assert sql"SELECT status FROM runs WHERE id = $child_id".scalar<str>()? == "completed"
+        assert sql"SELECT output_json FROM step_states WHERE run_id = $parent_id AND step_id = ${"b"}".scalar<str>()?.contains("control")
+    }
+}
+
+test "wave2b_revert_migrate_policy_and_authority_simulate" {
+    let data_dir = "/tmp/dagblood-wave2b-revert-test"
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        Wave2bLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+        dagblood.store.app_setting_put("dagblood_data_dir", data_dir)?
+
+        // 1. migrate_run rejects cross-workflow def_hash (409), inserts newly added step, tightens quotas.
+        let wf1 = "{\"name\":\"mwf\",\"version\":\"1.0\",\"quotas\":{\"calls\":10},\"steps\":[{\"id\":\"s1\",\"task\":\"m.s1\"}]}"
+        let wf2 = "{\"name\":\"mwf\",\"version\":\"2.0\",\"quotas\":{\"calls\":3},\"steps\":[{\"id\":\"s1\",\"task\":\"m.s1\"},{\"id\":\"s2\",\"task\":\"m.s2\",\"depends_on\":[\"s1\"]}]}"
+        let wf_other = "{\"name\":\"xwf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"s1\",\"task\":\"x.s1\"}]}"
+        assert http.call(.Post, "/workflows", "", wf1).status == 201
+        let wf2_r = http.call(.Post, "/workflows", "", wf2)
+        assert wf2_r.status == 201
+        let wf2_hash = dagblood.json.parse(w2b_body_str(wf2_r))?.str_or("def_hash", "")
+        let xwf_r = http.call(.Post, "/workflows", "", wf_other)
+        assert xwf_r.status == 201
+        let xwf_hash = dagblood.json.parse(w2b_body_str(xwf_r))?.str_or("def_hash", "")
+
+        assert http.call(.Post, "/workflows", "", wf1).status == 201
+        let mrun = dagblood.json.parse(w2b_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"mwf\"}")))?.str_or("id", "")
+        let (mq, me, mn, _mr, _ms) = w2b_poll_task("wm", "m.s1")?
+        assert http.call(.Post, "/runs/$mrun/pause", "", "{}").status == 200
+
+        // Cross-workflow migrate rejected with 409 migration_workflow_mismatch.
+        let x_mig = dagblood.governance.migrate_run(mrun, xwf_hash, "op", dagblood.store.now_ms())?
+        assert x_mig is .Err(e) && e.status == 409 && e.code == "migration_workflow_mismatch"
+
+        // Complete s1 while paused, then migrate to v2: s2 MUST be inserted as pending and quota_calls tightened to 3!
+        assert http.call(.Post, "/v1/tasks/${mrun}.s1/resolve", "", "{\"queue_id\":$mq,\"claim_epoch\":$me,\"dispatch_nonce\":\"$mn\",\"action\":\"complete\",\"output\":{\"ok\":true}}").status == 200
+        let ok_mig = dagblood.governance.migrate_run(mrun, wf2_hash, "op", dagblood.store.now_ms())?
+        assert ok_mig is .Ok(_)
+        assert sql"SELECT status FROM step_states WHERE run_id = $mrun AND step_id = ${"s2"}".scalar<str>()? == "pending"
+        assert sql"SELECT quota_calls FROM runs WHERE id = $mrun".scalar<i64>()? == 3
+
+        // 2. revert_run_with_workspace restores workspace snapshot, cancels futures & child runs,
+        //    clears post-revert step_effects for reverted pending step only, and resets paused = 0.
+        let rwf = "{\"name\":\"rv2wf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"a\",\"task\":\"rv2.a\"},{\"id\":\"b\",\"task\":\"rv2.b\",\"depends_on\":[\"a\"]}]}"
+        assert http.call(.Post, "/workflows", "", rwf).status == 201
+        let rid = dagblood.json.parse(w2b_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"rv2wf\"}")))?.str_or("id", "")
+        let (rqa, rea, rna, _rra, _rsa) = w2b_poll_task("wr", "rv2.a")?
+        assert dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: rid.clone(), step_id: "a", iteration: 0, effect_key: "keep", surface: "worker", result_json: "{\"k\":1}",
+        }, 1_000)? is .Ok(_)
+        assert http.call(.Post, "/v1/tasks/${rid}.a/resolve", "", "{\"queue_id\":$rqa,\"claim_epoch\":$rea,\"dispatch_nonce\":\"$rna\",\"action\":\"complete\",\"output\":{\"a\":1}}").status == 200
+
+        // Snapshot workspace v1 at revision 1.
+        assert dagblood.workspace.write_workspace_file(data_dir, rid, "out.txt", std.bytes.of_str("v1"), "a", -1, 1_000)? is .Ok(_)
+        assert dagblood.workspace.snapshot_run_workspace(data_dir, rid, "a", 1_000)? is .Ok(_)
+
+        // Record effect on step b, overwrite out.txt to v2, complete b, pause, attach pending future & child run.
+        let (rqb, reb, rnb, _rrb, _rsb) = w2b_poll_task("wr", "rv2.b")?
+        assert dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: rid.clone(), step_id: "b", iteration: 0, effect_key: "drop", surface: "worker", result_json: "{\"k\":2}",
+        }, 2_000)? is .Ok(_)
+        assert dagblood.workspace.write_workspace_file(data_dir, rid, "out.txt", std.bytes.of_str("v2"), "b", -1, 2_000)? is .Ok(_)
+        assert http.call(.Post, "/v1/tasks/${rid}.b/resolve", "", "{\"queue_id\":$rqb,\"claim_epoch\":$reb,\"dispatch_nonce\":\"$rnb\",\"action\":\"complete\",\"output\":{\"b\":2}}").status == 200
+        let _ = sql"UPDATE runs SET paused = 1, paused_at_ms = 2500 WHERE id = $rid".exec()?
+        dagblood.futures.insert_future(rid, "b", "fut1", "signal", "all", "", 2_500)?
+        let _ = sql"INSERT INTO runs (id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms) VALUES (${"rv2_child"}, ${"rv2wf"}, ${"1.0"}, ${"h"}, ${"running"}, ${"{}"}, ${""}, ${""}, ${"{}"}, $rid, ${"b"}, ${""}, 0, 0, ${""}, 0, 0, 0, 2500, 2500, 0)".exec()?
+
+        let rev_ok = dagblood.governance.revert_run_with_workspace(data_dir, rid, 1, "op", 3_000)?
+        assert rev_ok is .Ok(_)
+        assert !dagblood.store.is_run_paused(rid)?
+        assert sql"SELECT count(*) FROM step_futures WHERE run_id = $rid AND status = ${"cancelled"}".scalar<i64>()? == 1
+        assert sql"SELECT status FROM runs WHERE id = ${"rv2_child"}".scalar<str>()? == "cancelled"
+        assert sql"SELECT count(*) FROM step_effects WHERE run_id = $rid AND step_id = ${"a"} AND effect_key = ${"keep"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM step_effects WHERE run_id = $rid AND step_id = ${"b"} AND effect_key = ${"drop"}".scalar<i64>()? == 0
+        assert std.sys.Fs.read_text("${data_dir}/workspaces/${rid}/out.txt")? == "v1"
+
+        // 3. policy.approval emits policy.pending (not policy.deny), auto-unblocks waiting step, and redacts on replay hit!
+        let sec_canary = "CANARY_W2B_REDACT_9988"
+        assert dagblood.secrets.create_secret("w2b/key", sec_canary, "admin", 3_000)? is .Ok(_)
+        let red_ctx = dagblood.policy.PolicyContext {
+            run_id: "r-red",
+            step_id: "s-red",
+            iteration: 0,
+            seq: 1,
+            actor: "bot",
+            payload_json: "{\"tok\":\"$sec_canary\"}",
+            env_middleware_json: "[]",
+            workflow_middleware_json: "[{\"name\":\"redaction\"}]",
+        }
+        let r1 = dagblood.policy.evaluate_chain(red_ctx, 3_001)?
+        assert r1 is .Ok(o1) && !o1.payload_json.contains(sec_canary)
+        let r2 = dagblood.policy.evaluate_chain(red_ctx, 3_002)?
+        assert r2 is .Ok(o2) && o2.replayed_count == 1 && !o2.payload_json.contains(sec_canary)
+
+        // Waiting step auto-unblocks on policy.approval approve + emits policy.pending (not policy.deny).
+        let _ = sql"INSERT INTO step_states (run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms) VALUES (${"r-pol"}, ${"s-wait"}, ${"normal"}, ${"t"}, ${"waiting"}, 0, 0, 1, ${""}, ${""}, ${""}, 0, ${""}, ${""}, ${""}, ${""}, ${""}, -1, ${""}, 1, ${""}, 3000, 3000, 0, 0)".exec()?
+        let deny_before = sql"SELECT count(*) FROM events WHERE run_id = ${"r-pol"} AND event_type = ${"policy.deny"}".scalar<i64>()?
+        let apr_res = dagblood.policy.evaluate_chain(dagblood.policy.PolicyContext {
+            run_id: "r-pol", step_id: "s-wait", iteration: 0, seq: 1, actor: "agent",
+            env_middleware_json: "[]",
+            workflow_middleware_json: "[{\"name\":\"approval\",\"config\":{\"reason\":\"review\"}}]",
+        }, 3_010)?
+        assert apr_res is .Err(e) && e.status == 409
+        assert sql"SELECT count(*) FROM events WHERE run_id = ${"r-pol"} AND event_type = ${"policy.pending"}".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM events WHERE run_id = ${"r-pol"} AND event_type = ${"policy.deny"}".scalar<i64>()? == deny_before
+
+        let aid = sql"SELECT id FROM policy_approvals WHERE run_id = ${"r-pol"} LIMIT 1".scalar<str>()?
+        let resolved = dagblood.policy.resolve_policy_approval(aid, true, "ops", "approved", 3_020)?
+        assert resolved is .Ok(res) && res.should_advance && res.run_id == "r-pol" && res.step_id == "s-wait"
+        assert sql"SELECT status FROM step_states WHERE run_id = ${"r-pol"} AND step_id = ${"s-wait"}".scalar<str>()? == "pending"
+
+        // 4. authority.simulate_authorize writes ZERO events and returns accurate trace + suggested grant.
+        assert dagblood.authority.create_card("tool(ops) @ w1 : invoke : allowed.tool", "", "admin", 3_100)? is .Ok(_)
+        let ev_count_before = sql"SELECT count(*) FROM events".scalar<i64>()?
+        let sim_deny = dagblood.authority.simulate_authorize(dagblood.authority.AuthRequest {
+            actor: "w1", resource_type: "tool", owner: "ops", operation: "invoke", target: "denied.tool",
+        })?
+        assert !sim_deny.allowed
+        assert sim_deny.blocking_layer == "authority_cards"
+        assert sim_deny.suggested_grant == "tool(ops) @ w1 : invoke : denied.tool"
+        assert sim_deny.active_card_count == 1
+        let sim_allow = dagblood.authority.simulate_authorize(dagblood.authority.AuthRequest {
+            actor: "w1", resource_type: "tool", owner: "ops", operation: "invoke", target: "allowed.tool",
+        })?
+        assert sim_allow.allowed
+        assert !sim_allow.matched_card_id.is_empty()
+        assert sql"SELECT count(*) FROM events".scalar<i64>()? == ev_count_before
+
+        // authorize_step_dispatch rejects malformed workflow_grants even when required_capabilities is empty.
+        let bad_disp = dagblood.authority.authorize_step_dispatch(dagblood.authority.StepDispatchContext {
+            run_id: "r-disp",
+            step_id: "s1",
+            workflow_name: "wf",
+            task_name: "t",
+            worker_group: "",
+            workflow_grants: .Some(["not-a-valid-grant"]),
+            step_grants: .None,
+            step_required_capabilities: [],
+        }, 3_200)?
+        assert !bad_disp.allowed
+    }
+}
+
+test "wave2b_tools_replay_quota_templating_effects_metering_and_mcp" {
+    let data_dir = "/tmp/dagblood-wave2b-gc-test"
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        sql.sqlite.Memory,
+        Wave2bLoopbackCfg,
+        dagblood.api.DagBloodApp,
+    } {
+        dagblood.store.migrate()?
+
+        // 1. quota_calls: 1 deterministic replay succeeds without double-charging usage_ledger.
+        http.ClientStubCtrl.on_post("/w2b/once", 200, "{\"ok\":true}")
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "w2b.once", version: "1.0.0", transport_kind: "http",
+            commands_json: "{\"url\":\"http://mock.local/w2b/once\",\"method\":\"POST\"}",
+        }, 1_000)? is .Ok(_)
+        let qwf = "{\"name\":\"q1wf\",\"quotas\":{\"calls\":1},\"steps\":[{\"id\":\"s1\",\"task\":\"q1.t\"}]}"
+        assert http.call(.Post, "/workflows", "", qwf).status == 201
+        let qrun = dagblood.json.parse(w2b_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"q1wf\"}")))?.str_or("id", "")
+
+        let first = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+            name: "w2b.once", version: "1.0.0", args_json: "{}", actor: "w",
+            workflow_name: "q1wf", run_id: qrun.clone(), step_id: "s1", iteration: 0,
+        }, 1_010)?
+        assert first is .Ok(r1) && !r1.replayed
+        let second = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+            name: "w2b.once", version: "1.0.0", args_json: "{}", actor: "w",
+            workflow_name: "q1wf", run_id: qrun.clone(), step_id: "s1", iteration: 0,
+        }, 1_020)?
+        assert second is .Ok(r2) && r2.replayed
+        assert sql"SELECT coalesce(sum(calls), 0) FROM usage_ledger WHERE run_id = $qrun".scalar<i64>()? == 1
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // 2. Single-pass template expansion prevents cross-arg injection & URL guard rejects CRLF / empty host.
+        http.ClientStubCtrl.on_post("/w2b/tpl", 200, "{\"ok\":true}")
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "w2b.tpl", version: "1.0.0", transport_kind: "http",
+            commands_json: "{\"url\":\"http://mock.local/w2b/tpl\",\"method\":\"POST\",\"body\":\"{\\\"x\\\":\\\"{{a}}\\\",\\\"y\\\":\\\"{{b}}\\\"}\"}",
+        }, 1_030)? is .Ok(_)
+        let tpl_res = dagblood.tools.invoke_tool_with_backoff(dagblood.tools.InvokeToolRequest {
+            name: "w2b.tpl", version: "1.0.0",
+            args_json: "{\"a\":\"{{b}}\",\"b\":\"INJECTED\"}",
+            actor: "w",
+        }, 1_031)?
+        assert tpl_res is .Ok(_)
+        let reqs = http.ClientStubCtrl.requests()
+        let last_body = match reqs[reqs.len() - 1].body {
+            .Json { data } => data.clone()
+            .Text { data } => data.clone()
+            _ => ""
+        }
+        assert last_body.contains("\"x\":\"{{b}}\"")
+        assert last_body.contains("\"y\":\"INJECTED\"")
+
+        // Bad URLs rejected fail-fast.
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "bad.emptyhost", version: "1.0.0", transport_kind: "http",
+            commands_json: "{\"url\":\"http:///path\",\"method\":\"GET\"}",
+        }, 1_035)? is .Err(_)
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "bad.crlf", version: "1.0.0", transport_kind: "http",
+            commands_json: "{\"url\":\"http://mock.local/a\\r\\nb\",\"method\":\"GET\"}",
+        }, 1_036)? is .Err(_)
+
+        // 3. Standalone worker_group tool verify_claim_fence succeeds when run_id == "" and step_id == "".
+        assert dagblood.tools.register_tool(dagblood.tools.RegisterToolRequest {
+            name: "w2b.wg", version: "1.0.0", transport_kind: "worker_group",
+            commands_json: "{\"worker_group\":\"wg-solo\",\"task_name\":\"solo.task\"}",
+        }, 1_040)? is .Ok(_)
+        let wg_inv = dagblood.tools.invoke_tool(dagblood.tools.InvokeToolRequest {
+            name: "w2b.wg", version: "1.0.0", args_json: "{\"n\":7}", actor: "w",
+        }, 1_041)?
+        assert wg_inv is .Ok(wgr) && wgr.status == 202
+        let solo_claim_opt = dagblood.store.claim_next_task("solo-w1", ["solo.task"], ["wg-solo"], 10_000, 1_042)?
+        let .Some(solo_claim) = solo_claim_opt else { assert false; return }
+        assert dagblood.store.verify_claim_fence("", "", solo_claim.id, .Some("solo-w1"), .Some(solo_claim.claim_epoch), solo_claim.dispatch_nonce)? is .Ok(_)
+        assert dagblood.store.verify_claim_fence("", "", solo_claim.id, .Some("solo-w1"), .Some(solo_claim.claim_epoch + 1), solo_claim.dispatch_nonce)? is .Err(e) && e.status == 409
+
+        // 4. effects parses real tokens & cost on model effects into usage_ledger.
+        let mwf = "{\"name\":\"mw2b\",\"steps\":[{\"id\":\"m1\",\"task\":\"mw2b.t\"}]}"
+        assert http.call(.Post, "/workflows", "", mwf).status == 201
+        let mrun = dagblood.json.parse(w2b_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"mw2b\"}")))?.str_or("id", "")
+        let m_eff = dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+            run_id: mrun.clone(), step_id: "m1", iteration: 0, effect_key: "model", surface: "model",
+            result_json: "{\"text\":\"hi\",\"usage\":{\"total_tokens\":321,\"cost\":0.42}}",
+        }, 1_050)?
+        assert m_eff is .Ok(_)
+        let mtot = dagblood.metering.run_usage_totals(mrun)?
+        assert mtot.tokens == 321
+        assert mtot.cost == 0.42
+
+        // 5. metering force_stop cancels pending step_futures and active child runs.
+        let bwf = "{\"name\":\"bw2b\",\"quotas\":{\"calls\":1},\"steps\":[{\"id\":\"b1\",\"task\":\"bw2b.t\"}]}"
+        assert http.call(.Post, "/workflows", "", bwf).status == 201
+        let brun = dagblood.json.parse(w2b_body_str(http.call(.Post, "/runs", "", "{\"workflow\":\"bw2b\"}")))?.str_or("id", "")
+        dagblood.metering.record_usage(brun, "bw2b", "b1", 0, 10, 0.01, 10, 1, "worker", 1_060)?
+        dagblood.futures.insert_future(brun, "b1", "bfut", "signal", "all", "", 1_061)?
+        let _ = sql"INSERT INTO runs (id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms) VALUES (${"b_child"}, ${"bw2b"}, ${"1.0"}, ${"h"}, ${"running"}, ${"{}"}, ${""}, ${""}, ${"{}"}, $brun, ${"b1"}, ${""}, 0, 0, ${""}, 0, 0, 0, 1061, 1061, 0)".exec()?
+        let over = dagblood.metering.check_run_quota_preflight(brun, "b1", 0, 1, 1_062)?
+        assert over is .Err(e) && e.status == 429
+        assert sql"SELECT count(*) FROM step_futures WHERE run_id = $brun AND status = ${"cancelled"}".scalar<i64>()? == 1
+        assert sql"SELECT status FROM runs WHERE id = ${"b_child"}".scalar<str>()? == "cancelled"
+
+        // 6. catalog indexes T13 config.workflows lists and exposes catalog_hash().
+        let t13_wf = "{\"name\":\"fanout-wf\",\"steps\":[{\"id\":\"fan\",\"type\":\"sub_workflow\",\"config\":{\"workflows\":[\"mw2b\",\"bw2b\"],\"wait_mode\":\"all\"}}]}"
+        assert http.call(.Post, "/workflows", "", t13_wf).status == 201
+        let cat_json = dagblood.catalog.build_catalog_json()?
+        assert cat_json.contains("\"name\":\"mw2b\"")
+        assert cat_json.contains("\"referenced_as_sub_workflow\":true")
+        let h1 = dagblood.catalog.catalog_hash()?
+        let h2 = dagblood.catalog.catalog_hash()?
+        assert h1.len() == 64 && h1 == h2
+
+        // 7. MCP runs.list filters in SQL before LIMIT.
+        let r_list = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"runs.list\",\"arguments\":{\"workflow\":\"q1wf\",\"status\":\"running\",\"limit\":1}}}")
+        assert r_list.status == 200
+        let list_body = w2b_body_str(r_list)
+        assert list_body.contains(qrun)
+
+        // 8. Wave 1 reviewer follow-ups: effective_data_dir fallback + blob GC grace window.
+        assert dagblood.snapshots.effective_data_dir("")? == "/tmp/dagblood-mem-data"
+        let b_res = dagblood.snapshots.put_blob(data_dir, "text/plain", std.bytes.of_str("fresh-blob"), 10_000)?
+        assert b_res is .Ok(_)
+        // Grace window (60s at now=10_500) preserves fresh blob.
+        assert dagblood.snapshots.gc_unreferenced_blobs(data_dir, 60_000, 10_500)? == 0
+        // Past grace window (60s at now=100_000) sweeps it cleanly.
+        assert dagblood.snapshots.gc_unreferenced_blobs(data_dir, 60_000, 100_000)? == 1
+    }
+}

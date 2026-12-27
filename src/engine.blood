@@ -136,6 +136,38 @@ priv fn persist_run_quotas(run_id: str, q: dagblood.metering.QuotaLimits) needs 
     }
 }
 
+@derive(sql.Row)
+priv struct ParentQuotaRow {
+    workspace_quota_bytes: i64,
+    quota_tokens: i64,
+    quota_cost: f64,
+    quota_calls: i64,
+    quota_bytes: i64,
+}
+
+priv fn inherit_parent_limits(
+    parent_run_id: str,
+    child_q: dagblood.metering.QuotaLimits,
+    child_ws_quota: i64,
+) -> (dagblood.metering.QuotaLimits, i64) needs { sql.Db } fails { sql.Error } {
+    if parent_run_id.is_empty() {
+        return (child_q, child_ws_quota)
+    }
+    let p_opt = sql"SELECT workspace_quota_bytes, quota_tokens, quota_cost, quota_calls, quota_bytes FROM runs WHERE id = $parent_run_id".query_opt<ParentQuotaRow>()?
+    let .Some(p) = p_opt else {
+        return (child_q, child_ws_quota)
+    }
+    let pq = dagblood.metering.QuotaLimits {
+        tokens: p.quota_tokens,
+        cost: p.quota_cost,
+        calls: p.quota_calls,
+        bytes: p.quota_bytes,
+    }
+    let eff_q = dagblood.metering.effective_quotas(pq, child_q)
+    let eff_ws = dagblood.metering.effective_i64(p.workspace_quota_bytes, child_ws_quota)
+    (eff_q, eff_ws)
+}
+
 /// Start (or schedule / queue) a workflow run with immutable def pinning.
 pub fn start_run(
     req: StartRunRequest,
@@ -155,22 +187,24 @@ pub fn start_run(
         dagblood.dag.ValidationError { message } => return .Err(dagblood.errors.EngineError.bad_request(message))
     }
 
-    // Normalize and redact input JSON
+    // Normalize and redact input JSON and labels JSON
     let raw_input_json = if req.input_json.trim().is_empty() { "{}" } else { req.input_json.clone() }
     let input_json = dagblood.store.redact_text(raw_input_json)?
-    let labels_json = if req.labels_json.trim().is_empty() { "{}" } else { req.labels_json.clone() }
+    let raw_labels_json = if req.labels_json.trim().is_empty() { "{}" } else { req.labels_json.clone() }
+    let labels_json = dagblood.store.redact_text(raw_labels_json)?
 
     // Validate workspace quota override and seed size before inserting the run (SQLite-only).
-    let ws_quota_override = match dagblood.workspace.check_start_run_workspace(wf, req.workspace_quota_bytes, now_ms)? {
+    let child_ws_quota = match dagblood.workspace.check_start_run_workspace(wf, req.workspace_quota_bytes, now_ms)? {
         .Ok(q) => q
         .Err(e) => return .Err(e)
     }
 
-    // Compute effective run quotas = stricter (min) of workflow quota and run-start override (0 = unlimited).
-    let eff_q = match resolve_effective_run_quotas(wf.quotas, req.quota_override) {
+    // Compute effective run quotas = stricter (min) of parent, workflow, and run-start override (0 = unlimited).
+    let base_q = match resolve_effective_run_quotas(wf.quotas, req.quota_override) {
         .Ok(q) => q
         .Err(e) => return .Err(e)
     }
+    let (eff_q, ws_quota_override) = inherit_parent_limits(req.parent_run_id, base_q, child_ws_quota)?
 
     let run_id = dagblood.store.gen_id("run")
     let priority = if req.priority != 0 { req.priority } else { wf.priority }
@@ -316,7 +350,13 @@ pub fn send_signal(
     let raw_body = if payload_json.trim().is_empty() { "{}" } else { payload_json }
     let body = dagblood.store.redact_text(raw_body)?
     let _ = sql"INSERT INTO signals (run_id, name, payload_json, consumed_by_step, created_at_ms) VALUES ($run_id, $name, $body, ${""}, $now_ms)".exec()?
+    let sig_id = sql"SELECT last_insert_rowid()".scalar<i64>()?
     dagblood.store.append_event(run_id, "", "signal.received", 0, 0, "{\"name\":${dagblood.json.quote(name)},\"payload\":$body}", now_ms)?
+
+    // If run is paused, record the signal durably and defer wake/advance until resume.
+    if dagblood.store.is_run_paused(run_id)? {
+        return .Ok(())
+    }
 
     // Check cancel_on rules
     if load_pinned_workflow(run.def_hash)? is .Some(wf) {
@@ -328,9 +368,10 @@ pub fn send_signal(
         // Wake matching wait_for_event steps
         let waiting = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_type = ${"wait_for_event"} AND status = ${"waiting"}".query_as<dagblood.store.StepStateRow>()?
         for st in waiting {
-            if wf.find_step(st.step_id) is .Some(sdef) {
+            if step_def_for_run(wf, st) is .Some(sdef) {
                 let wcfg = try { dagblood.dag.parse_wait_for_event_config(sdef.config_json)? } catch { _ => continue }
                 if !wcfg.signal.is_empty() && wcfg.signal == name {
+                    let _ = sql"UPDATE signals SET consumed_by_step = ${st.step_id} WHERE id = $sig_id AND consumed_by_step = ${""}".exec()?
                     let _ = sql"UPDATE step_states SET status = ${"completed"}, output_json = $body, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = ${st.step_id} AND status = ${"waiting"}".exec()?
                     let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND step_id = ${st.step_id} AND fired = 0".exec()?
                     dagblood.store.append_event(run_id, st.step_id, "step.completed", st.attempt, st.iteration, body, now_ms)?
@@ -338,7 +379,9 @@ pub fn send_signal(
             }
         }
     }
-    resolve_signal_futures_for_run(run_id, name, body, now_ms)?
+    if resolve_signal_futures_for_run(run_id, name, body, now_ms)? is .Some(consumed_sid) {
+        let _ = sql"UPDATE signals SET consumed_by_step = $consumed_sid WHERE id = $sig_id AND consumed_by_step = ${""}".exec()?
+    }
 
     advance_run(run_id, now_ms)?
     .Ok(())
@@ -349,9 +392,13 @@ priv fn resolve_signal_futures_for_run(
     signal_name: str,
     body: str,
     now_ms: i64,
-) needs { sql.Db } fails { sql.Error } {
+) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let affected = dagblood.futures.resolve_pending_signal_futures(run_id, signal_name, body, now_ms)?
+    let first_consumed: Option<str> = .None
     for sid in affected {
+        if first_consumed is .None {
+            first_consumed = .Some(sid.clone())
+        }
         let mode_opt = dagblood.futures.step_wait_mode(run_id, sid)?
         let .Some(mode) = mode_opt else { continue }
         let out_opt: Option<str> = if mode == "any" {
@@ -367,6 +414,7 @@ priv fn resolve_signal_futures_for_run(
             }
         }
     }
+    first_consumed
 }
 
 /// Queue an agent input message and wake a parked `agent_loop` step waiting for input (ADR-027).
@@ -384,6 +432,11 @@ pub fn send_agent_input(
     let body = dagblood.store.redact_text(raw_body)?
     let _ = sql"INSERT INTO agent_inputs (run_id, step_id, payload_json, consumed_at_ms, created_at_ms) VALUES ($run_id, $step_id, $body, 0, $now_ms)".exec()?
     dagblood.store.append_event(run_id, step_id, "agent.input_queued", st.attempt, st.iteration, body, now_ms)?
+
+    // Defer redispatch while run is paused; input remains durably queued in SQLite.
+    if dagblood.store.is_run_paused(run_id)? {
+        return .Ok(())
+    }
 
     if st.waiting_for_input == 1 && st.status == "waiting" {
         let _ = sql"UPDATE step_states SET waiting_for_input = 0 WHERE run_id = $run_id AND step_id = $step_id".exec()?
@@ -445,6 +498,21 @@ pub fn resolve_approval(
     .Ok(())
 }
 
+priv fn validate_step_output_schema(
+    run_id: str,
+    st: dagblood.store.StepStateRow,
+    out: str,
+) -> Result<(), str> needs { sql.Db } fails { sql.Error } {
+    let run_opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
+    let .Some(run) = run_opt else { return .Ok(()) }
+    let .Some(wf) = load_pinned_workflow(run.def_hash)? else { return .Ok(()) }
+    let .Some(sdef) = step_def_for_run(wf, st) else { return .Ok(()) }
+    if sdef.output_schema_json.is_empty() {
+        return .Ok(())
+    }
+    dagblood.json.validate_schema(sdef.output_schema_json, out)
+}
+
 /// Complete a dispatched task (enforces `dispatch_nonce` fencing per ADR-025).
 pub fn complete_step(
     run_id: str,
@@ -470,21 +538,20 @@ pub fn complete_step(
     let raw_out = if output_json.trim().is_empty() { "{}" } else { output_json }
     let out = dagblood.store.redact_text(raw_out)?
 
-    // Validate output_schema if defined
-    let run_opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
-    if run_opt is .Some(run) {
-        if load_pinned_workflow(run.def_hash)? is .Some(wf) {
-            if wf.find_step(step_id) is .Some(sdef) {
-                if !sdef.output_schema_json.is_empty() {
-                    if dagblood.json.validate_schema(sdef.output_schema_json, out) is .Err(e) {
-                        return fail_step(run_id, step_id, nonce, "output schema validation failed: $e", now_ms)?
-                    }
-                }
-            }
-        }
+    // Validate output_schema if defined (supports dynamic planner & map steps via step_def_for_run)
+    if validate_step_output_schema(run_id, st, out)? is .Err(e) {
+        return fail_step(run_id, step_id, nonce, "output schema validation failed: $e", now_ms, claim_epoch)?
     }
 
-    let _ = sql"UPDATE step_states SET status = ${"completed"}, output_json = $out, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id AND status = ${"running"}".exec()?
+    // First-class state_graph steps advance their cursor and enqueue/pause next node until terminal.
+    if st.step_type == "state_graph" {
+        return complete_state_graph_task(run_id, step_id, st, out, now_ms)?
+    }
+
+    let changed = sql"UPDATE step_states SET status = ${"completed"}, output_json = $out, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id AND status = ${"running"}".exec()?
+    if changed == 0 {
+        return .Err(dagblood.errors.EngineError.conflict("step '$step_id' is not running or already completed"))
+    }
     let _ = sql"UPDATE task_queue SET status = ${"done"} WHERE run_id = $run_id AND step_id = $step_id AND status IN (${"pending"}, ${"claimed"})".exec()?
     let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND step_id = $step_id AND fired = 0".exec()?
     dagblood.store.release_lease("singleton:${st.task_name}", "$run_id:$step_id")?
@@ -546,11 +613,27 @@ pub fn continue_agent_loop(
     let run = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_one<dagblood.store.RunRow>()?
     let wf_opt = load_pinned_workflow(run.def_hash)?
     let loop_cfg = match wf_opt {
-        .Some(wf) => match wf.find_step(step_id) {
+        .Some(wf) => match step_def_for_run(wf, st) {
             .Some(sdef) => try { dagblood.dag.parse_agent_loop_config(sdef.config_json)? } catch { _ => dagblood.dag.AgentLoopConfig { max_iterations: 1 } }
             .None => dagblood.dag.AgentLoopConfig { max_iterations: 1 }
         }
         .None => dagblood.dag.AgentLoopConfig { max_iterations: 1 }
+    }
+
+    // Enforce budget_warn_at / budget_force_at / run quotas across agent_loop iterations.
+    match dagblood.metering.evaluate_run_budgets_and_quotas(run_id, step_id, st.iteration, now_ms)? {
+        .Ok(eval) => {
+            if eval.warn_emitted {
+                let wp = "{\"run_id\":${dagblood.json.quote(run_id)},\"step_id\":${dagblood.json.quote(step_id)},\"iteration\":${st.iteration}}"
+                let _ = fire_event_triggers("budget.warn", run_id, wp, run.trigger_depth, now_ms)?
+            }
+        }
+        .Err(e) => {
+            let ep = "{\"code\":${dagblood.json.quote(e.code)},\"message\":${dagblood.json.quote(e.message)}}"
+            let ev_t = if e.code == "budget_force_stopped" { "budget.force_stop" } else { "quota.exceeded" }
+            let _ = fire_event_triggers(ev_t, run_id, ep, run.trigger_depth, now_ms)?
+            return .Err(e)
+        }
     }
 
     let next_iter = st.iteration + 1
@@ -566,7 +649,7 @@ pub fn continue_agent_loop(
         return .Ok(())
     }
     if loop_cfg.max_duration_ms > 0 && st.started_at_ms > 0 && now_ms - st.started_at_ms >= loop_cfg.max_duration_ms {
-        return fail_step(run_id, step_id, nonce, "agent_loop exceeded max_duration", now_ms)?
+        return fail_step(run_id, step_id, nonce, "agent_loop exceeded max_duration", now_ms, claim_epoch)?
     }
 
     let _ = sql"UPDATE task_queue SET status = ${"done"} WHERE run_id = $run_id AND step_id = $step_id AND status IN (${"pending"}, ${"claimed"})".exec()?
@@ -634,7 +717,7 @@ pub fn fail_step(
     if !eff_perm && !eff_exhausted && st.attempt < st.max_attempts {
         let run = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_one<dagblood.store.RunRow>()?
         let delay_ms: i64 = match load_pinned_workflow(run.def_hash)? {
-            .Some(wf) => match wf.find_step(step_id) {
+            .Some(wf) => match step_def_for_run(wf, st) {
                 .Some(sdef) => match dagblood.dag.resolve_retry_policy(wf, sdef) {
                     .Some(rp) => dagblood.dag.compute_retry_delay_ms(rp, st.attempt)
                     .None => 0
@@ -654,7 +737,8 @@ pub fn fail_step(
     .Ok(())
 }
 
-priv fn step_def_for_run(
+/// Resolve a step's `StepDef` from either the pinned static workflow or persisted `dynamic_def_json`.
+pub fn step_def_for_run(
     wf: dagblood.dag.WorkflowDef,
     st: dagblood.store.StepStateRow,
 ) -> Option<dagblood.dag.StepDef> {
@@ -666,6 +750,44 @@ priv fn step_def_for_run(
         return dyn_opt
     }
     .None
+}
+
+priv fn narrow_grants(parent_grants: Vec<str>, child_grants: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c_expr in child_grants {
+        let .Ok(cg) = dagblood.authority.parse_grant(c_expr) else { continue }
+        for p_expr in parent_grants {
+            let .Ok(pg) = dagblood.authority.parse_grant(p_expr) else { continue }
+            if dagblood.authority.grant_narrows(pg, cg) {
+                out.push(c_expr.clone())
+                break
+            }
+        }
+    }
+    move out
+}
+
+/// Resolve effective workflow grants by intersecting with any parent workflow grants up the lineage chain.
+pub fn effective_workflow_grants_for_run(
+    run: dagblood.store.RunRow,
+    wf: dagblood.dag.WorkflowDef,
+) -> Option<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let eff: Option<Vec<str>> = if wf.has_grants { .Some(wf.grants.clone()) } else { .None }
+    let cur_parent = run.parent_run_id.clone()
+    let depth: i64 = 0
+    while !cur_parent.is_empty() && depth < MAX_TRIGGER_DEPTH {
+        let p_opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $cur_parent".query_opt<dagblood.store.RunRow>()?
+        let .Some(p_run) = p_opt else { break }
+        if load_pinned_workflow(p_run.def_hash)? is .Some(p_wf) && p_wf.has_grants {
+            eff = match eff {
+                .None => .Some(p_wf.grants.clone())
+                .Some(child_gs) => .Some(narrow_grants(p_wf.grants, child_gs))
+            }
+        }
+        cur_parent = p_run.parent_run_id.clone()
+        depth += 1
+    }
+    move eff
 }
 
 priv fn enforce_controlplane_step(
@@ -718,8 +840,8 @@ pub fn authorize_run_operation(
         .None => .None
     }
     let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_id = $step_id".query_opt<dagblood.store.StepStateRow>()?
-    let wf_grants: Option<Vec<str>> = match wf_opt {
-        .Some(wf) if wf.has_grants => .Some(wf.grants.clone())
+    let wf_grants: Option<Vec<str>> = match (run_opt, wf_opt) {
+        (.Some(r), .Some(wf)) => effective_workflow_grants_for_run(r, wf)?
         _ => .None
     }
     let (st_grants, req_caps): (Option<Vec<str>>, Vec<str>) = match (wf_opt, st_opt) {
@@ -796,16 +918,20 @@ priv fn load_host_tool_grants(
     let .Some(run) = run_opt else { return (.None, .None, "", "[]") }
     let wf_opt = load_pinned_workflow(run.def_hash)?
     let .Some(wf) = wf_opt else { return (.None, .None, run.workflow_name.clone(), "[]") }
-    let wf_grants: Option<Vec<str>> = if wf.has_grants { .Some(wf.grants.clone()) } else { .None }
-    let st_grants: Option<Vec<str>> = match wf.find_step(step_id) {
-        .Some(sdef) if sdef.has_grants => .Some(sdef.grants.clone())
-        _ => .None
+    let wf_grants: Option<Vec<str>> = effective_workflow_grants_for_run(run, wf)?
+    let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_id = $step_id".query_opt<dagblood.store.StepStateRow>()?
+    let st_grants: Option<Vec<str>> = match st_opt {
+        .Some(st) => match step_def_for_run(wf, st) {
+            .Some(sdef) if sdef.has_grants => .Some(sdef.grants.clone())
+            _ => .None
+        }
+        .None => .None
     }
     (move wf_grants, move st_grants, run.workflow_name.clone(), wf.middleware_json.clone())
 }
 
 priv fn claim_next_host_tool_task(now_ms: i64) -> Option<dagblood.store.TaskRow> needs { sql.Db } fails { sql.Error } {
-    let row_opt = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = ${"pending"} AND worker_group = ${"__host_tool__"} AND visible_at_ms <= $now_ms ORDER BY priority DESC, id ASC LIMIT 1".query_opt<dagblood.store.TaskRow>()?
+    let row_opt = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE status = ${"pending"} AND worker_group = ${"__host_tool__"} AND visible_at_ms <= $now_ms AND (run_id = ${""} OR NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = task_queue.run_id AND r.paused != 0)) ORDER BY priority DESC, id ASC LIMIT 1".query_opt<dagblood.store.TaskRow>()?
     let .Some(row) = row_opt else { return .None }
     let expires = now_ms + 60_000
     let next_epoch = row.claim_epoch + 1

@@ -1,0 +1,366 @@
+namespace dagblood.tests
+
+layer W3BasicAuthCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:8080",
+            db_path: ":memory:",
+            password: "secret",
+        }
+    }
+}
+
+layer W3ReadOnlyCfg: dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            readonly: true,
+        }
+    }
+}
+
+priv fn w3_resp_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn w3_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn w3_eq_ascii_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a).view_of()
+    let bb = std.bytes.of_str(b).view_of()
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if w3_ascii_lower_byte(ab[i]) != w3_ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn w3_resp_header(r: http.Response, name: str) -> str {
+    for line in r.headers.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let colon_opt: Option<u64> = try trimmed.find(":")
+        if colon_opt is .Some(idx) {
+            let k = trimmed[0..idx].trim()
+            let v = trimmed[idx + 1..trimmed.len()].trim()
+            if w3_eq_ascii_ci(k, name) {
+                return v.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn w3_parse_json(s: str) -> dagblood.json.JsonVal {
+    try { dagblood.json.parse(s)? } catch { _ => dagblood.json.JsonVal.Null }
+}
+
+priv fn w3_loopback_data_layer(dir: str) -> dagblood.console.ConsoleConfig {
+    dagblood.console.ConsoleConfig {
+        bind_addr: "127.0.0.1:8080",
+        db_path: ":memory:",
+        data_dir: dir.clone(),
+        env: "dev",
+    }
+}
+
+test "wave3_api_fork_simulate_v1_aliases_and_etag" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+    let tmp = std.r#test.TempDir.with_prefix("dagblood-w3-api")?
+    defer { std.r#test.TempDir.close(move tmp) ?? () }
+    let data_dir = tmp.path().clone()
+    let cfg = w3_loopback_data_layer(data_dir.clone())
+
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, dagblood.console.LiveConfig(cfg), dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        dagblood.store.app_setting_put("dagblood_data_dir", data_dir.clone())?
+        dagblood.store.app_setting_put("env", "dev")?
+
+        // 1. Unified /v1/workflows and /v1/runs aliases match root routes.
+        let wf_def = "{\"name\":\"w3wf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"s1\",\"task\":\"w3.step1\"},{\"id\":\"s2\",\"task\":\"w3.step2\",\"depends_on\":[\"s1\"]}]}"
+        let r_wf = http.call(.Post, "/v1/workflows", "", wf_def)
+        assert r_wf.status == 201
+        let wf_list = http.call(.Get, "/v1/workflows")
+        assert wf_list.status == 200
+        assert w3_resp_str(wf_list).contains("w3wf")
+
+        let r_run = http.call(.Post, "/v1/runs", "", "{\"workflow\":\"w3wf\",\"input\":{\"branch\":\"a\"}}")
+        assert r_run.status == 201
+        let run_id = w3_parse_json(w3_resp_str(r_run)).str_or("id", "")
+        assert !run_id.is_empty()
+        let runs_list = http.call(.Get, "/v1/runs")
+        assert runs_list.status == 200
+        assert w3_resp_str(runs_list).contains(run_id)
+
+        // 2. Claim s1, write workspace file v1, snapshot at rev 1, complete s1 -> rev 2.
+        let now = dagblood.store.now_ms()
+        let .Some(t1) = dagblood.store.claim_next_task("w3-w1", ["w3.step1"], [], 30_000, now)? else {
+            assert false
+            return
+        }
+        let ws_put1 = http.call(
+            .Put,
+            "/v1/tasks/${run_id}.s1/workspace/note.txt",
+            "X-Dagblood-Protocol-Version: v2\r\nX-Dagblood-Claim-Epoch: ${t1.claim_epoch}\r\nX-Dagblood-Dispatch-Nonce: ${t1.dispatch_nonce}\r\n",
+            "v1-content",
+        )
+        assert ws_put1.status == 200
+        assert dagblood.engine.complete_step(run_id, "s1", t1.dispatch_nonce, "{\"ok\":1}", now + 10, t1.claim_epoch)? is .Ok(())
+        let base_rev = sql"SELECT coalesce(max(revision), 1) FROM sg_checkpoints WHERE run_id = $run_id".scalar<i64>()?
+        let .Some(t2) = dagblood.store.claim_next_task("w3-w1", ["w3.step2"], [], 30_000, now + 20)? else {
+            assert false
+            return
+        }
+        let ws_put2 = http.call(
+            .Put,
+            "/v1/tasks/${run_id}.s2/workspace/note.txt",
+            "X-Dagblood-Protocol-Version: v2\r\nX-Dagblood-Claim-Epoch: ${t2.claim_epoch}\r\nX-Dagblood-Dispatch-Nonce: ${t2.dispatch_nonce}\r\n",
+            "v2-content",
+        )
+        assert ws_put2.status == 200
+        assert dagblood.engine.complete_step(run_id, "s2", t2.dispatch_nonce, "{\"ok\":2}", now + 30, t2.claim_epoch)? is .Ok(())
+
+        // 3. POST /runs/{id}/fork creates deterministic child run with zero-copy workspace.
+        let r_fork = http.call(.Post, "/runs/$run_id/fork", "", "{\"revision\":$base_rev,\"input\":{\"branch\":\"b\"},\"actor\":\"op\"}")
+        assert r_fork.status == 201
+        let fork_val = w3_parse_json(w3_resp_str(r_fork))
+        let fork_id = fork_val.str_or("run_id", "")
+        assert !fork_id.is_empty()
+        assert fork_val.str_or("parent_run_id", "") == run_id
+
+        // 4. POST /runs/{id}/revert restores workspace file from snapshot at/before base_rev.
+        let r_rev = http.call(.Post, "/runs/$run_id/revert", "", "{\"revision\":$base_rev}")
+        assert r_rev.status == 200
+        let ws_after_rev = http.call(.Get, "/runs/$run_id/workspace/note.txt")
+        assert ws_after_rev.status == 200
+        assert w3_resp_str(ws_after_rev) == "v1-content"
+
+        // 5. POST /v1/authority/simulate performs dry-run trace with ZERO events written.
+        let ev_before = sql"SELECT count(*) FROM events".scalar<i64>()?
+        let r_sim = http.call(.Post, "/v1/authority/simulate", "", "{\"resource_type\":\"tool\",\"operation\":\"invoke\",\"target\":\"demo.tool\",\"actor\":\"tester\"}")
+        assert r_sim.status == 200
+        let sim_val = w3_parse_json(w3_resp_str(r_sim))
+        assert sim_val.get("allowed") is .Some(_)
+        assert sim_val.get("blocking_layer") is .Some(_)
+        let ev_after = sql"SELECT count(*) FROM events".scalar<i64>()?
+        assert ev_after == ev_before
+
+        // 6. GET /v1/catalog returns ETag and honors If-None-Match -> 304 Not Modified.
+        let cat_r = http.call(.Get, "/v1/catalog")
+        assert cat_r.status == 200
+        let etag = w3_resp_header(cat_r, "ETag")
+        assert etag.starts_with("\"") && etag.ends_with("\"")
+        let cat_304 = http.call(.Get, "/v1/catalog", "If-None-Match: $etag\r\n", "")
+        assert cat_304.status == 304
+
+        // 7. POST /v1/policies/approvals/{id}/resolve auto-advances waiting step.
+        let p_wf = "{\"name\":\"w3pol\",\"version\":\"1.0\",\"steps\":[{\"id\":\"p1\",\"task\":\"w3.pol\"}]}"
+        assert http.call(.Post, "/v1/workflows", "", p_wf).status == 201
+        let pr_r = http.call(.Post, "/v1/runs", "", "{\"workflow\":\"w3pol\",\"input\":{}}")
+        let pr_id = w3_parse_json(w3_resp_str(pr_r)).str_or("id", "")
+        let apr_ctx = dagblood.policy.PolicyContext {
+            run_id: pr_id.clone(),
+            step_id: "p1",
+            iteration: 1,
+            seq: 1,
+            actor: "agent",
+            env_middleware_json: "[]",
+            workflow_middleware_json: "[{\"name\":\"approval\",\"config\":{\"reason\":\"w3 check\"}}]",
+        }
+        assert dagblood.policy.evaluate_chain(apr_ctx, now + 50)? is .Err(_)
+        let apr_id = sql"SELECT id FROM policy_approvals WHERE run_id = $pr_id LIMIT 1".scalar<str>()?
+        let _ = sql"UPDATE step_states SET status = ${"waiting"} WHERE run_id = $pr_id AND step_id = ${"p1"}".exec()?
+        let r_apr = http.call(.Post, "/v1/policies/approvals/$apr_id/resolve", "", "{\"approved\":true,\"actor\":\"admin\",\"reason\":\"ok\"}")
+        assert r_apr.status == 200
+        let apr_body = w3_parse_json(w3_resp_str(r_apr))
+        assert apr_body.bool_or("advanced", false) == true
+        assert sql"SELECT status FROM step_states WHERE run_id = $pr_id AND step_id = ${"p1"}".scalar<str>()? == "running"
+
+        // 8. GET /v1/workers exposes registered workers.
+        assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"w3-vis\",\"groups\":[\"default\"],\"tasks\":[\"w3.step1\"],\"protocol_version\":\"v2\"}").status == 200
+        let wk_r = http.call(.Get, "/v1/workers")
+        assert wk_r.status == 200
+        assert w3_resp_str(wk_r).contains("w3-vis")
+    }
+    }
+}
+
+test "wave3_auth_csp_worker_tokens_and_error_contracts" {
+    // A. Real Content-Security-Policy header matching nonce on /console/ + worker_tokens enforcement.
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+
+        let dash = http.call(.Get, "/console/")
+        assert dash.status == 200
+        let csp = w3_resp_header(dash, "Content-Security-Policy")
+        assert csp.contains("default-src 'self'")
+        assert csp.contains("script-src 'self' 'nonce-")
+        assert csp.contains("style-src 'self' 'nonce-")
+        assert csp.contains("style-src-attr 'unsafe-inline'")
+        assert csp.contains("frame-ancestors 'none'")
+        let html = w3_resp_str(dash)
+        let p_opt: Option<u64> = try csp.find("'nonce-")
+        let .Some(idx) = p_opt else {
+            assert false
+            return
+        }
+        let rest = csp[idx + 7..csp.len()]
+        let end_opt: Option<u64> = try rest.find("'")
+        let .Some(eidx) = end_opt else {
+            assert false
+            return
+        }
+        let nonce = rest[0..eidx]
+        assert !nonce.is_empty()
+        assert html.contains("style nonce=\"$nonce\"")
+        assert html.contains("data-nonce=\"$nonce\"")
+
+        // Zero-token dev environment allows worker register without Bearer token.
+        assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"open-w\"}").status == 200
+
+        // Once an active worker token is provisioned, worker routes require valid Bearer token.
+        let tok_r = http.call(.Post, "/v1/tokens", "", "{\"name\":\"w3-tok\"}")
+        assert tok_r.status == 201
+        let tok_val = w3_parse_json(w3_resp_str(tok_r))
+        let raw_tok = tok_val.str_or("token", "")
+        let tok_hash = tok_val.str_or("token_hash", "")
+        assert !raw_tok.is_empty()
+
+        let unauth_w = http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"blocked-w\"}")
+        assert unauth_w.status == 401
+        assert w3_resp_header(unauth_w, "WWW-Authenticate").contains("Bearer")
+        assert http.call(.Post, "/v1/workers/register", "Authorization: Bearer wrong-token\r\n", "{\"worker_id\":\"blocked-w\"}").status == 401
+        assert http.call(.Post, "/v1/workers/register", "Authorization: Bearer $raw_tok\r\n", "{\"worker_id\":\"ok-w\"}").status == 200
+
+        // Revoking the last token returns to open dev mode.
+        assert http.call(.Delete, "/v1/tokens/$tok_hash").status == 200
+        assert http.call(.Post, "/v1/workers/register", "", "{\"worker_id\":\"open-again\"}").status == 200
+
+        // Bad JSON preserves parser diagnostic instead of bare {"error":"bad_json"}.
+        let bad_r = http.call(.Post, "/runs", "", "{invalid")
+        assert bad_r.status == 400
+        let bad_v = w3_parse_json(w3_resp_str(bad_r))
+        assert bad_v.str_or("error", "") == "bad_json"
+        assert !bad_v.str_or("message", "").is_empty()
+    }
+
+    // B. Read-only mode returns 403 on all mutating /v1/* governance endpoints.
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, W3ReadOnlyCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : x\"}").status == 403
+        assert http.call(.Post, "/v1/authority/cards/c1/revoke", "", "{}").status == 403
+        assert http.call(.Post, "/v1/secrets", "", "{\"name\":\"s\",\"value\":\"v\"}").status == 403
+        assert http.call(.Post, "/v1/secrets/s/revisions", "", "{\"value\":\"v2\"}").status == 403
+        assert http.call(.Post, "/v1/tools", "", "{\"name\":\"t\",\"version\":\"1.0\",\"transport_kind\":\"http\"}").status == 403
+        assert http.call(.Post, "/v1/tools/t/invoke", "", "{}").status == 403
+        assert http.call(.Post, "/v1/policies/approvals/a1/resolve", "", "{\"approved\":true}").status == 403
+        assert http.call(.Post, "/v1/catalog/invoke", "", "{\"kind\":\"tool\",\"name\":\"t\"}").status == 403
+    }
+
+    // C. Basic-auth non-loopback returns 401 + WWW-Authenticate on mutating /v1/* governance endpoints.
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, W3BasicAuthCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let r1 = http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : x\"}")
+        assert r1.status == 401
+        assert w3_resp_header(r1, "WWW-Authenticate").contains("Basic")
+        assert http.call(.Post, "/v1/secrets", "", "{\"name\":\"s\",\"value\":\"v\"}").status == 401
+        assert http.call(.Post, "/v1/tools", "", "{\"name\":\"t\",\"version\":\"1.0\",\"transport_kind\":\"http\"}").status == 401
+        assert http.call(.Post, "/v1/tools/t/invoke", "", "{}").status == 401
+        assert http.call(.Post, "/v1/policies/approvals/a1/resolve", "", "{\"approved\":true}").status == 401
+        assert http.call(.Post, "/v1/catalog/invoke", "", "{\"kind\":\"tool\",\"name\":\"t\"}").status == 401
+    }
+}
+
+test "wave3_cli_fail_fast_bind_doctor_and_governance_commands" {
+    // 1. Fail-fast parse_bind_addr validation.
+    assert dagblood.cli.parse_bind_addr("127.0.0.1:8080") is .Ok(_)
+    assert dagblood.cli.parse_bind_addr("0.0.0.0:9090") is .Ok(_)
+    assert dagblood.cli.parse_bind_addr("localhost:3000") is .Ok(_)
+    assert dagblood.cli.parse_bind_addr("0.0.0.0:abc") is .Err(_)
+    assert dagblood.cli.parse_bind_addr("127.0.0.1:99999") is .Err(_)
+    assert dagblood.cli.parse_bind_addr("127.0.0.1:0") is .Err(_)
+    assert dagblood.cli.parse_bind_addr("999.0.0.1:8080") is .Err(_)
+    assert dagblood.cli.parse_bind_addr("not-an-ip:8080") is .Err(_)
+    assert dagblood.cli.parse_bind_addr("127.0.0.1") is .Err(_)
+    assert dagblood.cli.parse_bind_addr("") is .Err(_)
+
+    // 2. Single-source-of-truth effective_auth_mode.
+    assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:8080" }) == "loopback"
+    assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: "pw" }) == "basic"
+    assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", trust_forwarded_auth: true }) == "forward"
+    assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080" }) == "disabled"
+
+    // 3. positional_args skips new Wave 3 value flags.
+    let raw_args: Vec<str> = ["authority", "grant", "--parent", "c1", "--actor", "admin", "tool(*) @ * : invoke : demo"]
+    let pos = dagblood.cli.positional_args(raw_args)
+    assert pos.len() == 3
+    assert pos[0] == "authority" && pos[1] == "grant" && pos[2] == "tool(*) @ * : invoke : demo"
+
+    // 4. --json vs human-readable output formatting.
+    let raw_status = "{\"status\":\"ok\",\"engine\":\"sqlite\"}"
+    assert dagblood.cli.format_cli_output("status", "", 200, raw_status, true) == raw_status
+    assert dagblood.cli.format_cli_output("status", "", 200, raw_status, false).contains("status: ok")
+
+    let raw_wfs = "[{\"name\":\"alpha\",\"version\":\"1.0\",\"def_hash\":\"abc\"}]"
+    assert dagblood.cli.format_cli_output("workflow", "list", 200, raw_wfs, true) == raw_wfs
+    assert dagblood.cli.format_cli_output("workflow", "list", 200, raw_wfs, false).contains("alpha@1.0")
+
+    // 5. dagblood doctor PASS and FAIL diagnostics.
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs } {
+        let good_cfg = dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            env: "dev",
+            middleware: "[]",
+            mcp_servers_json: "[]",
+        }
+        assert dagblood.cli.run_doctor(good_cfg, true, 40, "mode=memory")? == 0
+        let good_out = std.sys.Stdio.Capture.stdout_text()?
+        assert good_out.contains("doctor summary: PASS")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let bad_cfg = dagblood.console.ConsoleConfig {
+            bind_addr: "0.0.0.0:abc",
+            db_path: ":memory:",
+            env: "",
+            middleware: "not-json",
+            mcp_servers_json: "{}",
+        }
+        assert dagblood.cli.run_doctor(bad_cfg, false, 0, "corrupt db")? == 1
+        let bad_out = std.sys.Stdio.Capture.stdout_text()?
+        assert bad_out.contains("FAIL  bind_addr")
+        assert bad_out.contains("FAIL  auth")
+        assert bad_out.contains("WARN  DAGBLOOD_ENV")
+        assert bad_out.contains("FAIL  DAGBLOOD_MIDDLEWARE")
+        assert bad_out.contains("FAIL  DAGBLOOD_MCP_SERVERS")
+        assert bad_out.contains("FAIL  sqlite_schema")
+        assert bad_out.contains("doctor summary: FAIL")
+    }
+
+    // 6. Adaptive-backoff synchronous HTTP trigger `/api/*path` still completes cleanly.
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+        dagblood.store.migrate()?
+        let echo_wf = "{\"name\":\"w3echo\",\"version\":\"1.0\",\"triggers\":[{\"id\":\"w3echo-t\",\"kind\":\"http\",\"config\":{\"method\":\"POST\",\"path\":\"w3-echo\",\"timeout\":\"5s\"}}],\"steps\":[{\"id\":\"resp\",\"type\":\"respond\",\"config\":{\"status\":200,\"content_type\":\"application/json\",\"body_from\":\"body\"}}]}"
+        assert http.call(.Post, "/v1/workflows", "", echo_wf).status == 201
+        let http_r = http.call(.Post, "/api/w3-echo", "", "{\"ping\":\"pong\"}")
+        assert http_r.status == 200
+        assert w3_resp_str(http_r).contains("pong")
+    }
+}

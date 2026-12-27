@@ -1,0 +1,905 @@
+namespace dagblood.console
+
+/// Render `/console/authority` with neutral env pill, guided grant builder, parent card dropdown,
+/// read-only dry-run policy simulator, and cross-linked policy.deny rows.
+pub fn render_authority(
+    cfg: ConsoleConfig,
+    sim_result: Option<dagblood.authority.SimulateAuthResult>,
+    now_ms: i64,
+) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let cards = dagblood.authority.list_cards(false, "")?
+    let revocations = dagblood.authority.list_revocations(100)?
+    let decisions = dagblood.authority.list_decisions("", "", 100)?
+    let stored_env = dagblood.store.app_setting_get("env", "")?.trim().clone()
+    let env_val = if !stored_env.is_empty() { stored_env } else { cfg.env.trim().clone() }
+
+    let active_n: i64 = 0
+    let revoked_n: i64 = 0
+    for c in cards {
+        if c.revoked_at_ms > 0 { revoked_n += 1 } else { active_n += 1 }
+    }
+    let allow_n: i64 = 0
+    let deny_n: i64 = 0
+    for d in decisions {
+        if d.event_type == "policy.allow" { allow_n += 1 } else { deny_n += 1 }
+    }
+
+    let b = std.text.Builder.new()
+    render_authority_summary(mut b, env_val, active_n, revoked_n, allow_n, deny_n)
+    render_authority_form(mut b, cards, cfg.readonly)
+    render_authority_simulator(mut b, sim_result)
+    render_authority_cards_table(mut b, cards, cfg.readonly, now_ms)
+    render_authority_revocations_table(mut b, revocations, now_ms)
+    render_authority_decisions_table(mut b, decisions, now_ms)
+    ("Authority", "authority", b.finish())
+}
+
+priv fn render_authority_summary(
+    mut b: std.text.Builder,
+    env_val: str,
+    active_n: i64,
+    revoked_n: i64,
+    allow_n: i64,
+    deny_n: i64,
+) {
+    let env_badge = if env_val.is_empty() {
+        "<span class=\"badge b-mute\">unset</span>".clone()
+    } else {
+        "<span class=\"badge b-run\">env</span>".clone()
+    }
+    let env_text = if env_val.is_empty() { "unset (?env fails closed)" } else { env_val }
+    b.push_str("<div class=\"kpi-grid\" aria-label=\"Authority summary\">")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--ok)\"><div class=\"kpi-top\"><span class=\"lbl\">Active Cards</span></div><div class=\"kpi\">$active_n</div><div class=\"kpi-sub\">capability grants</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--err)\"><div class=\"kpi-top\"><span class=\"lbl\">Revoked Cards</span></div><div class=\"kpi\">$revoked_n</div><div class=\"kpi-sub\">cascade-revoked</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--ok)\"><div class=\"kpi-top\"><span class=\"lbl\">Policy Allow</span></div><div class=\"kpi\">$allow_n</div><div class=\"kpi-sub\">unified events log</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--accent)\"><div class=\"kpi-top\"><span class=\"lbl\">Policy Deny</span></div><div class=\"kpi\">$deny_n</div><div class=\"kpi-sub\">unified events log</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--run)\"><div class=\"kpi-top\"><span class=\"lbl\">DAGBLOOD_ENV</span>$env_badge</div><div class=\"kpi-sub\" style=\"margin-top:8px\"><code>${dagblood.html.esc(env_text)}</code></div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--violet)\"><div class=\"kpi-top\"><span class=\"lbl\">secret.reveal</span></div><div class=\"kpi-sub\" style=\"margin-top:8px\">deny-by-default</div></div>")
+    b.push_str("</div>")
+}
+
+priv fn render_authority_form(
+    mut b: std.text.Builder,
+    cards: Vec<dagblood.store.AuthorityCardRow>,
+    readonly: bool,
+) {
+    let dis = if readonly { " disabled" } else { "" }
+    b.push_str("<section class=\"card\" aria-labelledby=\"auth-form-title\" style=\"margin-bottom:14px\">")
+    b.push_str("<div class=\"card-hdr\"><div id=\"auth-form-title\" class=\"card-title\">Issue or Derive Authority Card</div><span class=\"card-meta\">Grammar: resource-type(owner) @ recipient : operation : target · narrowing only</span></div>")
+
+    // Guided Grant Builder (populates #auth-grant and #auth-parent live via nonced console.js)
+    b.push_str("<div class=\"builder-box\">")
+    b.push_str("<div class=\"pill\" style=\"margin-bottom:6px\"><b>Guided Grant Builder</b> — pick fields below to assemble a grant expression automatically:</div>")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"auth-b-res\">Resource</label><select id=\"auth-b-res\" aria-label=\"Grant resource type\"$dis><option value=\"network\">network</option><option value=\"filesystem\">filesystem</option><option value=\"tool\">tool</option><option value=\"path\">path</option><option value=\"secret\">secret</option></select></div>")
+    b.push_str("<div class=\"field\"><label for=\"auth-b-owner\">Owner</label><input id=\"auth-b-owner\" type=\"text\" value=\"ops\" aria-label=\"Grant owner\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"auth-b-rec\">Recipient</label><input id=\"auth-b-rec\" type=\"text\" value=\"?agent\" aria-label=\"Grant recipient\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"auth-b-op\">Operation</label><select id=\"auth-b-op\" aria-label=\"Grant operation\"$dis><option value=\"http.get\">http.get</option><option value=\"http.*\">http.*</option><option value=\"invoke\">invoke</option><option value=\"read\">read</option><option value=\"write\">write</option><option value=\"reveal\">reveal</option><option value=\"*\">*</option></select></div>")
+    b.push_str("<div class=\"field\"><label for=\"auth-b-target\">Target Pattern</label><input id=\"auth-b-target\" type=\"text\" value=\"https://api.example.com/*\" aria-label=\"Grant target pattern\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"auth-parent-select\">Active Parent Card</label><select id=\"auth-parent-select\" aria-label=\"Select active parent card\"$dis><option value=\"\">(root card)</option>")
+    for c in cards {
+        if c.revoked_at_ms == 0 {
+            let cid = dagblood.html.esc(c.id)
+            let expr = dagblood.html.esc(short_id(c.grant_expr, 44))
+            b.push_str("<option value=\"$cid\">${dagblood.html.esc(short_id(c.id, 14))} · $expr</option>")
+        }
+    }
+    b.push_str("</select></div>")
+    b.push_str("</div></div>")
+
+    b.push_str("<form method=\"post\" action=\"/console/actions/authority/create\" data-on:submit=\"@post('/console/actions/authority/create', {contentType:'form'})\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"auth-grant\">Grant Expression</label><input id=\"auth-grant\" name=\"grant\" type=\"text\" required aria-label=\"Grant expression\" placeholder=\"network(ops) @ ?agent : http.get : https://api.example.com/*\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"auth-parent\">Parent Card ID (optional)</label><input id=\"auth-parent\" name=\"parent_id\" type=\"text\" aria-label=\"Parent card ID\" placeholder=\"Leave blank for root card\"$dis></div>")
+    b.push_str("</div>")
+    b.push_str("<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap\">")
+    b.push_str("<button class=\"btn-primary\" type=\"submit\" aria-label=\"Issue authority card\"$dis>Issue Card</button>")
+    if readonly {
+        b.push_str("<span class=\"pill\" role=\"status\" aria-live=\"polite\">Read-only mode: card creation and revocation are disabled.</span>")
+    } else {
+        b.push_str("<span id=\"authority-form-hint\" class=\"pill\" role=\"status\" aria-live=\"polite\">Resource types: network, filesystem, tool, path, secret · Placeholders: ?agent, ?workflow, ?env</span>")
+    }
+    b.push_str("</div></form></section>")
+}
+
+priv fn render_authority_simulator(
+    mut b: std.text.Builder,
+    sim_result: Option<dagblood.authority.SimulateAuthResult>,
+) {
+    b.push_str("<section class=\"card\" aria-labelledby=\"auth-sim-title\" style=\"margin-bottom:14px\">")
+    b.push_str("<div class=\"card-hdr\"><div id=\"auth-sim-title\" class=\"card-title\">Test Access / Simulate Policy (Dry-Run)</div><span class=\"card-meta\">Zero DB side effects · works in read-only mode · writes no events</span></div>")
+    b.push_str("<form id=\"auth-sim-form\" method=\"post\" action=\"/console/actions/authority-simulate\" data-on:submit=\"@post('/console/actions/authority-simulate', {contentType:'form'})\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"sim-actor\">Actor</label><input id=\"sim-actor\" name=\"actor\" type=\"text\" value=\"worker-1\" aria-label=\"Simulate actor\"></div>")
+    b.push_str("<div class=\"field\"><label for=\"sim-res\">Resource Type</label><select id=\"sim-res\" name=\"resource_type\" aria-label=\"Simulate resource type\"><option value=\"network\">network</option><option value=\"tool\">tool</option><option value=\"secret\">secret</option><option value=\"filesystem\">filesystem</option><option value=\"path\">path</option></select></div>")
+    b.push_str("<div class=\"field\"><label for=\"sim-op\">Operation</label><input id=\"sim-op\" name=\"operation\" type=\"text\" value=\"http.get\" aria-label=\"Simulate operation\"></div>")
+    b.push_str("<div class=\"field\"><label for=\"sim-target\">Target</label><input id=\"sim-target\" name=\"target\" type=\"text\" value=\"https://api.example.com/v1/data\" aria-label=\"Simulate target\"></div>")
+    b.push_str("<div class=\"field\"><label for=\"sim-wf\">Workflow (optional)</label><input id=\"sim-wf\" name=\"workflow\" type=\"text\" aria-label=\"Simulate workflow\"></div>")
+    b.push_str("</div>")
+    b.push_str("<button class=\"btn-ok btn-sm\" type=\"submit\" aria-label=\"Simulate policy decision\">Simulate Policy</button>")
+    b.push_str("</form>")
+    match sim_result {
+        .Some(sr) => {
+            let box_cls = if sr.allowed { "sim-box sim-allow" } else { "sim-box sim-deny" }
+            let verdict = if sr.allowed { "ALLOW" } else { "DENY" }
+            b.push_str("<div id=\"auth-sim-result\" class=\"$box_cls\" role=\"status\" aria-live=\"polite\">")
+            b.push_str("<b>$verdict</b> · reason: <code>${dagblood.html.esc(sr.reason)}</code>")
+            if !sr.matched_card_id.is_empty() {
+                b.push_str(" · matched_card_id: <code>${dagblood.html.esc(sr.matched_card_id)}</code>")
+            }
+            if !sr.blocking_layer.is_empty() {
+                b.push_str(" · blocking_layer: <code>${dagblood.html.esc(sr.blocking_layer)}</code>")
+            }
+            if !sr.suggested_grant.is_empty() {
+                let sg = dagblood.html.esc(sr.suggested_grant)
+                b.push_str("<div style=\"margin-top:6px\">Suggested grant: <code>$sg</code> <button type=\"button\" class=\"btn-sm js-copy\" value=\"$sg\">Copy Grant</button></div>")
+            }
+            b.push_str("</div>")
+        }
+        .None => ()
+    }
+    b.push_str("</section>")
+}
+
+priv fn render_authority_cards_table(
+    mut b: std.text.Builder,
+    cards: Vec<dagblood.store.AuthorityCardRow>,
+    readonly: bool,
+    now_ms: i64,
+) {
+    b.push_str("<h2>Authority Cards &amp; Grants</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Card ID</th><th>Parent</th><th>Resource</th><th>Grant Expression</th><th>Status</th><th>Created</th><th>Action</th></tr></thead><tbody>")
+    if cards.is_empty() {
+        b.push_str("<tr><td colspan=\"7\" class=\"empty\">No authority cards issued yet. Absent declarations default to unrestricted for non-reveal card ops; secret.reveal is always deny-by-default.</td></tr>")
+    } else {
+        let dis = if readonly { " disabled" } else { "" }
+        for c in cards {
+            let st_lbl = if c.revoked_at_ms > 0 { "revoked" } else { "active" }
+            let par_lbl = if c.parent_id.is_empty() { "root" } else { c.parent_id.clone() }
+            let cid_esc = dagblood.html.esc(c.id)
+            b.push_str("<tr id=\"card-$cid_esc\"><td><code>$cid_esc</code></td><td><code>${dagblood.html.esc(par_lbl)}</code></td><td><code>${dagblood.html.esc(c.resource_type)}</code></td><td><code>${dagblood.html.esc(c.grant_expr)}</code></td><td>${badge(st_lbl)}</td><td>${fmt_ts_cell(c.created_at_ms, now_ms)}</td><td style=\"white-space:nowrap\">")
+            if c.revoked_at_ms == 0 {
+                b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/authority/revoke\" data-on:submit=\"@post('/console/actions/authority/revoke', {contentType:'form'})\"><input type=\"hidden\" name=\"card_id\" value=\"$cid_esc\"><input type=\"hidden\" name=\"reason\" value=\"revoked from console\"><button class=\"btn-danger btn-sm\" type=\"submit\" aria-label=\"Revoke card $cid_esc\"$dis>Revoke</button></form>")
+            } else {
+                b.push_str("<span class=\"pill\">${fmt_ts_cell(c.revoked_at_ms, now_ms)}</span>")
+            }
+            b.push_str("</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_authority_revocations_table(
+    mut b: std.text.Builder,
+    revocations: Vec<dagblood.store.AuthorityRevocationRow>,
+    now_ms: i64,
+) {
+    b.push_str("<h2>Revocations</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Card ID</th><th>Root Card</th><th>Actor</th><th>Reason</th><th>Revoked At</th></tr></thead><tbody>")
+    if revocations.is_empty() {
+        b.push_str("<tr><td colspan=\"5\" class=\"empty\">No revocations recorded.</td></tr>")
+    } else {
+        for r in revocations {
+            b.push_str("<tr><td><code>${dagblood.html.esc(r.card_id)}</code></td><td><code>${dagblood.html.esc(r.root_card_id)}</code></td><td>${dagblood.html.esc(r.actor)}</td><td>${dagblood.html.esc(r.reason)}</td><td>${fmt_ts_cell(r.revoked_at_ms, now_ms)}</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_authority_decisions_table(
+    mut b: std.text.Builder,
+    decisions: Vec<dagblood.store.EventRow>,
+    now_ms: i64,
+) {
+    b.push_str("<h2>Recent Policy Decisions</h2><div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Seq</th><th>Decision</th><th>Run / Step</th><th>Details</th><th>At</th></tr></thead><tbody>")
+    if decisions.is_empty() {
+        b.push_str("<tr><td colspan=\"5\" class=\"empty\">No policy decisions recorded yet.</td></tr>")
+    } else {
+        for d in decisions {
+            let scope_cell = if d.run_id.is_empty() {
+                "<code>system</code>".clone()
+            } else {
+                let lbl = if d.step_id.is_empty() { d.run_id.clone() } else { "${d.run_id} / ${d.step_id}" }
+                ds_link("/console/runs/${d.run_id}", "<code>${dagblood.html.esc(lbl)}</code>")
+            }
+            let card_link = extract_card_anchor(d.payload_json)
+            b.push_str("<tr><td>#${d.seq}</td><td>${badge(d.event_type)}</td><td>$scope_cell</td><td><code>${dagblood.html.esc(d.payload_json)}</code>$card_link</td><td>${fmt_ts_cell(d.created_at_ms, now_ms)}</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn extract_card_anchor(payload_json: str) -> str {
+    let parsed: Option<dagblood.json.JsonVal> = try dagblood.json.parse(payload_json)
+    match parsed {
+        .Some(v) => {
+            let cid = v.str_or("matched_card_id", "")
+            if cid.is_empty() { "" } else { " <a href=\"#card-${dagblood.html.esc(cid)}\">card</a>" }
+        }
+        .None => ""
+    }
+}
+
+pub fn render_secrets(cfg: ConsoleConfig, now_ms: i64) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let secrets = dagblood.secrets.list_secrets()?
+    let rev_total = dagblood.store.count_table("secret_revisions")?
+    let reveals = dagblood.secrets.list_recent_reveal_events(100)?
+
+    let b = std.text.Builder.new()
+    render_secrets_summary(mut b, secrets.len().to_i64(), rev_total, reveals.len().to_i64())
+    render_secrets_forms(mut b, cfg.readonly)
+    render_secrets_table(mut b, secrets, cfg.readonly, now_ms)?
+    render_secret_reveals_table(mut b, reveals, now_ms)
+    ("Secrets", "secrets", b.finish())
+}
+
+priv fn render_secrets_summary(
+    mut b: std.text.Builder,
+    secret_n: i64,
+    rev_n: i64,
+    reveal_n: i64,
+) {
+    b.push_str("<div class=\"kpi-grid kpi-grid-5\" aria-label=\"Secrets summary\">")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--ok)\"><div class=\"kpi-top\"><span class=\"lbl\">Secrets</span></div><div class=\"kpi\">$secret_n</div><div class=\"kpi-sub\">handle-only metadata</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--run)\"><div class=\"kpi-top\"><span class=\"lbl\">Immutable Revisions</span></div><div class=\"kpi\">$rev_n</div><div class=\"kpi-sub\">pinned @revision</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--violet)\"><div class=\"kpi-top\"><span class=\"lbl\">Recent Reveals</span></div><div class=\"kpi\">$reveal_n</div><div class=\"kpi-sub\">unified events log</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--violet)\"><div class=\"kpi-top\"><span class=\"lbl\">Reveal Policy</span></div><div class=\"kpi-sub\" style=\"margin-top:8px\">deny-by-default</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--warn)\"><div class=\"kpi-top\"><span class=\"lbl\">At-Rest Mode</span></div><div class=\"kpi-sub\" style=\"margin-top:8px\"><code>0600 SQLite DB</code></div></div>")
+    b.push_str("</div>")
+}
+
+priv fn render_secrets_forms(mut b: std.text.Builder, readonly: bool) {
+    let dis = if readonly { " disabled" } else { "" }
+    b.push_str("<div class=\"panel-row\">")
+    b.push_str("<section class=\"card\" aria-labelledby=\"sec-create-title\">")
+    b.push_str("<div class=\"card-hdr\"><div id=\"sec-create-title\" class=\"card-title\">Create Secret (Revision 1)</div><span class=\"card-meta\">0600 SQLite only</span></div>")
+    b.push_str("<form method=\"post\" action=\"/console/actions/secrets/create\" data-on:submit=\"@post('/console/actions/secrets/create', {contentType:'form'})\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"sec-name\">Secret Name</label><input id=\"sec-name\" name=\"name\" type=\"text\" required aria-label=\"Secret name\" placeholder=\"prod/api-key\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"sec-value\">Secret Value</label><input id=\"sec-value\" name=\"value\" type=\"password\" autocomplete=\"off\" required aria-label=\"Secret value\" placeholder=\"Enter secret value\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"sec-desc\">Description (optional)</label><input id=\"sec-desc\" name=\"description\" type=\"text\" aria-label=\"Secret description\" placeholder=\"Purpose or owner\"$dis></div>")
+    b.push_str("</div>")
+    b.push_str("<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap\"><button class=\"btn-primary btn-sm\" type=\"submit\" aria-label=\"Create secret\"$dis>Create Secret</button>")
+    if readonly {
+        b.push_str("<span class=\"pill\" role=\"status\" aria-live=\"polite\">Read-only mode: secret creation, revisions, and reveals are disabled.</span>")
+    } else {
+        b.push_str("<span id=\"secrets-form-hint\" class=\"pill\" role=\"status\" aria-live=\"polite\">Handle: secret://&lt;name&gt;@&lt;revision&gt;</span>")
+    }
+    b.push_str("</div></form></section>")
+
+    b.push_str("<section class=\"card\" aria-labelledby=\"sec-rev-title\">")
+    b.push_str("<div class=\"card-hdr\"><div id=\"sec-rev-title\" class=\"card-title\">Append Immutable Revision</div><span class=\"card-meta\">Use Rotate (+rev) below to pre-fill</span></div>")
+    b.push_str("<form method=\"post\" action=\"/console/actions/secrets/revision\" data-on:submit=\"@post('/console/actions/secrets/revision', {contentType:'form'})\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"sec-rev-name\">Existing Secret Name</label><input id=\"sec-rev-name\" name=\"name\" type=\"text\" required aria-label=\"Existing secret name\" placeholder=\"prod/api-key\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"sec-rev-value\">New Revision Value</label><input id=\"sec-rev-value\" name=\"value\" type=\"password\" autocomplete=\"off\" required aria-label=\"New secret revision value\" placeholder=\"Enter new secret value\"$dis></div>")
+    b.push_str("</div>")
+    b.push_str("<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap\"><button class=\"btn-ok btn-sm\" type=\"submit\" aria-label=\"Append secret revision\"$dis>Add Revision</button><span class=\"pill\" role=\"status\" aria-live=\"polite\">Plaintext reveal: POST /v1/secrets/{name}/reveal</span></div>")
+    b.push_str("</form></section></div>")
+}
+
+priv fn render_secrets_table(
+    mut b: std.text.Builder,
+    secrets: Vec<dagblood.secrets.SecretMeta>,
+    readonly: bool,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let dis = if readonly { " disabled" } else { "" }
+    b.push_str("<h2>Stored Secrets &amp; Revisions</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Name</th><th>Latest Handle</th><th>Immutable Revisions</th><th>Description</th><th>Updated</th><th>Actions</th></tr></thead><tbody>")
+    if secrets.is_empty() {
+        b.push_str("<tr><td colspan=\"6\" class=\"empty\">No secrets stored yet. Create a secret above to issue an immutable secret://&lt;name&gt;@1 handle.</td></tr>")
+    } else {
+        for s in secrets {
+            let detail_opt = dagblood.secrets.get_secret(s.name)?
+            let rev_list = match detail_opt {
+                .Ok(d) => {
+                    let rb = std.text.Builder.new()
+                    for i in 0..d.revisions.len() {
+                        if i > 0 { rb.push_str(" ") }
+                        rb.push_str("<code>${dagblood.html.esc(d.revisions[i].handle)}</code>")
+                    }
+                    rb.finish()
+                }
+                .Err(_) => "<code>${dagblood.html.esc(s.handle)}</code>"
+            }
+            let desc_lbl = if s.description.is_empty() { "—" } else { s.description.clone() }
+            let name_esc = dagblood.html.esc(s.name)
+            let handle_esc = dagblood.html.esc(s.handle)
+            let curl_esc = dagblood.html.esc("curl -X POST http://127.0.0.1:8080/v1/secrets/${s.name}/reveal -H 'Content-Type: application/json' -d '{\"revision\":${s.latest_revision}}'")
+            b.push_str("<tr><td><code>$name_esc</code></td><td><code>$handle_esc</code></td><td>$rev_list</td><td>${dagblood.html.esc(desc_lbl)}</td><td>${fmt_ts_cell(s.updated_at_ms, now_ms)}</td><td style=\"white-space:nowrap\"><div class=\"row-acts\">")
+            b.push_str("<button type=\"button\" class=\"btn-sm js-copy\" value=\"$handle_esc\">Copy Handle</button>")
+            b.push_str("<button type=\"button\" class=\"btn-sm js-copy\" value=\"$curl_esc\">Copy cURL</button>")
+            b.push_str("<button type=\"button\" class=\"btn-ok btn-sm js-sec-rotate\" value=\"$name_esc\"$dis>Rotate (+rev)</button>")
+            b.push_str("</div></td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_secret_reveals_table(
+    mut b: std.text.Builder,
+    reveals: Vec<dagblood.store.EventRow>,
+    now_ms: i64,
+) {
+    b.push_str("<h2>Recent Secret Reveal Audit Events</h2><div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Seq</th><th>Event</th><th>Run / Step</th><th>Handle &amp; Metadata</th><th>At</th></tr></thead><tbody>")
+    if reveals.is_empty() {
+        b.push_str("<tr><td colspan=\"5\" class=\"empty\">No secret.revealed events recorded yet.</td></tr>")
+    } else {
+        for e in reveals {
+            let scope = if e.run_id.is_empty() { "system" } else if e.step_id.is_empty() { e.run_id.clone() } else { "${e.run_id} / ${e.step_id}" }
+            b.push_str("<tr><td>#${e.seq}</td><td>${badge(e.event_type)}</td><td><code>${dagblood.html.esc(scope)}</code></td><td><code>${dagblood.html.esc(e.payload_json)}</code></td><td>${fmt_ts_cell(e.created_at_ms, now_ms)}</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv struct ToolStepPinView {
+    workflow_name: str,
+    workflow_version: str,
+    step_id: str,
+    tool_name: str,
+    tool_version: str,
+    resolved: bool,
+}
+
+priv fn collect_workflow_tool_pins() -> Vec<ToolStepPinView> needs { sql.Db } fails { sql.Error } {
+    let wfs = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs ORDER BY name ASC".query_as<dagblood.store.WorkflowRow>()?
+    let out: Vec<ToolStepPinView> = []
+    for wf_row in wfs {
+        let wf = try { dagblood.dag.parse_workflow_json(wf_row.def_json)? } catch { _ => continue }
+        for st in wf.steps {
+            if st.tool is .Some(tp) {
+                let exists = dagblood.tools.tool_version_exists(tp.name, tp.version)?
+                out.push(ToolStepPinView {
+                    workflow_name: wf.name.clone(),
+                    workflow_version: wf.version.clone(),
+                    step_id: st.id.clone(),
+                    tool_name: tp.name.clone(),
+                    tool_version: tp.version.clone(),
+                    resolved: exists,
+                })
+            }
+        }
+    }
+    move out
+}
+
+pub fn render_tools(
+    cfg: ConsoleConfig,
+    invoke_status: str,
+    invoke_result: str,
+    invoke_err: bool,
+    now_ms: i64,
+) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let tools = dagblood.tools.list_tools()?
+    let rev_total = dagblood.store.count_table("tools_revisions")?
+    let pins = collect_workflow_tool_pins()?
+    let invokes = dagblood.tools.list_recent_invocations(50)?
+
+    let b = std.text.Builder.new()
+    render_tools_summary(mut b, tools.len().to_i64(), rev_total, pins.len().to_i64(), invokes.len().to_i64())
+    render_tools_forms(mut b, cfg.readonly, invoke_status, invoke_result, invoke_err)
+    render_tools_table(mut b, tools, cfg.readonly, now_ms)?
+    render_tool_pins_table(mut b, pins)
+    render_tool_invocations_table(mut b, invokes, now_ms)
+    ("Tools", "tools", b.finish())
+}
+
+priv fn render_tools_summary(
+    mut b: std.text.Builder,
+    tool_n: i64,
+    rev_n: i64,
+    pin_n: i64,
+    inv_n: i64,
+) {
+    b.push_str("<div class=\"kpi-grid kpi-grid-5\" aria-label=\"Tools summary\">")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--ok)\"><div class=\"kpi-top\"><span class=\"lbl\">Tools</span></div><div class=\"kpi\">$tool_n</div><div class=\"kpi-sub\">immutable registry</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--run)\"><div class=\"kpi-top\"><span class=\"lbl\">Versions</span></div><div class=\"kpi\">$rev_n</div><div class=\"kpi-sub\">BLAKE3 pinned revisions</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--violet)\"><div class=\"kpi-top\"><span class=\"lbl\">Step Pins</span></div><div class=\"kpi\">$pin_n</div><div class=\"kpi-sub\">workflow references</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--orange)\"><div class=\"kpi-top\"><span class=\"lbl\">Invocations</span></div><div class=\"kpi\">$inv_n</div><div class=\"kpi-sub\">unified events log</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--warn)\"><div class=\"kpi-top\"><span class=\"lbl\">Transports</span></div><div class=\"kpi-sub\" style=\"margin-top:8px\"><code>http · mcp · worker_group</code></div></div>")
+    b.push_str("</div>")
+}
+
+priv fn render_tools_forms(
+    mut b: std.text.Builder,
+    readonly: bool,
+    invoke_status: str,
+    invoke_result: str,
+    invoke_err: bool,
+) {
+    let dis = if readonly { " disabled" } else { "" }
+    b.push_str("<section class=\"card\" aria-labelledby=\"tool-invoke-title\" style=\"margin-bottom:14px\">")
+    b.push_str("<div class=\"card-hdr\"><div id=\"tool-invoke-title\" class=\"card-title\">Invoke Tool</div><span class=\"card-meta\">Routes through the single invoke_tool boundary (authority gate, secret handles, zero shell)</span></div>")
+    b.push_str("<form method=\"post\" action=\"/console/actions/tools/invoke\" data-on:submit=\"@post('/console/actions/tools/invoke', {contentType:'form'})\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"tool-invoke-name\">Tool Name</label><input id=\"tool-invoke-name\" name=\"name\" type=\"text\" required aria-label=\"Tool name to invoke\" placeholder=\"http.echo\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"tool-invoke-version\">Version Pin (optional)</label><input id=\"tool-invoke-version\" name=\"version\" type=\"text\" aria-label=\"Tool version pin\" placeholder=\"1.0.0 (latest if empty)\"$dis></div>")
+    b.push_str("</div>")
+    b.push_str("<div class=\"field\" style=\"margin-bottom:10px\"><label for=\"tool-invoke-args\">Arguments JSON</label><textarea id=\"tool-invoke-args\" name=\"args\" rows=\"3\" aria-label=\"Tool invocation arguments JSON\" placeholder=\"{}\"$dis>{}</textarea></div>")
+    b.push_str("<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap\">")
+    b.push_str("<button class=\"btn-primary\" type=\"submit\" aria-label=\"Invoke tool\"$dis>Invoke Tool</button>")
+    if readonly {
+        b.push_str("<span class=\"pill\" role=\"status\" aria-live=\"polite\">Read-only mode: tool registration and invocation are disabled.</span>")
+    } else if !invoke_status.is_empty() {
+        let tone = if invoke_err { "var(--err)" } else { "var(--ok)" }
+        b.push_str("<span id=\"tool-invoke-status\" class=\"pill\" role=\"status\" aria-live=\"polite\" style=\"border-color:$tone\">${dagblood.html.esc(invoke_status)}</span>")
+    } else {
+        b.push_str("<span id=\"tool-invoke-status\" class=\"pill\" role=\"status\" aria-live=\"polite\">Ready to invoke pinned tool versions.</span>")
+    }
+    b.push_str("</div>")
+    if !invoke_result.is_empty() {
+        b.push_str("<pre id=\"tool-invoke-result\" role=\"status\" aria-live=\"polite\" style=\"margin-top:10px\">${dagblood.html.esc(invoke_result)}</pre>")
+    }
+    b.push_str("</form></section>")
+
+    b.push_str("<section class=\"card\" aria-labelledby=\"tool-reg-title\" style=\"margin-bottom:14px\">")
+    b.push_str("<div class=\"card-hdr\"><div id=\"tool-reg-title\" class=\"card-title\">Register Immutable Tool Version</div><span class=\"card-meta\">Host shell transports are rejected (400); conflicting versions fail with 409</span></div>")
+    b.push_str("<form method=\"post\" action=\"/console/actions/tools/register\" data-on:submit=\"@post('/console/actions/tools/register', {contentType:'form'})\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"tool-reg-name\">Name</label><input id=\"tool-reg-name\" name=\"name\" type=\"text\" required aria-label=\"New tool name\" placeholder=\"http.echo\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"tool-reg-version\">Version</label><input id=\"tool-reg-version\" name=\"version\" type=\"text\" required aria-label=\"New tool version\" placeholder=\"1.0.0\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"tool-reg-transport\">Transport</label><select id=\"tool-reg-transport\" name=\"transport_kind\" aria-label=\"Tool transport kind\"$dis><option value=\"http\">http</option><option value=\"mcp\">mcp</option><option value=\"worker_group\">worker_group</option></select></div>")
+    b.push_str("<div class=\"field\"><label for=\"tool-reg-desc\">Description (optional)</label><input id=\"tool-reg-desc\" name=\"description\" type=\"text\" aria-label=\"Tool description\" placeholder=\"Tool summary\"$dis></div>")
+    b.push_str("</div>")
+    b.push_str("<div class=\"field\" style=\"margin-bottom:10px\"><label for=\"tool-reg-commands\">Declarative Transport Descriptor (JSON)</label><textarea id=\"tool-reg-commands\" name=\"commands\" rows=\"2\" required aria-label=\"Tool commands descriptor JSON\" placeholder=\"{&quot;url&quot;:&quot;http://127.0.0.1:9000/echo&quot;,&quot;method&quot;:&quot;POST&quot;}\"$dis></textarea></div>")
+    b.push_str("<button class=\"btn-ok\" type=\"submit\" aria-label=\"Register tool version\"$dis>Register Tool</button>")
+    b.push_str("</form></section>")
+}
+
+priv fn render_tools_table(
+    mut b: std.text.Builder,
+    tools: Vec<dagblood.tools.ToolSummary>,
+    readonly: bool,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let dis = if readonly { " disabled" } else { "" }
+    b.push_str("<h2>Registered Tools &amp; Immutable Versions</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Name</th><th>Latest</th><th>Immutable Versions (transport · hash)</th><th>Description</th><th>Updated</th><th>Actions</th></tr></thead><tbody>")
+    if tools.is_empty() {
+        b.push_str("<tr><td colspan=\"6\" class=\"empty\">No tools registered yet. Register a declarative http, mcp, or worker_group tool above.</td></tr>")
+    } else {
+        for t in tools {
+            let detail_opt = dagblood.tools.get_tool(t.name)?
+            let revs_html = match detail_opt {
+                .Ok(d) => {
+                    let rb = std.text.Builder.new()
+                    for i in 0..d.revisions.len() {
+                        if i > 0 { rb.push_str(" ") }
+                        let rv = d.revisions[i]
+                        let short_h = short_id(rv.revision_hash, 10)
+                        rb.push_str("<code>${dagblood.html.esc(rv.version)} (${dagblood.html.esc(rv.transport_kind)} · ${dagblood.html.esc(short_h)})</code>")
+                    }
+                    rb.finish()
+                }
+                .Err(_) => "<code>${dagblood.html.esc(t.latest_version)}</code>"
+            }
+            let desc_lbl = if t.description.is_empty() { "—" } else { t.description.clone() }
+            let pin_ref = dagblood.html.esc("${t.name}@${t.latest_version}")
+            b.push_str("<tr><td><code>${dagblood.html.esc(t.name)}</code></td><td><code>${dagblood.html.esc(t.latest_version)}</code></td><td>$revs_html</td><td>${dagblood.html.esc(desc_lbl)}</td><td>${fmt_ts_cell(t.updated_at_ms, now_ms)}</td><td style=\"white-space:nowrap\"><div class=\"row-acts\">")
+            b.push_str("<button type=\"button\" class=\"btn-primary btn-sm js-tool-invoke\" value=\"$pin_ref\"$dis>Invoke</button>")
+            b.push_str("<button type=\"button\" class=\"btn-sm js-copy\" value=\"$pin_ref\">Copy</button>")
+            b.push_str("</div></td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_tool_pins_table(
+    mut b: std.text.Builder,
+    pins: Vec<ToolStepPinView>,
+) {
+    b.push_str("<h2>Workflow Step Pins</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Workflow</th><th>Step</th><th>Pinned Tool</th><th>Status</th></tr></thead><tbody>")
+    if pins.is_empty() {
+        b.push_str("<tr><td colspan=\"4\" class=\"empty\">No workflow steps pin a versioned tool yet.</td></tr>")
+    } else {
+        for p in pins {
+            let wlink = ds_link("/console/workflows/${p.workflow_name}", "<code>${dagblood.html.esc(p.workflow_name)}@${dagblood.html.esc(p.workflow_version)}</code>")
+            let st_badge = if p.resolved { badge("completed") } else { badge("failed") }
+            b.push_str("<tr><td>$wlink</td><td><code>${dagblood.html.esc(p.step_id)}</code></td><td><code>${dagblood.html.esc(p.tool_name)}@${dagblood.html.esc(p.tool_version)}</code></td><td>$st_badge</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_tool_invocations_table(
+    mut b: std.text.Builder,
+    invokes: Vec<dagblood.store.EventRow>,
+    now_ms: i64,
+) {
+    b.push_str("<h2>Recent Tool Invocations</h2><div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Seq</th><th>Event</th><th>Run / Step</th><th>Metadata (Redacted)</th><th>At</th></tr></thead><tbody>")
+    if invokes.is_empty() {
+        b.push_str("<tr><td colspan=\"5\" class=\"empty\">No tool.invoked events recorded yet.</td></tr>")
+    } else {
+        for e in invokes {
+            let scope = if e.run_id.is_empty() { "host" } else if e.step_id.is_empty() { e.run_id.clone() } else { "${e.run_id} / ${e.step_id}" }
+            b.push_str("<tr><td>#${e.seq}</td><td>${badge(e.event_type)}</td><td><code>${dagblood.html.esc(scope)}</code></td><td><code>${dagblood.html.esc(e.payload_json)}</code></td><td>${fmt_ts_cell(e.created_at_ms, now_ms)}</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+pub fn render_policies(cfg: ConsoleConfig, now_ms: i64) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let env_mw_raw = dagblood.policy.active_env_middleware_json()?
+    let env_specs = match dagblood.policy.parse_middleware_list(env_mw_raw) {
+        .Ok(xs) => xs
+        .Err(_) => []
+    }
+    let approvals = dagblood.policy.list_policy_approvals(false, 100)?
+    let pending_n: i64 = 0
+    for a in approvals {
+        if a.status == "pending" { pending_n += 1 }
+    }
+    let decisions = dagblood.policy.list_policy_decisions("", 50)?
+    let wf_rows = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs ORDER BY name ASC".query_as<dagblood.store.WorkflowRow>()?
+    let tool_rows = sql"SELECT name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms FROM tools_revisions ORDER BY name ASC, version DESC".query_as<dagblood.store.ToolRevisionRow>()?
+    let usage_calls = sql"SELECT coalesce(sum(calls), 0) FROM usage_ledger".scalar<i64>()?
+
+    let b = std.text.Builder.new()
+    render_policies_summary(mut b, env_specs.len().to_i64(), pending_n, decisions.len().to_i64(), usage_calls)
+    render_policies_env_card(mut b, env_mw_raw, env_specs.len().to_i64())
+    render_policies_builder(mut b)
+    render_policies_approvals_table(mut b, approvals, cfg.readonly)
+    render_policies_declarations_table(mut b, wf_rows, tool_rows)
+    render_policies_decisions_table(mut b, decisions, now_ms)
+    ("Policies", "policies", b.finish())
+}
+
+priv fn render_policies_summary(
+    mut b: std.text.Builder,
+    env_n: i64,
+    pending_n: i64,
+    dec_n: i64,
+    usage_calls: i64,
+) {
+    b.push_str("<div class=\"kpi-grid kpi-grid-5\" aria-label=\"Policies summary\">")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--run)\"><div class=\"kpi-top\"><span class=\"lbl\">Chain Order</span></div><div class=\"kpi-sub\" style=\"margin-top:8px\"><code>env &rarr; workflow/tool &rarr; tool</code></div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--violet)\"><div class=\"kpi-top\"><span class=\"lbl\">Env Rules</span></div><div class=\"kpi\">$env_n</div><div class=\"kpi-sub\"><code>DAGBLOOD_MIDDLEWARE</code></div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--warn)\"><div class=\"kpi-top\"><span class=\"lbl\">Pending Approvals</span></div><div class=\"kpi\">$pending_n</div><div class=\"kpi-sub\">single-use CAS</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--ok)\"><div class=\"kpi-top\"><span class=\"lbl\">Decisions</span></div><div class=\"kpi\">$dec_n</div><div class=\"kpi-sub\">unified events log</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--orange)\"><div class=\"kpi-top\"><span class=\"lbl\">Metered Calls</span></div><div class=\"kpi\">$usage_calls</div><div class=\"kpi-sub\">usage_ledger core</div></div>")
+    b.push_str("</div>")
+}
+
+priv fn render_policies_env_card(
+    mut b: std.text.Builder,
+    env_mw_raw: str,
+    env_n: i64,
+) {
+    b.push_str("<section class=\"card\" aria-labelledby=\"pol-env-title\" style=\"margin-bottom:14px\">")
+    b.push_str("<div class=\"card-hdr\"><div id=\"pol-env-title\" class=\"card-title\">Active Middleware Chain</div><span class=\"card-meta\">Fixed host-enforced order: <code>env &rarr; workflow/tool &rarr; tool</code></span></div>")
+    if env_n == 0 {
+        b.push_str("<p class=\"empty\" role=\"status\" aria-live=\"polite\">No env-level middleware configured (<code>DAGBLOOD_MIDDLEWARE=[]</code>). Built-ins: <code>approval</code>, <code>redaction</code>, <code>rate_limit</code>, <code>path_policy</code>, <code>budget</code>.</p>")
+    } else {
+        b.push_str("<p class=\"pill\" role=\"status\" aria-live=\"polite\">Active env rules: <b>$env_n</b></p><pre>${dagblood.html.esc(env_mw_raw)}</pre>")
+    }
+    b.push_str("</section>")
+}
+
+priv fn render_policies_builder(mut b: std.text.Builder) {
+    b.push_str("<section class=\"card\" aria-labelledby=\"pol-builder-title\" style=\"margin-bottom:14px\">")
+    b.push_str("<div class=\"card-hdr\"><div id=\"pol-builder-title\" class=\"card-title\">Middleware Chain Builder</div><span class=\"card-meta\">Assemble &amp; copy a validated <code>DAGBLOOD_MIDDLEWARE</code> snippet</span></div>")
+    b.push_str("<div class=\"chips\" aria-label=\"Add middleware rule\">")
+    b.push_str("<button type=\"button\" class=\"chip js-mw-add\" value=\"approval\">+ approval</button>")
+    b.push_str("<button type=\"button\" class=\"chip js-mw-add\" value=\"redaction\">+ redaction</button>")
+    b.push_str("<button type=\"button\" class=\"chip js-mw-add\" value=\"rate_limit\">+ rate_limit</button>")
+    b.push_str("<button type=\"button\" class=\"chip js-mw-add\" value=\"path_policy\">+ path_policy</button>")
+    b.push_str("<button type=\"button\" class=\"chip js-mw-add\" value=\"budget\">+ budget</button>")
+    b.push_str("<button type=\"button\" class=\"btn-sm\" id=\"mw-builder-clear\">Clear</button>")
+    b.push_str("</div>")
+    b.push_str("<pre id=\"mw-builder-out\">DAGBLOOD_MIDDLEWARE='[]'</pre>")
+    b.push_str("<button type=\"button\" class=\"btn-ok btn-sm\" id=\"mw-builder-copy\">Copy DAGBLOOD_MIDDLEWARE</button>")
+    b.push_str("</section>")
+}
+
+priv fn render_policies_approvals_table(
+    mut b: std.text.Builder,
+    approvals: Vec<dagblood.policy.PolicyApprovalView>,
+    readonly: bool,
+) {
+    let dis = if readonly { " disabled" } else { "" }
+    b.push_str("<h2>Policy Approvals</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>ID</th><th>Status</th><th>Stage / Middleware</th><th>Run / Step</th><th>Reason</th><th>Actions</th></tr></thead><tbody>")
+    if approvals.is_empty() {
+        b.push_str("<tr><td colspan=\"6\" class=\"empty\">No policy approvals recorded yet.</td></tr>")
+    } else {
+        for a in approvals {
+            let scope = if a.run_id.is_empty() { "host" } else if a.step_id.is_empty() { a.run_id.clone() } else { "${a.run_id} / ${a.step_id}" }
+            let aid_esc = dagblood.html.esc(a.id)
+            b.push_str("<tr><td><code>$aid_esc</code></td><td>${badge(a.status)}</td><td><code>${dagblood.html.esc(a.stage)}:${dagblood.html.esc(a.middleware)}</code></td><td><code>${dagblood.html.esc(scope)}</code></td><td>${dagblood.html.esc(a.reason)}</td><td style=\"white-space:nowrap\">")
+            if a.status == "pending" {
+                b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/policies/resolve\" data-on:submit=\"@post('/console/actions/policies/resolve', {contentType:'form'})\"><input type=\"hidden\" name=\"approval_id\" value=\"$aid_esc\"><input type=\"hidden\" name=\"action\" value=\"approve\"><button class=\"btn-ok btn-sm\" type=\"submit\" aria-label=\"Approve policy request $aid_esc\"$dis>Approve</button></form> ")
+                b.push_str("<form class=\"inline\" method=\"post\" action=\"/console/actions/policies/resolve\" data-on:submit=\"@post('/console/actions/policies/resolve', {contentType:'form'})\"><input type=\"hidden\" name=\"approval_id\" value=\"$aid_esc\"><input type=\"hidden\" name=\"action\" value=\"reject\"><button class=\"btn-danger btn-sm\" type=\"submit\" aria-label=\"Reject policy request $aid_esc\"$dis>Reject</button></form>")
+            } else {
+                b.push_str("<span class=\"pill\">${dagblood.html.esc(a.resolved_by)}</span>")
+            }
+            b.push_str("</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_policies_declarations_table(
+    mut b: std.text.Builder,
+    wf_rows: Vec<dagblood.store.WorkflowRow>,
+    tool_rows: Vec<dagblood.store.ToolRevisionRow>,
+) {
+    b.push_str("<h2>Workflow &amp; Tool Middleware Declarations</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Stage</th><th>Target</th><th>Middleware Spec</th></tr></thead><tbody>")
+    let wrote_any = false
+    for w in wf_rows {
+        let mw_j = try {
+            let wf = dagblood.dag.parse_workflow_json(w.def_json)?
+            wf.middleware_json
+        } catch { _ => "[]" }
+        if mw_j.trim() != "[]" && !mw_j.trim().is_empty() {
+            wrote_any = true
+            b.push_str("<tr><td><code>workflow</code></td><td><code>${dagblood.html.esc(w.name)}@${dagblood.html.esc(w.version)}</code></td><td><code>${dagblood.html.esc(mw_j)}</code></td></tr>")
+        }
+    }
+    for tr in tool_rows {
+        if tr.middleware_json.trim() != "[]" && !tr.middleware_json.trim().is_empty() {
+            wrote_any = true
+            b.push_str("<tr><td><code>tool</code></td><td><code>${dagblood.html.esc(tr.name)}@${dagblood.html.esc(tr.version)}</code></td><td><code>${dagblood.html.esc(tr.middleware_json)}</code></td></tr>")
+        }
+    }
+    if !wrote_any {
+        b.push_str("<tr><td colspan=\"3\" class=\"empty\">No workflow or tool middleware declarations configured yet.</td></tr>")
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_policies_decisions_table(
+    mut b: std.text.Builder,
+    decisions: Vec<dagblood.store.EventRow>,
+    now_ms: i64,
+) {
+    b.push_str("<h2>Recent Policy Decisions</h2><div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Seq</th><th>Event</th><th>Run / Step</th><th>Metadata (Redacted)</th><th>At</th></tr></thead><tbody>")
+    if decisions.is_empty() {
+        b.push_str("<tr><td colspan=\"5\" class=\"empty\">No policy middleware decisions recorded yet.</td></tr>")
+    } else {
+        for e in decisions {
+            let scope = if e.run_id.is_empty() { "host" } else if e.step_id.is_empty() { e.run_id.clone() } else { "${e.run_id} / ${e.step_id}" }
+            b.push_str("<tr><td>#${e.seq}</td><td>${badge(e.event_type)}</td><td><code>${dagblood.html.esc(scope)}</code></td><td><code>${dagblood.html.esc(e.payload_json)}</code></td><td>${fmt_ts_cell(e.created_at_ms, now_ms)}</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+pub fn render_usage(query: str, now_ms: i64) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let run_f = dagblood.html.query_param(query, "run_id") ?? ""
+    let wf_f = dagblood.html.query_param(query, "workflow") ?? ""
+    let step_f = dagblood.html.query_param(query, "step_id") ?? ""
+    let totals = dagblood.metering.usage_totals_with_fuel(run_f, wf_f, step_f)?
+    let by_wf = dagblood.metering.usage_by_workflow(run_f, wf_f, step_f)?
+    let by_run = dagblood.metering.usage_by_run(run_f, wf_f, step_f)?
+    let by_step = dagblood.metering.usage_by_step(run_f, wf_f, step_f)?
+    let by_iter = dagblood.metering.usage_by_iteration(run_f, wf_f, step_f)?
+    let warnings = dagblood.metering.list_budget_warnings(run_f, wf_f, step_f, 50)?
+
+    let b = std.text.Builder.new()
+    b.push_str("<p class=\"pill\" role=\"status\" aria-live=\"polite\">Attributed rollups from <code>usage_ledger</code> (fuel = iterations + calls, not CPU instructions).</p>")
+    b.push_str("<nav class=\"jump-pills\" aria-label=\"Usage sections\">")
+    b.push_str("<button type=\"button\" class=\"chip usage-tab act\" value=\"all\">Overview</button>")
+    b.push_str("<button type=\"button\" class=\"chip usage-tab\" value=\"wf\">Workflows (${by_wf.len()})</button>")
+    b.push_str("<button type=\"button\" class=\"chip usage-tab\" value=\"runs\">Runs (${by_run.len()})</button>")
+    b.push_str("<button type=\"button\" class=\"chip usage-tab\" value=\"steps\">Steps &amp; Iterations (${by_step.len() + by_iter.len()})</button>")
+    b.push_str("<button type=\"button\" class=\"chip usage-tab\" value=\"warn\">Warnings (${warnings.len()})</button>")
+    b.push_str("</nav>")
+    render_usage_kpis(mut b, totals, warnings.len().to_i64())
+    if by_wf.is_empty() && by_run.is_empty() && warnings.is_empty() {
+        b.push_str("<div class=\"card\" style=\"margin-bottom:14px\"><div class=\"card-hdr\"><div class=\"card-title\">Get Started with Usage Metering</div><button type=\"button\" class=\"btn-sm js-copy\" value=\"dagblood usage --json\">Copy CLI Hint</button></div><p class=\"pill\">Query rollups anytime with <code>dagblood usage --json</code> or report step metering via <code>POST /v1/tasks/{id}/usage</code>.</p></div>")
+    }
+    render_usage_by_workflow(mut b, by_wf)
+    render_usage_by_run(mut b, by_run)
+    render_usage_by_step_iter(mut b, by_step, by_iter)
+    render_usage_warnings(mut b, warnings, now_ms)
+    ("Usage", "usage", b.finish())
+}
+
+priv fn render_usage_kpis(mut b: std.text.Builder, t: dagblood.metering.GlobalUsageTotals, warn_n: i64) {
+    b.push_str("<div class=\"kpi-grid\" aria-label=\"Usage summary\">")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--run)\"><div class=\"kpi-top\"><span class=\"lbl\">Tokens</span></div><div class=\"kpi\">${t.tokens}</div><div class=\"kpi-sub\">usage_ledger sum</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--violet)\"><div class=\"kpi-top\"><span class=\"lbl\">Cost</span></div><div class=\"kpi\">${t.cost}</div><div class=\"kpi-sub\">attributed spend</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--ok)\"><div class=\"kpi-top\"><span class=\"lbl\">Bytes</span></div><div class=\"kpi\">${t.bytes}</div><div class=\"kpi-sub\">payload bytes</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--orange)\"><div class=\"kpi-top\"><span class=\"lbl\">Calls</span></div><div class=\"kpi\">${t.calls}</div><div class=\"kpi-sub\">tool &amp; model calls</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--run)\"><div class=\"kpi-top\"><span class=\"lbl\">Fuel</span></div><div class=\"kpi\">${t.fuel}</div><div class=\"kpi-sub\">iterations + calls (not CPU)</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--warn)\"><div class=\"kpi-top\"><span class=\"lbl\">Budget Warnings</span></div><div class=\"kpi\">$warn_n</div><div class=\"kpi-sub\">warn / force / quota</div></div>")
+    b.push_str("</div>")
+}
+
+priv fn render_usage_by_workflow(mut b: std.text.Builder, rows: Vec<dagblood.metering.WorkflowUsageRow>) {
+    b.push_str("<section id=\"usage-sec-wf\"><h2>By Workflow</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Workflow</th><th>Tokens</th><th>Cost</th><th>Bytes</th><th>Calls</th><th>Iterations</th><th>Fuel</th></tr></thead><tbody>")
+    if rows.is_empty() {
+        b.push_str("<tr><td colspan=\"7\" class=\"empty\">No workflow usage recorded yet.</td></tr>")
+    } else {
+        for r in rows {
+            let wf = if r.workflow_name.is_empty() { "host" } else { r.workflow_name.clone() }
+            b.push_str("<tr><td><code>${dagblood.html.esc(wf)}</code></td><td>${r.tokens}</td><td>${r.cost}</td><td>${r.bytes}</td><td>${r.calls}</td><td>${r.iterations}</td><td>${r.fuel}</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div></section>")
+}
+
+priv fn render_usage_by_run(mut b: std.text.Builder, rows: Vec<dagblood.metering.RunUsageRow>) {
+    b.push_str("<section id=\"usage-sec-runs\"><h2>By Run</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Run</th><th>Workflow</th><th>Tokens</th><th>Cost</th><th>Bytes</th><th>Calls</th><th>Fuel</th><th>Effective Quotas (T/C/Cl/B)</th></tr></thead><tbody>")
+    if rows.is_empty() {
+        b.push_str("<tr><td colspan=\"8\" class=\"empty\">No run usage recorded yet.</td></tr>")
+    } else {
+        for r in rows {
+            let rid = dagblood.html.esc(r.run_id)
+            let wf = dagblood.html.esc(r.workflow_name)
+            let link = if r.run_id.is_empty() { "<code>host</code>".clone() } else { ds_link("/console/runs/${r.run_id}", "<code>$rid</code>") }
+            b.push_str("<tr><td>$link</td><td><code>$wf</code></td><td>${r.tokens}</td><td>${r.cost}</td><td>${r.bytes}</td><td>${r.calls}</td><td>${r.fuel}</td><td><code>${r.quota_tokens}/${r.quota_cost}/${r.quota_calls}/${r.quota_bytes}</code></td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div></section>")
+}
+
+priv fn render_usage_by_step_iter(
+    mut b: std.text.Builder,
+    steps: Vec<dagblood.metering.StepUsageRow>,
+    iters: Vec<dagblood.metering.IterationUsageRow>,
+) {
+    b.push_str("<section id=\"usage-sec-steps\"><h2>By Step &amp; Iteration</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Scope</th><th>Run</th><th>Step</th><th>Iter</th><th>Tokens</th><th>Cost</th><th>Bytes</th><th>Calls</th><th>Fuel</th></tr></thead><tbody>")
+    if steps.is_empty() && iters.is_empty() {
+        b.push_str("<tr><td colspan=\"9\" class=\"empty\">No step or iteration usage recorded yet.</td></tr>")
+    } else {
+        for s in steps {
+            b.push_str("<tr><td><code>step</code></td><td><code>${dagblood.html.esc(s.run_id)}</code></td><td><code>${dagblood.html.esc(s.step_id)}</code></td><td>all (${s.iterations})</td><td>${s.tokens}</td><td>${s.cost}</td><td>${s.bytes}</td><td>${s.calls}</td><td>${s.fuel}</td></tr>")
+        }
+        for it in iters {
+            b.push_str("<tr><td><code>iter</code></td><td><code>${dagblood.html.esc(it.run_id)}</code></td><td><code>${dagblood.html.esc(it.step_id)}</code></td><td>${it.iteration}</td><td>${it.tokens}</td><td>${it.cost}</td><td>${it.bytes}</td><td>${it.calls}</td><td>${it.fuel}</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div></section>")
+}
+
+priv fn render_usage_warnings(mut b: std.text.Builder, warnings: Vec<dagblood.store.EventRow>, now_ms: i64) {
+    b.push_str("<section id=\"usage-sec-warn\"><h2>Recent Budget Warnings &amp; Quota Events</h2><div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Seq</th><th>Event</th><th>Run / Step</th><th>Iter</th><th>Detail (Redacted)</th><th>At</th></tr></thead><tbody>")
+    if warnings.is_empty() {
+        b.push_str("<tr><td colspan=\"6\" class=\"empty\">No budget warnings or quota events recorded yet.</td></tr>")
+    } else {
+        for ev in warnings {
+            let scope = if ev.step_id.is_empty() { ev.run_id.clone() } else { "${ev.run_id} / ${ev.step_id}" }
+            b.push_str("<tr><td>#${ev.seq}</td><td>${badge(ev.event_type)}</td><td><code>${dagblood.html.esc(scope)}</code></td><td>${ev.iteration}</td><td><code>${dagblood.html.esc(ev.payload_json)}</code></td><td>${fmt_ts_cell(ev.created_at_ms, now_ms)}</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div></section>")
+}
+
+pub fn render_catalog(
+    cfg: ConsoleConfig,
+    invoke_status: str,
+    invoke_result: str,
+    invoke_err: bool,
+) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    let counts = dagblood.catalog.catalog_counts()?
+    let tools = dagblood.catalog.list_catalog_tools()?
+    let workflows = dagblood.catalog.list_catalog_workflows()?
+    let mcp_servers = dagblood.mcp.list_configured_mcp_servers()?
+
+    let b = std.text.Builder.new()
+    render_catalog_kpis(mut b, counts, mcp_servers.len().to_i64())
+    render_catalog_invoke_form(mut b, cfg.readonly, invoke_status, invoke_result, invoke_err)
+    render_catalog_tools_table(mut b, tools, cfg.readonly)
+    render_catalog_workflows_table(mut b, workflows.clone(), cfg.readonly)
+    render_catalog_sub_workflows_table(mut b, workflows)
+    render_catalog_mcp_table(mut b, mcp_servers)
+    ("Catalog", "catalog", b.finish())
+}
+
+priv fn render_catalog_kpis(mut b: std.text.Builder, c: dagblood.catalog.CatalogCounts, mcp_srv_n: i64) {
+    b.push_str("<div class=\"kpi-grid kpi-grid-4\" aria-label=\"Catalog summary\">")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--ok)\"><div class=\"kpi-top\"><span class=\"lbl\">Tools</span></div><div class=\"kpi\">${c.tools}</div><div class=\"kpi-sub\">immutable revisions</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--run)\"><div class=\"kpi-top\"><span class=\"lbl\">MCP Tools</span></div><div class=\"kpi\">${c.mcp_tools}</div><div class=\"kpi-sub\">$mcp_srv_n env server(s)</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--violet)\"><div class=\"kpi-top\"><span class=\"lbl\">Workflows</span></div><div class=\"kpi\">${c.workflows}</div><div class=\"kpi-sub\">registered DAGs</div></div>")
+    b.push_str("<div class=\"kpi-card\" style=\"--kc:var(--orange)\"><div class=\"kpi-top\"><span class=\"lbl\">Sub-Workflows</span></div><div class=\"kpi\">${c.sub_workflows}</div><div class=\"kpi-sub\">callable targets</div></div>")
+    b.push_str("</div>")
+}
+
+priv fn render_catalog_invoke_form(
+    mut b: std.text.Builder,
+    readonly: bool,
+    invoke_status: str,
+    invoke_result: str,
+    invoke_err: bool,
+) {
+    let dis = if readonly { " disabled" } else { "" }
+    b.push_str("<section class=\"card\" aria-labelledby=\"catalog-invoke-title\" style=\"margin-bottom:14px\">")
+    b.push_str("<div class=\"card-hdr\"><div id=\"catalog-invoke-title\" class=\"card-title\">Dynamic Invoke</div><span class=\"card-meta\">Tools route strictly through <code>invoke_tool</code>; workflows route through authority + <code>start_run</code></span></div>")
+    b.push_str("<form method=\"post\" action=\"/console/actions/catalog/invoke\" data-on:submit=\"@post('/console/actions/catalog/invoke', {contentType:'form'})\">")
+    b.push_str("<div class=\"form-grid\">")
+    b.push_str("<div class=\"field\"><label for=\"catalog-invoke-kind\">Target Kind</label><select id=\"catalog-invoke-kind\" name=\"kind\" aria-label=\"Catalog target kind\"$dis><option value=\"tool\">tool</option><option value=\"workflow\">workflow</option></select></div>")
+    b.push_str("<div class=\"field\"><label for=\"catalog-invoke-name\">Name</label><input id=\"catalog-invoke-name\" name=\"name\" type=\"text\" required aria-label=\"Catalog target name\" placeholder=\"math.add or my-workflow\"$dis></div>")
+    b.push_str("<div class=\"field\"><label for=\"catalog-invoke-version\">Version Pin (optional)</label><input id=\"catalog-invoke-version\" name=\"version\" type=\"text\" aria-label=\"Catalog tool version pin\" placeholder=\"1.0.0 (latest if empty)\"$dis></div>")
+    b.push_str("</div>")
+    b.push_str("<div class=\"field\" style=\"margin-bottom:10px\"><label for=\"catalog-invoke-args\">Arguments / Input JSON</label><textarea id=\"catalog-invoke-args\" name=\"args\" rows=\"3\" aria-label=\"Catalog invocation JSON arguments\" placeholder=\"{}\"$dis>{}</textarea></div>")
+    b.push_str("<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap\">")
+    b.push_str("<button class=\"btn-primary\" type=\"submit\" aria-label=\"Invoke catalog entry\"$dis>Invoke</button>")
+    if readonly {
+        b.push_str("<span class=\"pill\" role=\"status\" aria-live=\"polite\">Read-only mode: catalog invocation is disabled.</span>")
+    } else if !invoke_status.is_empty() {
+        let tone = if invoke_err { "var(--err)" } else { "var(--ok)" }
+        b.push_str("<span id=\"catalog-invoke-status\" class=\"pill\" role=\"status\" aria-live=\"polite\" style=\"border-color:$tone\">${dagblood.html.esc(invoke_status)}</span>")
+    } else {
+        b.push_str("<span id=\"catalog-invoke-status\" class=\"pill\" role=\"status\" aria-live=\"polite\">Ready to invoke catalog tools or workflows.</span>")
+    }
+    b.push_str("</div>")
+    if !invoke_result.is_empty() {
+        b.push_str("<pre id=\"catalog-invoke-result\" role=\"status\" aria-live=\"polite\" style=\"margin-top:10px\">${dagblood.html.esc(invoke_result)}</pre>")
+    }
+    b.push_str("</form></section>")
+}
+
+priv fn render_catalog_tools_table(
+    mut b: std.text.Builder,
+    tools: Vec<dagblood.catalog.CatalogToolEntry>,
+    readonly: bool,
+) {
+    let dis = if readonly { " disabled" } else { "" }
+    b.push_str("<h2>Tools (Including MCP Imports)</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Name</th><th>Version</th><th>Transport</th><th>Options / Input Schema</th><th>Result Schema</th><th>Description</th><th>Actions</th></tr></thead><tbody>")
+    if tools.is_empty() {
+        b.push_str("<tr><td colspan=\"7\" class=\"empty\">No tools discovered yet. Register tools via /v1/tools or DAGBLOOD_MCP_SERVERS.</td></tr>")
+    } else {
+        for t in tools {
+            let desc = if t.description.is_empty() { "—" } else { t.description.clone() }
+            let pin_ref = dagblood.html.esc("tool:${t.name}@${t.version}")
+            let copy_ref = dagblood.html.esc("${t.name}@${t.version}")
+            b.push_str("<tr><td><code>${dagblood.html.esc(t.name)}</code></td><td><code>${dagblood.html.esc(t.version)}</code></td><td>${badge(t.transport_kind)}</td><td><code>${dagblood.html.esc(t.options_json)}</code></td><td><code>${dagblood.html.esc(t.result_schema_json)}</code></td><td>${dagblood.html.esc(desc)}</td><td style=\"white-space:nowrap\"><div class=\"row-acts\"><button type=\"button\" class=\"btn-primary btn-sm js-cat-invoke\" value=\"$pin_ref\"$dis>Invoke</button><button type=\"button\" class=\"btn-sm js-copy\" value=\"$copy_ref\">Copy</button></div></td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_catalog_workflows_table(
+    mut b: std.text.Builder,
+    workflows: Vec<dagblood.catalog.CatalogWorkflowEntry>,
+    readonly: bool,
+) {
+    let dis = if readonly { " disabled" } else { "" }
+    b.push_str("<h2>Workflows</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Name</th><th>Version</th><th>Def Hash</th><th>Steps</th><th>Input Schema</th><th>Actions</th></tr></thead><tbody>")
+    if workflows.is_empty() {
+        b.push_str("<tr><td colspan=\"6\" class=\"empty\">No workflows registered yet.</td></tr>")
+    } else {
+        for w in workflows {
+            let link = ds_link("/console/workflows/${w.name}", "<code>${dagblood.html.esc(w.name)}</code>")
+            let sh = short_id(w.def_hash, 12)
+            let pin_ref = dagblood.html.esc("workflow:${w.name}@${w.version}")
+            b.push_str("<tr><td>$link</td><td><code>${dagblood.html.esc(w.version)}</code></td><td><code title=\"${dagblood.html.esc(w.def_hash)}\">${dagblood.html.esc(sh)}</code></td><td>${w.step_count}</td><td><code>${dagblood.html.esc(w.input_schema_json)}</code></td><td style=\"white-space:nowrap\"><button type=\"button\" class=\"btn-primary btn-sm js-cat-invoke\" value=\"$pin_ref\"$dis>Invoke</button></td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_catalog_sub_workflows_table(
+    mut b: std.text.Builder,
+    workflows: Vec<dagblood.catalog.CatalogWorkflowEntry>,
+) {
+    b.push_str("<h2>Sub-Workflow Targets</h2><div class=\"card\" style=\"margin-bottom:14px\"><div class=\"tbl-scroll\"><table><thead><tr><th>Target Name</th><th>Version</th><th>Def Hash</th><th>Input Schema</th><th>Referenced</th></tr></thead><tbody>")
+    if workflows.is_empty() {
+        b.push_str("<tr><td colspan=\"5\" class=\"empty\">No callable sub-workflow targets available yet.</td></tr>")
+    } else {
+        for w in workflows {
+            let sh = short_id(w.def_hash, 12)
+            let ref_lbl = if w.referenced_as_sub_workflow { "yes" } else { "available" }
+            b.push_str("<tr><td><code>${dagblood.html.esc(w.name)}</code></td><td><code>${dagblood.html.esc(w.version)}</code></td><td><code title=\"${dagblood.html.esc(w.def_hash)}\">${dagblood.html.esc(sh)}</code></td><td><code>${dagblood.html.esc(w.input_schema_json)}</code></td><td>${badge(ref_lbl)}</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}
+
+priv fn render_catalog_mcp_table(
+    mut b: std.text.Builder,
+    servers: Vec<dagblood.mcp.McpServerConfig>,
+) {
+    b.push_str("<h2>Configured MCP Servers (Env-Only)</h2><div class=\"card\"><div class=\"tbl-scroll\"><table><thead><tr><th>Server</th><th>Endpoint URL</th><th>Imported Tools</th></tr></thead><tbody>")
+    if servers.is_empty() {
+        b.push_str("<tr><td colspan=\"3\" class=\"empty\">No MCP servers configured (<code>DAGBLOOD_MCP_SERVERS=[]</code>). JSON-RPC 2.0 export endpoint is available at <code>POST /mcp</code>.</td></tr>")
+    } else {
+        for srv in servers {
+            let names: Vec<str> = []
+            for t in srv.tools {
+                names.push("${srv.name}.${t.name}@${t.version}")
+            }
+            let summary = if names.is_empty() { "—" } else { dagblood.json.str_array_json(names) }
+            b.push_str("<tr><td><code>${dagblood.html.esc(srv.name)}</code></td><td><code>${dagblood.html.esc(srv.url)}</code></td><td><code>${dagblood.html.esc(summary)}</code></td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></div></div>")
+}

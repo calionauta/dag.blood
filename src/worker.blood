@@ -15,6 +15,89 @@ pub struct TaskContext {
     pub agent_loop: bool,
     pub state_max_bytes: u64,
     pub catalog_json: str = "{}",
+    pub task_id: i64 = 0,
+    pub worker_id: str = "",
+}
+
+/// Extend this task's lease only when the `(claim_epoch, dispatch_nonce)` fence still matches.
+pub fn TaskContext.heartbeat(
+    ctx: TaskContext,
+    extend_ms: i64,
+    now_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if ctx.task_id <= 0 || ctx.worker_id.is_empty() {
+        return false
+    }
+    let matches = sql"SELECT count(*) FROM task_queue WHERE id = ${ctx.task_id} AND claimed_by = ${ctx.worker_id} AND claim_epoch = ${ctx.claim_epoch} AND dispatch_nonce = ${ctx.dispatch_nonce} AND status = ${"claimed"}".scalar<i64>()?
+    if matches == 0 {
+        return false
+    }
+    dagblood.store.heartbeat_task(ctx.task_id, ctx.worker_id, extend_ms, now_ms)?
+}
+
+/// Record or replay a deterministic effect using this task's fence and iteration automatically.
+pub fn TaskContext.record_effect(
+    ctx: TaskContext,
+    effect_key: str,
+    result_json: str,
+    now_ms: i64,
+) -> Result<dagblood.effects.RecordEffectResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    dagblood.effects.record_or_replay(dagblood.effects.RecordEffectRequest {
+        run_id: ctx.run_id.clone(),
+        step_id: ctx.step_id.clone(),
+        iteration: ctx.iteration,
+        effect_key: effect_key.clone(),
+        surface: "worker",
+        claim_epoch: ctx.claim_epoch,
+        result_json: result_json.clone(),
+    }, now_ms)?
+}
+
+/// Idempotently append a typed stream event into the run's unified `events` log.
+pub fn TaskContext.append_stream(
+    ctx: TaskContext,
+    idempotency_key: str,
+    event_type: str,
+    payload_json: str,
+    now_ms: i64 = 0,
+) -> Result<dagblood.streams.StreamAppendResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let actor = if ctx.worker_id.is_empty() { "worker" } else { ctx.worker_id.clone() }
+    dagblood.streams.append_stream_event(
+        ctx.run_id.clone(),
+        idempotency_key,
+        event_type,
+        payload_json,
+        "worker",
+        actor,
+        ctx.step_id.clone(),
+        ctx.attempt,
+        ctx.iteration,
+        now_ms,
+    )?
+}
+
+/// Record usage metrics for this step iteration and immediately evaluate budgets/quotas.
+pub fn TaskContext.report_usage(
+    ctx: TaskContext,
+    tokens: i64,
+    cost: f64,
+    bytes: i64,
+    calls: i64,
+    now_ms: i64,
+) -> Result<dagblood.metering.BudgetEvalResult, dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    dagblood.metering.record_usage(
+        ctx.run_id.clone(),
+        ctx.workflow_name.clone(),
+        ctx.step_id.clone(),
+        ctx.iteration,
+        tokens,
+        cost,
+        bytes,
+        calls,
+        "worker",
+        now_ms,
+    )?
+    dagblood.metering.evaluate_run_budgets_and_quotas(ctx.run_id.clone(), ctx.step_id.clone(), ctx.iteration, now_ms)?
 }
 
 /// Outcome returned by a worker task handler.
@@ -35,19 +118,23 @@ pub service TaskHandler {
     fn handle(task_name: str, ctx: TaskContext) -> TaskOutcome;
 }
 
-/// Worker polling configuration.
+/// Worker polling configuration (defaults to fenced protocol `"v2"`; `"v1"` opt-in).
 pub struct WorkerConfig {
     pub worker_id: str,
     pub task_names: Vec<str> = [],
     pub worker_groups: Vec<str> = [],
     pub lease_ms: i64 = 30_000,
     pub grants: Option<Vec<str>> = .None,
+    pub protocol_version: str = "v2",
 }
 
-/// Validate a worker configuration (rejects malformed or unknown grant declarations fail-fast).
+/// Validate a worker configuration (rejects malformed grants or unknown protocol versions fail-fast).
 pub fn validate_worker_config(cfg: WorkerConfig) -> Result<Option<str>, dagblood.errors.EngineError> {
     if cfg.worker_id.trim().is_empty() {
         return .Err(dagblood.errors.EngineError.bad_request("worker_id must not be empty"))
+    }
+    if cfg.protocol_version != "v1" && cfg.protocol_version != "v2" {
+        return .Err(dagblood.errors.EngineError.bad_request("unknown worker protocol_version '${cfg.protocol_version}'"))
     }
     match cfg.grants {
         .None => .Ok(.None)
@@ -97,44 +184,46 @@ pub fn task_context_from_row(row: dagblood.store.TaskRow) -> TaskContext {
         agent_loop,
         state_max_bytes,
         catalog_json,
+        task_id: row.id,
+        worker_id: row.claimed_by.clone(),
     }
 }
 
 /// Poll SQLite once, execute the claimed task through `TaskHandler`, and commit its outcome.
-/// Returns `true` if a task was claimed and executed.
-pub fn poll_once(
+/// Surfaces validation and outcome-commit errors explicitly.
+pub fn poll_once_checked(
     cfg: WorkerConfig,
     now_ms: i64,
-) -> bool needs { sql.Db, std.sys.Random, TaskHandler } fails { sql.Error } {
+) -> Result<bool, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, TaskHandler } fails { sql.Error } {
     let grants_json_opt = match validate_worker_config(cfg) {
         .Ok(opt) => opt
-        .Err(_) => {
+        .Err(e) => {
             let _ = dagblood.authority.authorize(dagblood.authority.AuthRequest {
                 actor: cfg.worker_id.clone(),
                 resource_type: "invalid_worker_grants",
                 operation: "worker.register",
                 target: cfg.worker_id.clone(),
             }, now_ms)?
-            return false
+            return .Err(e)
         }
     }
     let groups_json = dagblood.json.str_array_json(cfg.worker_groups)
     let tasks_json = dagblood.json.str_array_json(cfg.task_names)
-    dagblood.store.upsert_worker(cfg.worker_id, groups_json, tasks_json, 0, now_ms, "v1", grants_json_opt)?
+    dagblood.store.upsert_worker(cfg.worker_id, groups_json, tasks_json, 0, now_ms, cfg.protocol_version, grants_json_opt)?
     let claimed_opt = dagblood.store.claim_next_task(cfg.worker_id, cfg.task_names, cfg.worker_groups, cfg.lease_ms, now_ms)?
-    let .Some(row) = claimed_opt else { return false }
+    let .Some(row) = claimed_opt else { return .Ok(false) }
 
     let ctx = task_context_from_row(row)
     let outcome = TaskHandler.handle(row.task_name, ctx)
-    match outcome {
+    let commit_res = match outcome {
         .Complete { output_json } => {
-            let _ = dagblood.engine.complete_step(row.run_id, row.step_id, row.dispatch_nonce, output_json, now_ms, row.claim_epoch)?
+            dagblood.engine.complete_step(row.run_id, row.step_id, row.dispatch_nonce, output_json, now_ms, row.claim_epoch)?
         }
         .Fail { error } => {
-            let _ = dagblood.engine.fail_step(row.run_id, row.step_id, row.dispatch_nonce, error, now_ms, row.claim_epoch)?
+            dagblood.engine.fail_step(row.run_id, row.step_id, row.dispatch_nonce, error, now_ms, row.claim_epoch)?
         }
         .Continue { output_json, state, delay_ms, until_ms, wait_input } => {
-            let _ = dagblood.engine.continue_agent_loop(
+            dagblood.engine.continue_agent_loop(
                 row.run_id,
                 row.step_id,
                 row.dispatch_nonce,
@@ -148,7 +237,26 @@ pub fn poll_once(
             )?
         }
     }
-    true
+    match commit_res {
+        .Ok(()) => .Ok(true)
+        .Err(e) => {
+            let err_payload = "{\"worker_id\":${dagblood.json.quote(cfg.worker_id)},\"code\":${dagblood.json.quote(e.code)},\"message\":${dagblood.json.quote(e.message)}}"
+            dagblood.store.append_event(row.run_id, row.step_id, "worker.commit_error", row.attempt, row.iteration, err_payload, now_ms)?
+            .Err(e)
+        }
+    }
+}
+
+/// Poll SQLite once, execute the claimed task through `TaskHandler`, and commit its outcome.
+/// Returns `true` if a task was claimed and executed; commit errors are recorded as `worker.commit_error` events.
+pub fn poll_once(
+    cfg: WorkerConfig,
+    now_ms: i64,
+) -> bool needs { sql.Db, std.sys.Random, TaskHandler } fails { sql.Error } {
+    match poll_once_checked(cfg, now_ms)? {
+        .Ok(ran) => ran
+        .Err(_) => false,
+    }
 }
 
 /// Drain up to `max_tasks` ready tasks + timer ticks deterministically (ideal for demos & tests).

@@ -1,0 +1,616 @@
+namespace dagblood.api
+
+// --- Authority ---
+
+/// `GET /v1/authority/cards`.
+pub fn handle_authority_cards_list(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let active_only = (dagblood.html.query_param(query, "active") ?? "") == "true"
+    let rt_filter = dagblood.html.query_param(query, "resource_type") ?? ""
+    let rows = dagblood.authority.list_cards(active_only, rt_filter)?
+    let items: Vec<str> = []
+    for c in rows {
+        items.push(authority_card_to_json(c))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `POST /v1/authority/cards` (operator write auth required).
+pub fn handle_authority_cards_create(
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let (op_actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let grant_expr = parsed.str_or("grant", parsed.str_or("expr", ""))
+    let parent_id = parsed.str_or("parent_id", "")
+    let custom_id = parsed.str_or("id", "")
+    let actor = parsed.str_or("actor", op_actor)
+    match dagblood.authority.create_card(grant_expr, parent_id, actor, now, custom_id)? {
+        .Ok(card) => json_resp(201, authority_card_to_json(card))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /v1/authority/cards/{id}/revoke` (operator write auth required).
+pub fn handle_authority_card_revoke(
+    card_id: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (op_actor, parsed) = match parse_auth_optional_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let actor = parsed.str_or("actor", op_actor)
+    let reason = parsed.str_or("reason", "revoked via API")
+    match dagblood.authority.revoke_card(card_id, actor, reason, now)? {
+        .Ok(res) => json_resp(200, "{\"revoked\":true,\"card_id\":${dagblood.json.quote(res.card_id)},\"revoked_count\":${res.revoked_ids.len()},\"revoked_ids\":${dagblood.json.str_array_json(res.revoked_ids)}}")
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `GET /v1/authority/decisions`.
+pub fn handle_authority_decisions(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let run_f = dagblood.html.query_param(query, "run_id") ?? ""
+    let dec_f = dagblood.html.query_param(query, "decision") ?? ""
+    let lim_s = dagblood.html.query_param(query, "limit") ?? "100"
+    let lim = try { std.num.parse_i64(lim_s)? } catch { _ => 100 }
+    let rows = dagblood.authority.list_decisions(run_f, dec_f, lim)?
+    let items: Vec<str> = []
+    for e in rows {
+        items.push(authority_decision_to_json(e))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+priv fn parse_opt_grants_vec(parsed: dagblood.json.JsonVal, key: str) -> Vec<str> {
+    match parsed.get(key) {
+        .Some(.Arr(arr)) => {
+            let out: Vec<str> = []
+            for item in arr {
+                if item is .Str(s) {
+                    out.push(s.clone())
+                }
+            }
+            move out
+        }
+        _ => []
+    }
+}
+
+/// `POST /v1/authority/simulate` — dry-run kernel trace with zero DB/event side effects.
+pub fn handle_authority_simulate(
+    body: str,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let parsed = match parse_json_object(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let ctx = parse_scoped_auth_ctx(parsed)?
+    let wf_grants_arg = parse_opt_grants_vec(parsed, "workflow_grants")
+    let st_grants_arg = parse_opt_grants_vec(parsed, "step_grants")
+    let wk_grants_arg = parse_opt_grants_vec(parsed, "worker_grants")
+    let req = dagblood.authority.AuthRequest {
+        run_id: ctx.run_id,
+        step_id: ctx.step_id,
+        workflow_name: ctx.workflow_name,
+        actor: ctx.actor,
+        recipient: ctx.recipient,
+        owner: ctx.owner,
+        env: parsed.str_or("env", cfg.env.clone()),
+        resource_type: parsed.str_or("resource_type", ""),
+        operation: parsed.str_or("operation", ""),
+        target: parsed.str_or("target", ""),
+        workflow_grants: move ctx.workflow_grants,
+        step_grants: move ctx.step_grants,
+        worker_grants: move ctx.worker_grants,
+    }
+    let res = dagblood.authority.simulate_authorize(req, wf_grants_arg, st_grants_arg, wk_grants_arg)?
+    json_resp(200, res.to_json())
+}
+
+// --- Secrets ---
+
+/// `GET /v1/secrets`.
+pub fn handle_secrets_list() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = dagblood.secrets.list_secrets()?
+    let items: Vec<str> = []
+    for m in rows {
+        items.push(secret_meta_to_json(m))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `POST /v1/secrets` (operator write auth required).
+pub fn handle_secrets_create(
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (op_actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let name = parsed.str_or("name", "")
+    let value = parsed.str_or("value", "")
+    let actor = parsed.str_or("actor", op_actor)
+    let desc = parsed.str_or("description", "")
+    match dagblood.secrets.create_secret(name, value, actor, now, desc)? {
+        .Ok(meta) => json_resp(201, secret_meta_to_json(meta))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `GET /v1/secrets/{name}`.
+pub fn handle_secret_get(raw_path: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let name = dagblood.secrets.decode_path_segment(dagblood.engine.normalize_path(raw_path))
+    match dagblood.secrets.get_secret(name)? {
+        .Ok(detail) => {
+            let revs: Vec<str> = []
+            for r in detail.revisions {
+                revs.push(secret_rev_to_json(r))
+            }
+            json_resp(200, "{\"secret\":${secret_meta_to_json(detail.secret)},\"revisions\":${dagblood.json.raw_array_json(revs)}}")
+        }
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /v1/secrets/*path` dispatch for nested slash-delimited secret names.
+pub fn handle_secret_post(
+    raw_path: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let p = dagblood.engine.normalize_path(raw_path)
+    if p.ends_with("/revisions") {
+        let name = dagblood.secrets.decode_path_segment(p[0..p.len() - 10].clone())
+        return handle_secret_add_revision(name, body, auth_hdr, fwd_user, cfg, now)?
+    }
+    if p.ends_with("/reveal") {
+        let name = dagblood.secrets.decode_path_segment(p[0..p.len() - 7].clone())
+        return handle_secret_reveal(name, body, now)?
+    }
+    err_resp(dagblood.errors.EngineError.not_found("expected /v1/secrets/{name}/revisions or /v1/secrets/{name}/reveal"))
+}
+
+/// `POST /v1/secrets/{name}/revisions` (operator write auth required).
+pub fn handle_secret_add_revision(
+    name: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (op_actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let value = parsed.str_or("value", "")
+    let actor = parsed.str_or("actor", op_actor)
+    match dagblood.secrets.add_secret_revision(name, value, actor, now)? {
+        .Ok(rev) => json_resp(201, secret_rev_to_json(rev))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /v1/secrets/{name}/reveal` (gated by explicit revision + authority card).
+pub fn handle_secret_reveal(name: str, body: str, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let parsed = match parse_json_object(body) {
+        .Ok(v) => v
+        .Err(r) => return r
+    }
+    let revision = match dagblood.secrets.parse_positive_revision_json(parsed) {
+        .Ok(r) => r
+        .Err(e) => return err_resp(e)
+    }
+    let ctx = parse_scoped_auth_ctx(parsed)?
+    let req = dagblood.secrets.RevealRequest {
+        name: name.clone(),
+        revision,
+        actor: ctx.actor,
+        recipient: ctx.recipient,
+        owner: ctx.owner,
+        workflow_name: ctx.workflow_name,
+        run_id: ctx.run_id,
+        step_id: ctx.step_id,
+        workflow_grants: move ctx.workflow_grants,
+        step_grants: move ctx.step_grants,
+        worker_grants: move ctx.worker_grants,
+    }
+    match dagblood.secrets.reveal_secret(req, now)? {
+        .Ok(rev) => json_resp(200, "{\"handle\":${dagblood.json.quote(rev.handle)},\"name\":${dagblood.json.quote(rev.name)},\"revision\":${rev.revision},\"value\":${dagblood.json.quote(rev.value)},\"created_at_ms\":${rev.created_at_ms}}")
+        .Err(e) => err_resp(e)
+    }
+}
+
+// --- Tools ---
+
+/// `GET /v1/tools`.
+pub fn handle_tools_list() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = dagblood.tools.list_tools()?
+    let items: Vec<str> = []
+    for s in rows {
+        items.push(dagblood.tools.summary_to_json(s))
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `POST /v1/tools` (operator write auth required).
+pub fn handle_tools_create(
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let (op_actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let transport = parsed.str_or("transport_kind", parsed.str_or("transport", ""))
+    let req = dagblood.tools.RegisterToolRequest {
+        name: parsed.str_or("name", ""),
+        version: parsed.str_or("version", ""),
+        transport_kind: transport,
+        commands_json: json_field_raw(parsed, "commands", "{}"),
+        positional_args_json: json_field_raw(parsed, "positional_args", "[]"),
+        options_json: json_field_raw(parsed, "options", "{}"),
+        constraints_json: json_field_raw(parsed, "constraints", "{}"),
+        streams_json: json_field_raw(parsed, "streams", "{}"),
+        result_schema_json: json_field_raw(parsed, "result_schema", "{}"),
+        error_cases_json: json_field_raw(parsed, "error_cases", "[]"),
+        middleware_json: json_field_raw(parsed, "middleware", "[]"),
+        description: parsed.str_or("description", ""),
+        actor: parsed.str_or("actor", op_actor),
+    }
+    match dagblood.tools.register_tool(req, now)? {
+        .Ok(res) => json_resp(if res.created { 201 } else { 200 }, dagblood.tools.revision_to_json(res.revision))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `GET /v1/tools/{name}`.
+pub fn handle_tool_get(name: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match dagblood.tools.get_tool(name)? {
+        .Ok(detail) => {
+            let revs: Vec<str> = []
+            let vers: Vec<str> = []
+            for r in detail.revisions {
+                vers.push(r.version.clone())
+                revs.push(dagblood.tools.revision_to_json(r))
+            }
+            let summary = dagblood.tools.ToolSummary {
+                name: detail.tool.name.clone(),
+                latest_version: detail.tool.latest_version.clone(),
+                latest_revision_hash: detail.tool.latest_revision_hash.clone(),
+                description: detail.tool.description.clone(),
+                created_by: detail.tool.created_by.clone(),
+                created_at_ms: detail.tool.created_at_ms,
+                updated_at_ms: detail.tool.updated_at_ms,
+                versions: move vers,
+            }
+            json_resp(200, "{\"tool\":${dagblood.tools.summary_to_json(summary)},\"revisions\":${dagblood.json.raw_array_json(revs)}}")
+        }
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `GET /v1/tools/{name}/versions/{version}`.
+pub fn handle_tool_version_get(name: str, version: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    match dagblood.tools.get_tool_version(name, version)? {
+        .Ok(rev) => json_resp(200, dagblood.tools.revision_to_json(rev))
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /v1/tools/{name}/invoke` (operator write auth required; uses `invoke_tool_with_backoff`).
+pub fn handle_tool_invoke(
+    name: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
+    let (_, parsed) = match parse_auth_optional_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let version = parsed.str_or("version", "")
+    let args_json = json_field_raw(parsed, "args", "{}")
+    let ctx = parse_scoped_auth_ctx(parsed)?
+    let req = dagblood.tools.InvokeToolRequest {
+        name: name.clone(),
+        version,
+        args_json,
+        actor: ctx.actor,
+        recipient: ctx.recipient,
+        owner: ctx.owner,
+        env: cfg.env.clone(),
+        workflow_name: ctx.workflow_name,
+        run_id: ctx.run_id,
+        step_id: ctx.step_id,
+        workflow_grants: move ctx.workflow_grants,
+        step_grants: move ctx.step_grants,
+        worker_grants: move ctx.worker_grants,
+        priority: parsed.i64_or("priority", 0),
+        idempotency_key: parsed.str_or("idempotency_key", ""),
+    }
+    match dagblood.tools.invoke_tool_with_backoff(req, now)? {
+        .Ok(res) => json_resp(res.status, res.body_json)
+        .Err(e) => err_resp(e)
+    }
+}
+
+// --- Policies ---
+
+/// `GET /v1/policies`.
+pub fn handle_policies_get(cfg: dagblood.console.ConsoleConfig) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let _ = cfg
+    let env_mw = dagblood.policy.active_env_middleware_json()?
+    let wf_rows = sql"SELECT name, version, def_hash, def_json, created_at_ms, updated_at_ms FROM workflow_defs ORDER BY name ASC".query_as<dagblood.store.WorkflowRow>()?
+    let wf_items: Vec<str> = []
+    for w in wf_rows {
+        let mw_j = try {
+            let wf = dagblood.dag.parse_workflow_json(w.def_json)?
+            wf.middleware_json
+        } catch { _ => "[]" }
+        wf_items.push("{\"workflow\":${dagblood.json.quote(w.name)},\"version\":${dagblood.json.quote(w.version)},\"middleware\":$mw_j}")
+    }
+    let tool_rows = sql"SELECT name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms FROM tools_revisions ORDER BY name ASC, version DESC".query_as<dagblood.store.ToolRevisionRow>()?
+    let tool_items: Vec<str> = []
+    for tr in tool_rows {
+        tool_items.push("{\"tool\":${dagblood.json.quote(tr.name)},\"version\":${dagblood.json.quote(tr.version)},\"middleware\":${tr.middleware_json}}")
+    }
+    let approvals = dagblood.policy.list_policy_approvals(true, 100)?
+    let apr_items: Vec<str> = []
+    for a in approvals {
+        apr_items.push(dagblood.policy.approval_view_to_json(a))
+    }
+    let body = "{\"order\":[\"env\",\"workflow\",\"tool\"],\"env_middleware\":$env_mw,\"workflows\":${dagblood.json.raw_array_json(wf_items)},\"tools\":${dagblood.json.raw_array_json(tool_items)},\"pending_approvals\":${dagblood.json.raw_array_json(apr_items)}}"
+    json_resp(200, body)
+}
+
+/// `GET /v1/policies/decisions`.
+pub fn handle_policies_decisions(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let run_f = dagblood.html.query_param(query, "run_id") ?? ""
+    let lim_s = dagblood.html.query_param(query, "limit") ?? "100"
+    let lim = try { std.num.parse_i64(lim_s)? } catch { _ => 100 }
+    let rows = dagblood.policy.list_policy_decisions(run_f, lim)?
+    let items: Vec<str> = []
+    for e in rows {
+        let payload = if e.payload_json.is_empty() { "null" } else { e.payload_json }
+        items.push("{\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"event_type\":${dagblood.json.quote(e.event_type)},\"iteration\":${e.iteration},\"payload\":$payload,\"created_at_ms\":${e.created_at_ms}}")
+    }
+    json_resp(200, dagblood.json.raw_array_json(items))
+}
+
+/// `POST /v1/policies/approvals/{id}/resolve` (operator write auth required).
+/// Automatically calls `advance_run` when `resolve_policy_approval` reports `should_advance: true`.
+pub fn handle_policy_approval_resolve(
+    id: str,
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let (op_actor, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let approved = match parsed.get_bool("approved") {
+        .Some(b) => b
+        .None => return err_resp(dagblood.errors.EngineError.bad_request("boolean field 'approved' is required"))
+    }
+    let actor = parsed.str_or("actor", op_actor)
+    let reason = parsed.str_or("reason", "")
+    match dagblood.policy.resolve_policy_approval(id, approved, actor, reason, now)? {
+        .Ok(res) => {
+            let advanced = false
+            if res.should_advance && !res.run_id.is_empty() {
+                dagblood.engine.advance_run(res.run_id, now)?
+                advanced = true
+            }
+            json_resp(200, "{\"resolved\":true,\"approved\":${res.approved},\"advanced\":$advanced,\"approval\":${dagblood.policy.approval_view_to_json(res.approval)}}")
+        }
+        .Err(e) => err_resp(e)
+    }
+}
+
+// --- Usage, Storage, Catalog, MCP ---
+
+/// `GET /usage`.
+pub fn handle_usage_get(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let run_f = dagblood.html.query_param(query, "run_id") ?? ""
+    let wf_f = dagblood.html.query_param(query, "workflow") ?? ""
+    let step_f = dagblood.html.query_param(query, "step_id") ?? ""
+    json_resp(200, dagblood.metering.usage_report_json(run_f, wf_f, step_f, 50)?)
+}
+
+/// `GET /v1/storage/blobs`.
+pub fn handle_v1_storage_blobs(
+    query: str,
+    cfg: dagblood.console.ConsoleConfig,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let limit = match dagblood.streams.parse_limit(query) {
+        .Ok(n) => n
+        .Err(e) => return err_resp(e)
+    }
+    let (blob_count, total_bytes) = dagblood.snapshots.blob_storage_stats()?
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    let keep_events = dagblood.snapshots.effective_keep_events(cfg.retention_keep_events)?
+    let pruned_total = dagblood.snapshots.total_pruned_events()?
+    let blobs = dagblood.snapshots.list_blobs(limit)?
+    let items: Vec<str> = []
+    for b in blobs {
+        items.push(dagblood.snapshots.blob_meta_to_json(b))
+    }
+    json_resp(200, "{\"data_dir\":${dagblood.json.quote(data_dir)},\"blob_count\":$blob_count,\"total_bytes\":$total_bytes,\"retention_keep_events\":$keep_events,\"retention_pruned_events_total\":$pruned_total,\"blobs\":${dagblood.json.raw_array_json(items)}}")
+}
+
+priv fn parse_prune_opts(
+    body: str,
+    default_keep: i64,
+) -> Result<(i64, i64), dagblood.errors.EngineError> {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return .Ok((default_keep, 0))
+    }
+    let parsed = try { dagblood.json.parse(trimmed)? } catch {
+        dagblood.json.JsonError { message } => return .Err(dagblood.errors.EngineError.bad_request("invalid JSON body: $message"))
+    }
+    let keep = match parsed.get("keep_events") {
+        .None | .Some(.Null) => default_keep
+        .Some(.Int(n)) if n >= 0 => n
+        .Some(.Int(_)) => return .Err(dagblood.errors.EngineError.bad_request("keep_events must be >= 0"))
+        _ => return .Err(dagblood.errors.EngineError.bad_request("keep_events must be a non-negative integer"))
+    }
+    let grace = match parsed.get("min_blob_age_ms") {
+        .Some(.Int(n)) if n >= 0 => n
+        .Some(.Int(_)) => return .Err(dagblood.errors.EngineError.bad_request("min_blob_age_ms must be >= 0"))
+        .None | .Some(.Null) => match parsed.get("grace_ms") {
+            .Some(.Int(n)) if n >= 0 => n
+            .Some(.Int(_)) => return .Err(dagblood.errors.EngineError.bad_request("grace_ms must be >= 0"))
+            .None | .Some(.Null) => 0
+            _ => return .Err(dagblood.errors.EngineError.bad_request("grace_ms must be a non-negative integer"))
+        }
+        _ => return .Err(dagblood.errors.EngineError.bad_request("min_blob_age_ms must be a non-negative integer"))
+    }
+    .Ok((keep, grace))
+}
+
+/// `POST /v1/storage/prune` (operator write auth required).
+pub fn handle_v1_storage_prune(
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let actor = match require_operator_auth(cfg, auth_hdr, fwd_user, true) {
+        .Ok(a) => a
+        .Err(r) => return r
+    }
+    let default_keep = dagblood.snapshots.effective_keep_events(cfg.retention_keep_events)?
+    let (keep, grace_ms) = match parse_prune_opts(body, default_keep) {
+        .Ok(pair) => pair
+        .Err(e) => return err_resp(e)
+    }
+    let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
+    let res = match dagblood.snapshots.prune_terminal_runs_with_gc(keep, data_dir, now, grace_ms)? {
+        .Ok(r) => r
+        .Err(e) => return err_resp(e)
+    }
+    let details = "{\"keep_events\":$keep,\"min_blob_age_ms\":$grace_ms,\"runs_scanned\":${res.runs_scanned},\"pruned_events\":${res.pruned_events},\"pruned_task_logs\":${res.pruned_task_logs},\"snapshots_preserved\":${res.snapshots_preserved},\"pruned_blobs\":${res.pruned_blobs}}"
+    dagblood.store.record_audit(actor, "storage.prune", "storage", "retention", details, now)?
+    json_resp(200, dagblood.snapshots.prune_all_to_json(res))
+}
+
+/// `GET /v1/catalog` with `ETag: "<catalog_hash>"` and `If-None-Match` (`304 Not Modified`).
+pub fn handle_catalog_get(
+    if_none_match: Option<str>,
+) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let hash = dagblood.catalog.catalog_hash()?
+    if etag_matches(if_none_match, hash.clone()) {
+        return not_modified_etag_response(hash)
+    }
+    let payload = dagblood.catalog.build_catalog_json()?
+    json_resp(200, payload)
+        .with_header("ETag", "\"$hash\"")
+        .with_header("Cache-Control", "no-cache")
+}
+
+/// `POST /v1/catalog/invoke` (operator write auth required).
+pub fn handle_catalog_invoke(
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
+    let (_, parsed) = match parse_auth_json_body(cfg, auth_hdr, fwd_user, body) {
+        .Ok(pair) => pair
+        .Err(r) => return r
+    }
+    let kind = parsed.str_or("kind", "tool").trim().clone()
+    let name = parsed.str_or("name", "").trim().clone()
+    if name.is_empty() {
+        return err_resp(dagblood.errors.EngineError.bad_request("name is required"))
+    }
+    if kind == "tool" {
+        return handle_tool_invoke(name, body, auth_hdr, fwd_user, cfg, now)?
+    }
+    if kind != "workflow" {
+        return err_resp(dagblood.errors.EngineError.bad_request("kind must be 'tool' or 'workflow'"))
+    }
+    let exists = sql"SELECT count(*) FROM workflow_defs WHERE name = $name".scalar<i64>()?
+    if exists == 0 {
+        return err_resp(dagblood.errors.EngineError.not_found("workflow '$name' not found"))
+    }
+    let ctx = parse_scoped_auth_ctx(parsed)?
+    let auth_req = dagblood.authority.AuthRequest {
+        run_id: ctx.run_id,
+        step_id: ctx.step_id,
+        workflow_name: name.clone(),
+        actor: ctx.actor.clone(),
+        recipient: ctx.recipient,
+        owner: ctx.owner,
+        env: cfg.env.clone(),
+        resource_type: "tool",
+        operation: "invoke",
+        target: "workflow:$name",
+        workflow_grants: move ctx.workflow_grants,
+        step_grants: move ctx.step_grants,
+        worker_grants: move ctx.worker_grants,
+    }
+    if dagblood.authority.enforce(auth_req, now)? is .Err(e) {
+        return err_resp(e)
+    }
+    let input_json = json_field_raw(parsed, "args", json_field_raw(parsed, "input", "{}"))
+    match dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+        workflow_name: name,
+        input_json,
+        priority: parsed.i64_or("priority", 0),
+        idempotency_key: parsed.str_or("idempotency_key", ""),
+        actor: if ctx.actor.is_empty() { "catalog" } else { "catalog:${ctx.actor}" },
+    }, now)? {
+        .Ok(r) => {
+            let final_r = finish_started_run(r, cfg, now)?
+            json_resp(201, run_to_json(final_r))
+        }
+        .Err(e) => err_resp(e)
+    }
+}
+
+/// `POST /mcp` (operator auth required; readonly enforced inside `handle_jsonrpc_request`).
+pub fn handle_mcp_post(
+    body: str,
+    auth_hdr: Option<str>,
+    fwd_user: Option<str>,
+    cfg: dagblood.console.ConsoleConfig,
+    now: i64,
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+    let actor = match require_operator_auth(cfg, auth_hdr, fwd_user, false) {
+        .Ok(a) => a
+        .Err(r) => return r
+    }
+    let (status, payload) = dagblood.mcp.handle_jsonrpc_request(body, actor, cfg.readonly, cfg.env, now)?
+    json_resp(status, payload)
+}

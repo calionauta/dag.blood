@@ -106,24 +106,60 @@ cli_cmds=(
     "run pause"
     "run resume"
     "run revert"
+    "run fork"
     "simulate-crash"
+    "doctor"
+    "authority list"
+    "authority simulate"
+    "secret list"
+    "policy list"
+    "usage"
+    "catalog"
+    "workers"
+    "storage stats"
+    "storage prune"
 )
 for cmd in "${cli_cmds[@]}"; do
     grep -Fq "$cmd" "$README" || fail "CLI command missing in README: $cmd"
-    if [ "$cmd" = "tool invoke" ]; then
-        grep -Fq '"tool"' "$CLI" && grep -Fq '"invoke"' "$CLI" && grep -Fq 'run_tool_invoke' "$MAIN" \
-            || fail "CLI command missing in source: $cmd"
-    elif [ "$cmd" = "run migrate" ]; then
-        grep -Fq '("run", "migrate")' "$CLI" || fail "CLI command missing in $CLI: $cmd"
-    elif [ "$cmd" = "run pause" ]; then
-        grep -Fq '("run", "pause")' "$CLI" || fail "CLI command missing in $CLI: $cmd"
-    elif [ "$cmd" = "run resume" ]; then
-        grep -Fq '("run", "resume")' "$CLI" || fail "CLI command missing in $CLI: $cmd"
-    elif [ "$cmd" = "run revert" ]; then
-        grep -Fq '("run", "revert")' "$CLI" || fail "CLI command missing in $CLI: $cmd"
-    elif [ "$cmd" = "simulate-crash" ]; then
-        grep -Fq '("simulate-crash"' "$CLI" || fail "CLI command missing in $CLI: $cmd"
-    fi
+    case "$cmd" in
+        "tool invoke")
+            grep -Fq '"tool"' "$CLI" && grep -Fq '"invoke"' "$CLI" && grep -Fq 'run_tool_invoke' "$MAIN" \
+                || fail "CLI command missing in source: $cmd" ;;
+        "run migrate")
+            grep -Fq '("run", "migrate")' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "run pause")
+            grep -Fq '("run", "pause")' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "run resume")
+            grep -Fq '("run", "resume")' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "run revert")
+            (grep -Fq '("run", "revert")' "$CLI" || grep -Fq '"revert" if pos.len() > 3' "$CLI") \
+                || fail "CLI command missing in $CLI: $cmd" ;;
+        "run fork")
+            grep -Fq '"fork" if pos.len() > 3' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "simulate-crash")
+            grep -Fq '("simulate-crash"' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "doctor")
+            grep -Fq '"doctor" => run_doctor_cli' "$MAIN" && grep -Fq 'pub fn run_doctor' "$CLI" \
+                || fail "CLI command missing in source: $cmd" ;;
+        "authority list")
+            grep -Fq '("authority", "list")' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "authority simulate")
+            grep -Fq '("authority", "simulate")' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "secret list")
+            grep -Fq '("secret", "list")' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "policy list")
+            grep -Fq '("policy", "list")' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "usage")
+            grep -Fq '("usage", _)' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "catalog")
+            grep -Fq '("catalog", _)' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "workers")
+            grep -Fq '("workers", _)' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "storage stats")
+            grep -Fq '("storage", "stats")' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+        "storage prune")
+            grep -Fq '("storage", "prune")' "$CLI" || fail "CLI command missing in $CLI: $cmd" ;;
+    esac
 done
 
 # 5. Verify every DAGBLOOD_* env var in governance README sections exists in main.blood

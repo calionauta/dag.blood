@@ -296,6 +296,25 @@ priv fn is_mutating_mcp_tool(name: str) -> bool {
     }
 }
 
+@derive(sql.Row)
+priv struct McpToolListRow {
+    name: str,
+    description: str,
+    options_json: str,
+}
+
+@derive(sql.Row)
+priv struct McpHostTaskRow {
+    id: i64,
+    run_id: str,
+    step_id: str,
+    attempt: i64,
+    iteration: i64,
+    dispatch_nonce: str,
+    claim_epoch: i64,
+    payload_json: str,
+}
+
 priv fn build_mcp_tools_list_json() -> str needs { sql.Db } fails { sql.Error } {
     let items: Vec<str> = [
         "{\"name\":\"workflows.list\",\"description\":\"List registered workflows\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}",
@@ -304,12 +323,9 @@ priv fn build_mcp_tools_list_json() -> str needs { sql.Db } fails { sql.Error } 
         "{\"name\":\"runs.get\",\"description\":\"Inspect a run and its step states\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"run_id\"],\"properties\":{\"run_id\":{\"type\":\"string\"}}}}",
         "{\"name\":\"approvals.resolve\",\"description\":\"Approve or reject a waiting approval step\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"run_id\",\"step_id\"],\"properties\":{\"run_id\":{\"type\":\"string\"},\"step_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"approve\",\"reject\"]}}}}",
     ]
-    let reg_tools = dagblood.tools.list_tools()?
-    for t in reg_tools {
-        let schema = match dagblood.tools.get_tool_revision_opt(t.name, t.latest_version)? {
-            .Some(rev) if !rev.options_json.trim().is_empty() => rev.options_json
-            _ => "{}".clone()
-        }
+    let rows = sql"SELECT t.name AS name, t.description AS description, coalesce(r.options_json, '{}') AS options_json FROM tools t LEFT JOIN tools_revisions r ON r.name = t.name AND r.version = t.latest_version ORDER BY t.name ASC".query_as<McpToolListRow>()?
+    for t in rows {
+        let schema = if !t.options_json.trim().is_empty() { t.options_json } else { "{}" }
         items.push("{\"name\":${dagblood.json.quote(t.name)},\"description\":${dagblood.json.quote(t.description)},\"inputSchema\":$schema}")
     }
     "{\"tools\":${dagblood.json.raw_array_json(items)}}"
@@ -317,6 +333,93 @@ priv fn build_mcp_tools_list_json() -> str needs { sql.Db } fails { sql.Error } 
 
 priv fn mcp_run_to_json(r: dagblood.store.RunRow) -> str {
     "{\"id\":${dagblood.json.quote(r.id)},\"workflow_name\":${dagblood.json.quote(r.workflow_name)},\"workflow_version\":${dagblood.json.quote(r.workflow_version)},\"status\":${dagblood.json.quote(r.status)},\"output\":${if r.output_json.is_empty() { "null" } else { r.output_json }},\"error\":${dagblood.json.quote(r.error_text)},\"created_at_ms\":${r.created_at_ms},\"completed_at_ms\":${r.completed_at_ms}}"
+}
+
+priv fn load_mcp_host_tool_grants(
+    run_id: str,
+    step_id: str,
+) -> (Option<Vec<str>>, Option<Vec<str>>, str, str) needs { sql.Db } fails { sql.Error } {
+    let run_opt = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
+    let .Some(run) = run_opt else { return (.None, .None, "", "[]") }
+    let wf_opt = dagblood.engine.load_pinned_workflow(run.def_hash)?
+    let .Some(wf) = wf_opt else { return (.None, .None, run.workflow_name.clone(), "[]") }
+    let wf_grants: Option<Vec<str>> = dagblood.engine.effective_workflow_grants_for_run(run, wf)?
+    let st_opt = sql"SELECT run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms FROM step_states WHERE run_id = $run_id AND step_id = $step_id".query_opt<dagblood.store.StepStateRow>()?
+    let st_grants: Option<Vec<str>> = match st_opt {
+        .Some(st) => match dagblood.engine.step_def_for_run(wf, st) {
+            .Some(sdef) if sdef.has_grants => .Some(sdef.grants.clone())
+            _ => .None
+        }
+        .None => .None
+    }
+    (move wf_grants, move st_grants, run.workflow_name.clone(), wf.middleware_json.clone())
+}
+
+priv fn drain_host_tool_tasks_for_run(
+    run_id: str,
+    now_ms: i64,
+    max_steps: i64 = 16,
+) -> i64 needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+    let limit = if max_steps <= 0 { 16 } else { max_steps }
+    let processed: i64 = 0
+    while processed < limit {
+        let row_opt = sql"SELECT id, run_id, step_id, attempt, iteration, dispatch_nonce, claim_epoch, payload_json FROM task_queue WHERE run_id = $run_id AND status = ${"pending"} AND worker_group = ${"__host_tool__"} AND visible_at_ms <= $now_ms AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = task_queue.run_id AND r.paused != 0) ORDER BY priority DESC, id ASC LIMIT 1".query_opt<McpHostTaskRow>()?
+        let .Some(row) = row_opt else { break }
+        let next_epoch = row.claim_epoch + 1
+        let new_nonce = dagblood.store.rotate_dispatch_nonce(row.dispatch_nonce, next_epoch, row.id)
+        let new_payload = dagblood.store.update_task_payload_fence(row.payload_json, new_nonce, next_epoch)
+        let expires = now_ms + 30_000
+        let updated = sql"UPDATE task_queue SET status = ${"claimed"}, claimed_by = ${"__host_tool_runner__"}, claimed_at_ms = $now_ms, lease_expires_ms = $expires, claim_epoch = $next_epoch, dispatch_nonce = $new_nonce, payload_json = $new_payload WHERE id = ${row.id} AND status = ${"pending"} AND worker_group = ${"__host_tool__"}".exec()?
+        if updated == 0 {
+            continue
+        }
+        let _ = sql"UPDATE step_states SET dispatch_nonce = $new_nonce, claim_epoch = $next_epoch WHERE run_id = ${row.run_id} AND step_id = ${row.step_id}".exec()?
+        processed += 1
+        let parsed = try { dagblood.json.parse(new_payload)? } catch {
+            _ => {
+                let _ = dagblood.engine.fail_step(row.run_id, row.step_id, new_nonce, "corrupt host_tool payload", now_ms, next_epoch)?
+                continue
+            }
+        }
+        let .Some(tool_obj) = parsed.get("tool") else {
+            let _ = dagblood.engine.fail_step(row.run_id, row.step_id, new_nonce, "missing pinned tool metadata", now_ms, next_epoch)?
+            continue
+        }
+        let tname = tool_obj.str_or("name", "")
+        let tver = tool_obj.str_or("version", "")
+        let args_json = match parsed.get("input") {
+            .Some(v) => v.to_json()
+            .None => "{}"
+        }
+        let (wf_grants, st_grants, wf_name, wf_mw) = load_mcp_host_tool_grants(row.run_id.clone(), row.step_id.clone())?
+        let req = dagblood.tools.InvokeToolRequest {
+            name: tname,
+            version: tver,
+            args_json,
+            actor: "workflow:$wf_name",
+            workflow_name: wf_name,
+            run_id: row.run_id.clone(),
+            step_id: row.step_id.clone(),
+            iteration: row.iteration,
+            seq: row.attempt,
+            claim_epoch: next_epoch,
+            workflow_middleware_json: wf_mw,
+            workflow_grants: move wf_grants,
+            step_grants: move st_grants,
+        }
+        match dagblood.tools.invoke_tool(req, now_ms)? {
+            .Ok(res) if res.status < 400 => {
+                let _ = dagblood.engine.complete_step(row.run_id, row.step_id, new_nonce, res.body_json, now_ms, next_epoch)?
+            }
+            .Ok(res) => {
+                let _ = dagblood.engine.fail_step(row.run_id, row.step_id, new_nonce, "tool returned HTTP ${res.status}: ${res.body_json}", now_ms, next_epoch)?
+            }
+            .Err(e) => {
+                let _ = dagblood.engine.fail_step(row.run_id, row.step_id, new_nonce, "${e.code}: ${e.message}", now_ms, next_epoch)?
+            }
+        }
+    }
+    processed
 }
 
 priv fn mcp_workflows_list(tool_name: str, actor: str, now_ms: i64) -> (str, bool, u16, i64, str, str) needs { sql.Db } fails { sql.Error } {
@@ -349,7 +452,7 @@ priv fn mcp_workflows_start(
         actor: "mcp:$actor",
     }, now_ms)? {
         .Ok(r) => {
-            let drained = dagblood.engine.drain_host_tool_tasks(now_ms)?
+            let drained = drain_host_tool_tasks_for_run(r.id, now_ms, 16)?
             let final_r = if drained > 0 {
                 sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = ${r.id}".query_one<dagblood.store.RunRow>()?
             } else {
@@ -378,11 +481,9 @@ priv fn mcp_runs_list(
     let st_f = args.str_or("status", "")
     let lim = args.i64_or("limit", 100)
     let cap = if lim <= 0 || lim > 500 { 100 } else { lim }
-    let rows = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs ORDER BY created_at_ms DESC LIMIT $cap".query_as<dagblood.store.RunRow>()?
+    let rows = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE ($wf_hint = '' OR workflow_name = $wf_hint) AND ($st_f = '' OR status = $st_f) ORDER BY created_at_ms DESC LIMIT $cap".query_as<dagblood.store.RunRow>()?
     let items: Vec<str> = []
     for r in rows {
-        if !wf_hint.is_empty() && r.workflow_name != wf_hint { continue }
-        if !st_f.is_empty() && r.status != st_f { continue }
         items.push(mcp_run_to_json(r))
     }
     emit_mcp_export_event(tool_name, actor, true, 200, "", "", now_ms)?
@@ -424,16 +525,27 @@ priv fn mcp_approvals_resolve(
         return ("missing required arguments 'run_id' and 'step_id'", true, 400, -32602, run_hint.clone(), step_hint.clone())
     }
     let act = args.str_or("action", "approve")
-    let tok = args.str_or("token", dagblood.store.approval_token_for_step(run_hint.clone(), step_hint.clone())?)
-    match dagblood.engine.resolve_approval(run_hint.clone(), step_hint.clone(), act.clone(), tok, "mcp:$actor", now_ms)? {
+    let op_actor = if actor.trim().is_empty() { "mcp:operator" } else { "mcp:${actor.trim()}" }
+    let provided_tok = args.str_or("token", "")
+    let stored_tok = dagblood.store.approval_token_for_step(run_hint.clone(), step_hint.clone())?
+    let tok = if !provided_tok.is_empty() { provided_tok } else { stored_tok.clone() }
+    let wf_name = sql"SELECT workflow_name FROM runs WHERE id = $run_hint".scalar_opt<str>()? ?? ""
+    if !stored_tok.is_empty() {
+        let tok_valid = tok == stored_tok
+        if dagblood.authority.authorize_approval(run_hint, step_hint, wf_name, act, op_actor, tok_valid, now_ms)? is .Err(e) {
+            emit_mcp_export_event(tool_name, op_actor, false, e.status, run_hint, step_hint, now_ms)?
+            return (e.message, true, e.status, -32003, run_hint.clone(), step_hint.clone())
+        }
+    }
+    match dagblood.engine.resolve_approval(run_hint.clone(), step_hint.clone(), act.clone(), tok, op_actor.clone(), now_ms)? {
         .Ok(()) => {
-            let out = "{\"ok\":true,\"run_id\":${dagblood.json.quote(run_hint)},\"step_id\":${dagblood.json.quote(step_hint)},\"action\":${dagblood.json.quote(act)}}"
-            dagblood.store.record_audit(actor, "mcp.approvals.resolve", "approval", "$run_hint:$step_hint", out.clone(), now_ms)?
-            emit_mcp_export_event(tool_name, actor, true, 200, run_hint, step_hint, now_ms)?
+            let out = "{\"ok\":true,\"run_id\":${dagblood.json.quote(run_hint)},\"step_id\":${dagblood.json.quote(step_hint)},\"action\":${dagblood.json.quote(act)},\"actor\":${dagblood.json.quote(op_actor)}}"
+            dagblood.store.record_audit(op_actor, "mcp.approvals.resolve", "approval", "$run_hint:$step_hint", out.clone(), now_ms)?
+            emit_mcp_export_event(tool_name, op_actor, true, 200, run_hint, step_hint, now_ms)?
             (out, false, 200, 0, run_hint.clone(), step_hint.clone())
         }
         .Err(e) => {
-            emit_mcp_export_event(tool_name, actor, true, e.status, run_hint, step_hint, now_ms)?
+            emit_mcp_export_event(tool_name, op_actor, true, e.status, run_hint, step_hint, now_ms)?
             let rpc_code: i64 = if e.status == 404 { -32004 } else { -32602 }
             (e.message, true, e.status, rpc_code, run_hint.clone(), step_hint.clone())
         }

@@ -1,0 +1,423 @@
+namespace dagblood.tests
+
+layer PerfStorageCfg(dir: str): dagblood.console.RuntimeConfig {
+    fn get() -> dagblood.console.ConsoleConfig {
+        dagblood.console.ConsoleConfig {
+            bind_addr: "127.0.0.1:8080",
+            db_path: ":memory:",
+            data_dir: dir.clone(),
+            retention_keep_events: 2,
+        }
+    }
+}
+
+priv fn perf_seed_run(
+    run_id: str,
+    status: str,
+    paused: i64,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO runs (id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms, paused) VALUES ($run_id, ${"wf-perf"}, ${"1"}, ${"h1"}, $status, ${"{}"}, ${"{}"}, ${""}, ${"{}"}, ${""}, ${""}, ${""}, 0, 0, ${""}, 0, 0, 0, $now_ms, $now_ms, $now_ms, $paused)".exec()?
+}
+
+priv fn perf_seed_step(
+    run_id: str,
+    step_id: str,
+    task_name: str,
+    status: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO step_states (run_id, step_id, step_type, task_name, status, attempt, iteration, max_attempts, worker_group, worker_id, dispatch_nonce, claim_epoch, input_json, output_json, error_text, checkpoint_data, dynamic_parent_id, map_index, approval_token, waiting_for_input, dynamic_def_json, created_at_ms, started_at_ms, completed_at_ms, deadline_ms) VALUES ($run_id, $step_id, ${"task"}, $task_name, $status, 1, 0, 3, ${""}, ${""}, ${"n0"}, 0, ${"{}"}, ${"{}"}, ${""}, ${"{}"}, ${""}, -1, ${""}, 0, ${"{}"}, $now_ms, $now_ms, 0, 0)".exec()?
+}
+
+priv fn perf_seed_task(
+    run_id: str,
+    step_id: str,
+    task_name: str,
+    worker_group: str,
+    priority: i64,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO task_queue (run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms) VALUES ($run_id, $step_id, $task_name, $worker_group, ${""}, $priority, 1, 0, ${"nonce-init"}, 0, ${"{}"}, ${"pending"}, ${""}, 0, 0, $now_ms, $now_ms)".exec()?
+}
+
+priv fn perf_hdr_str(r: http.Response, name: str) -> str {
+    match r.header(name) {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+}
+
+priv fn perf_body_str(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => {
+            let b = std.text.Builder.new()
+            b.push_utf8_lossy(v.view_of())
+            b.finish()
+        }
+        _ => ""
+    }
+}
+
+priv fn perf_index_exists(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM sqlite_master WHERE type = ${"index"} AND name = $name".scalar<i64>()?
+    n > 0
+}
+
+test "wave1 sqlite hot-path indexes, table list, and default_data_dir" {
+    assert dagblood.snapshots.default_data_dir(":memory:") == "/tmp/dagblood-mem-data"
+    assert dagblood.snapshots.default_data_dir("file:test?mode=memory") == "/tmp/dagblood-mem-data"
+    assert dagblood.snapshots.default_data_dir("") == "/tmp/dagblood-mem-data"
+
+    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+        dagblood.store.configure_connection_pragmas(true)
+        dagblood.store.migrate()?
+        // Calling migrate a second time stays idempotent.
+        dagblood.store.migrate()?
+
+        let expected_indexes = [
+            "idx_events_type",
+            "idx_events_created",
+            "idx_tq_run_step_status",
+            "idx_tq_status_lease",
+            "idx_step_states_task_status",
+            "idx_runs_parent",
+            "idx_runs_status",
+            "idx_triggers_kind_en",
+            "idx_audit_action",
+            "idx_futures_run_step_status",
+        ]
+        for idx in expected_indexes {
+            assert perf_index_exists(idx)?
+        }
+
+        let tables = dagblood.store.all_table_names()
+        assert tables.len() == 40
+        for tbl in tables {
+            let c = dagblood.store.count_table(tbl)?
+            assert c == 0
+        }
+        assert dagblood.store.count_table("nonexistent_table_xyz")? == 0
+    }
+}
+
+test "wave1 redaction index zero-secret fast-path, generation bump, backfill, and isolation" {
+    // DB 1: zero-secret fast path.
+    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+        dagblood.store.migrate()?
+        let empty_idx = dagblood.store.load_redaction_index()?
+        assert empty_idx.is_empty()
+        assert empty_idx.generation().is_empty()
+        assert dagblood.store.redact_text("hello plain world")? == "hello plain world"
+
+        // Create a secret with JSON/HTML-escapable chars and verify generation bump + redaction.
+        let secret_val = "sk-live-<alpha>&\"beta\""
+        assert dagblood.secrets.create_secret("api/key", secret_val, "op", 1000)? is .Ok(_)
+        let idx1 = dagblood.store.load_redaction_index()?
+        assert !idx1.is_empty()
+        let gen1 = idx1.generation()
+        assert !gen1.is_empty()
+
+        let raw_msg = "leak=$secret_val"
+        assert !dagblood.store.redact_with_index(idx1, raw_msg).contains(secret_val)
+        assert dagblood.store.redact_with_index(idx1, raw_msg).contains("[REDACTED]")
+
+        let html_msg = "leak=${dagblood.html.esc(secret_val)}"
+        assert !dagblood.store.redact_with_index(idx1, html_msg).contains("&lt;alpha&gt;")
+        assert dagblood.store.redact_with_index(idx1, html_msg).contains("[REDACTED]")
+
+        let json_q = dagblood.json.quote(secret_val)
+        let json_inner = json_q[1..json_q.len() - 1].clone()
+        let json_msg = "{\"k\":\"$json_inner\"}"
+        assert !dagblood.store.redact_with_index(idx1, json_msg).contains(json_inner)
+
+        // Adding a revision bumps the generation token.
+        assert dagblood.secrets.add_secret_revision("api/key", "sk-live-rev2-secret", "op", 1001)? is .Ok(_)
+        let idx2 = dagblood.store.load_redaction_index()?
+        assert idx2.generation() != gen1
+        assert dagblood.store.redact_with_index(idx2, "v=sk-live-rev2-secret") == "v=[REDACTED]"
+    }
+
+    // DB 2: completely isolated from DB 1 (still zero secrets).
+    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+        dagblood.store.migrate()?
+        let iso_idx = dagblood.store.load_redaction_index()?
+        assert iso_idx.is_empty()
+        assert dagblood.store.redact_text("sk-live-rev2-secret")? == "sk-live-rev2-secret"
+
+        // Direct SQL insert bypassing secrets.create_secret triggers automatic backfill.
+        let _ = sql"INSERT INTO secret_revisions (secret_name, revision, value, created_by, created_at_ms) VALUES (${"raw"}, 1, ${"direct-sql-secret-99"}, ${"test"}, 2000)".exec()?
+        let bf_idx = dagblood.store.load_redaction_index()?
+        assert !bf_idx.is_empty()
+        assert dagblood.store.redact_with_index(bf_idx, "tok=direct-sql-secret-99") == "tok=[REDACTED]"
+    }
+}
+
+test "wave1 rate_limit_allow batched tx and claim_next_task starvation and paused filtering" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+        dagblood.store.migrate()?
+        // Atomic batched rate limit: 5 units allowed out of 7, then 3 denied, then 2 allowed.
+        assert dagblood.store.rate_limit_allow("bucket-a", 7, 10_000, 5, 1_000)?
+        assert !dagblood.store.rate_limit_allow("bucket-a", 7, 10_000, 3, 1_001)?
+        assert dagblood.store.rate_limit_allow("bucket-a", 7, 10_000, 2, 1_002)?
+        let cnt = sql"SELECT count(*) FROM rate_limit_hits WHERE bucket_key = ${"bucket-a"}".scalar<i64>()?
+        assert cnt == 7
+
+        // Seed active run + paused run.
+        perf_seed_run("run-active", "running", 0, 1_000)?
+        perf_seed_run("run-paused", "running", 1, 1_000)?
+        perf_seed_step("run-paused", "sp", "job-b", "running", 1_000)?
+        perf_seed_task("run-paused", "sp", "job-b", "group-b", 100, 1_000)?
+
+        // Seed 70 higher-priority tasks in group-a to verify group-b is NOT starved past LIMIT 64.
+        let i: i64 = 0
+        while i < 70 {
+            let sid = "sa-$i"
+            perf_seed_step("run-active", sid, "job-a", "running", 1_000)?
+            perf_seed_task("run-active", sid, "job-a", "group-a", 50, 1_000)?
+            i += 1
+        }
+        // Lower-priority task for group-b on active run.
+        perf_seed_step("run-active", "sb-ok", "job-b", "running", 1_000)?
+        perf_seed_task("run-active", "sb-ok", "job-b", "group-b", 10, 1_000)?
+
+        // Standalone tool task (empty run_id) must remain claimable.
+        perf_seed_task("", "", "tool-standalone", "group-c", 1, 1_000)?
+
+        // Worker for group-b skips paused run-paused (priority 100) AND skips 70 group-a tasks!
+        let c_b = dagblood.store.claim_next_task("w-b", ["job-b"], ["group-b"], 30_000, 2_000)?
+        let .Some(tb) = c_b else { assert false; return }
+        assert tb.run_id == "run-active"
+        assert tb.step_id == "sb-ok"
+        assert tb.claim_epoch == 1
+
+        // No second group-b task should be claimed because run-paused is paused!
+        let c_b2 = dagblood.store.claim_next_task("w-b", ["job-b"], ["group-b"], 30_000, 2_000)?
+        assert c_b2 is .None
+
+        // Standalone task with empty run_id is claimable.
+        let c_c = dagblood.store.claim_next_task("w-c", ["tool-standalone"], ["group-c"], 30_000, 2_000)?
+        let .Some(tc) = c_c else { assert false; return }
+        assert tc.run_id == ""
+        assert tc.task_name == "tool-standalone"
+    }
+}
+
+test "wave1 atomic append_stream_event deduplicates without orphan events" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+        dagblood.store.migrate()?
+        assert dagblood.secrets.create_secret("stream/tok", "super-secret-stream-val", "op", 1000)? is .Ok(_)
+        perf_seed_run("run-stream", "running", 0, 1_000)?
+
+        let first = match dagblood.streams.append_stream_event(
+            "run-stream",
+            "idem-1",
+            "stream.chunk",
+            "{\"msg\":\"hi super-secret-stream-val\"}",
+            "worker",
+            "w1",
+            "s1",
+            1,
+            0,
+            1_100,
+        )? {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert !first.duplicate
+
+        let dup = match dagblood.streams.append_stream_event(
+            "run-stream",
+            "idem-1",
+            "stream.chunk",
+            "{\"msg\":\"should-not-insert\"}",
+            "worker",
+            "w1",
+            "s1",
+            1,
+            0,
+            1_200,
+        )? {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert dup.duplicate
+        assert dup.seq == first.seq
+
+        let ev_cnt = sql"SELECT count(*) FROM events WHERE run_id = ${"run-stream"}".scalar<i64>()?
+        assert ev_cnt == 1
+
+        let page = match dagblood.streams.read_run_stream("run-stream", 0, 50)? {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        assert page.events.len() == 1
+        assert !page.events[0].payload_json.contains("super-secret-stream-val")
+        assert page.events[0].payload_json.contains("[REDACTED]")
+    }
+}
+
+test "wave1 saga retention, refcount blob GC, zero-copy workspace snapshot, and ETag 304" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            sql.sqlite.Memory(),
+        } {
+            let data_dir = "/tmp/dagblood-w1-storage-${std.Uuid.v4()?.text()}"
+            std.sys.Fs.make_dir_all(data_dir)?
+            defer { let _ = try std.sys.Fs.remove_tree(data_dir) }
+
+            dagblood.store.migrate()?
+            dagblood.store.app_setting_put("dagblood_data_dir", data_dir)?
+
+            // 1) Saga terminal statuses are eligible for retention pruning.
+            assert dagblood.snapshots.is_terminal_status("compensated")
+            assert dagblood.snapshots.is_terminal_status("compensate_failed")
+            perf_seed_run("run-saga-comp", "compensated", 0, 1_000)?
+            perf_seed_run("run-saga-fail", "compensate_failed", 0, 1_000)?
+            let i: i64 = 0
+            while i < 5 {
+                dagblood.store.append_event("run-saga-comp", "s1", "step.done", 1, 0, "{}", 1_000 + i)?
+                dagblood.store.append_event("run-saga-fail", "s1", "step.done", 1, 0, "{}", 1_000 + i)?
+                i += 1
+            }
+
+            // 2) Create 3 blobs: orphan, snapshot-referenced, workspace-referenced.
+            let orphan_meta = match dagblood.snapshots.put_blob(data_dir, "text/plain", std.bytes.of_str("orphan-blob").view_of().to_vec(), 1_000)? {
+                .Ok(m) => m
+                .Err(_) => { assert false; return }
+            }
+            let orphan_path = dagblood.snapshots.join_path(data_dir, orphan_meta.rel_path)
+            assert std.sys.Fs.exists(orphan_path)?
+
+            let snap_part = dagblood.snapshots.BlobPart {
+                name: "state.bin",
+                content_type: "application/octet-stream",
+                data: std.bytes.of_str("snap-ref-blob").view_of().to_vec(),
+            }
+            let snap = match dagblood.snapshots.save_multipart_checkpoint(data_dir, "run-saga-comp", "s1", "checkpoint", "{}", [snap_part], 1_010)? {
+                .Ok(s) => s
+                .Err(_) => { assert false; return }
+            }
+            let snap_blob_hash = sql"SELECT blob_hash FROM snapshot_blob_refs WHERE snapshot_id = ${snap.id}".scalar<str>()?
+
+            perf_seed_run("run-ws", "running", 0, 1_020)?
+            perf_seed_step("run-ws", "gen", "gen-task", "completed", 1_020)?
+            let ws_row = match dagblood.workspace.write_workspace_file(data_dir, "run-ws", "out.txt", std.bytes.of_str("hello-etag").view_of().to_vec(), "gen", 1024, 1_020)? {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            let ws_blob_hash = ws_row.blob_hash.clone()
+
+            // Zero-copy snapshot reuses existing ws_blob_hash without creating duplicate blobs.
+            let blobs_before_ws_snap = sql"SELECT count(*) FROM blobs".scalar<i64>()?
+            let ws_snap = match dagblood.workspace.snapshot_run_workspace(data_dir, "run-ws", "gen", 1_025)? {
+                .Ok(s) => s
+                .Err(_) => { assert false; return }
+            }
+            let blobs_after_ws_snap = sql"SELECT count(*) FROM blobs".scalar<i64>()?
+            assert blobs_after_ws_snap == blobs_before_ws_snap
+            let ws_snap_hash = sql"SELECT blob_hash FROM snapshot_blob_refs WHERE snapshot_id = ${ws_snap.id} AND part_name = ${"out.txt"}".scalar<str>()?
+            assert ws_snap_hash == ws_blob_hash
+
+            // Delete ws snapshot ref so ws_blob_hash is ONLY referenced by workspace_files.
+            let _ = sql"DELETE FROM snapshot_blob_refs WHERE snapshot_id = ${ws_snap.id}".exec()?
+
+            // Prune + GC removes Saga events AND orphan blob, while preserving snap_ref and ws_ref blobs.
+            let prune_res = match dagblood.snapshots.prune_terminal_runs_with_gc(2, data_dir, 2_000)? {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            assert prune_res.runs_scanned == 2
+            assert prune_res.pruned_events >= 6
+            assert prune_res.pruned_blobs == 1
+            assert !std.sys.Fs.exists(orphan_path)?
+            assert sql"SELECT count(*) FROM blobs WHERE hash = ${orphan_meta.hash}".scalar<i64>()? == 0
+            assert sql"SELECT count(*) FROM blobs WHERE hash = $snap_blob_hash".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM blobs WHERE hash = $ws_blob_hash".scalar<i64>()? == 1
+
+            // ETag + If-None-Match 304 on /runs/{id}/workspace/*path and /runs/{id}/artifacts/*path.
+            provide { PerfStorageCfg(data_dir), dagblood.api.DagBloodApp } {
+                let ws_200 = http.call(.Get, "/runs/run-ws/workspace/out.txt")
+                assert ws_200.status == 200
+                let etag = perf_hdr_str(ws_200, "ETag")
+                assert etag == "\"$ws_blob_hash\""
+
+                let ws_304 = http.call(.Get, "/runs/run-ws/workspace/out.txt", "If-None-Match: $etag\r\n")
+                assert ws_304.status == 304
+                assert perf_body_str(ws_304).is_empty()
+
+                let ws_weak = http.call(.Get, "/runs/run-ws/workspace/out.txt", "If-None-Match: W/$etag\r\n")
+                assert ws_weak.status == 304
+
+                let ws_miss = http.call(.Get, "/runs/run-ws/workspace/out.txt", "If-None-Match: \"deadbeef\"\r\n")
+                assert ws_miss.status == 200
+
+                let art_200 = http.call(.Get, "/runs/run-ws/artifacts/out.txt?step_id=gen")
+                assert art_200.status == 200
+                assert perf_hdr_str(art_200, "ETag") == "\"$ws_blob_hash\""
+
+                let art_304 = http.call(.Get, "/runs/run-ws/artifacts/out.txt?step_id=gen", "If-None-Match: $etag\r\n")
+                assert art_304.status == 304
+            }
+        }
+    }
+}
+
+test "wave1 incremental sg_bridge record_run_checkpoint preserves full lineage" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+        dagblood.store.migrate()?
+        perf_seed_run("run-sg", "running", 0, 1_000)?
+        perf_seed_step("run-sg", "s1", "t1", "completed", 1_000)?
+
+        let r0 = dagblood.sg_bridge.record_run_checkpoint("run-sg", "s1", "step", 1_000)?
+        let r1 = dagblood.sg_bridge.record_run_checkpoint("run-sg", "s2", "step", 1_100)?
+        let r2 = dagblood.sg_bridge.record_run_checkpoint("run-sg", "s3", "step", 1_200)?
+        assert r0 == .Some(0)
+        assert r1 == .Some(1)
+        assert r2 == .Some(2)
+
+        let head_rev = sql"SELECT current_revision FROM sg_runs WHERE id = ${"run-sg"}".scalar<i64>()?
+        assert head_rev == 2
+
+        let lin = dagblood.sg_bridge.inspect_run_lineage("run-sg")
+        let .Some(lineage) = lin else { assert false; return }
+        assert lineage.revisions.len() == 3
+        assert lineage.current_revision == 2
+        assert lineage.current_node == "s3"
+    }
+}
+
+test "wave1 wakeup backoff curve and WakeupHub notification" {
+    assert dagblood.wakeup.next_backoff_ms(0) == 10
+    assert dagblood.wakeup.next_backoff_ms(10) == 20
+    assert dagblood.wakeup.next_backoff_ms(20) == 40
+    assert dagblood.wakeup.next_backoff_ms(40) == 80
+    assert dagblood.wakeup.next_backoff_ms(80) == 150
+    assert dagblood.wakeup.next_backoff_ms(150) == 150
+
+    provide { std.sys.Clock.Live } {
+        let hub = dagblood.wakeup.WakeupHub.new()
+        let e0 = hub.current_epoch()
+        assert e0 == 0u64
+        let (e_to, woke_to) = hub.wait_since(e0, 0)
+        assert !woke_to
+        assert e_to == 0u64
+
+        hub.notify()
+        let (e1, woke1) = hub.wait_since(e0, 50)
+        assert woke1
+        assert e1 == 1u64
+        dagblood.wakeup.WakeupHub.release(move hub)
+    }
+}

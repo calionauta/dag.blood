@@ -66,6 +66,7 @@ pub struct PruneAllResult {
     pub pruned_task_logs: i64,
     pub total_pruned_events: i64,
     pub snapshots_preserved: i64,
+    pub pruned_blobs: i64 = 0,
 }
 
 @derive(sql.Row)
@@ -93,11 +94,16 @@ priv struct BlobStatsRow {
     total_bytes: i64,
 }
 
+@derive(sql.Row)
+priv struct BlobHashOnly {
+    hash: str,
+}
+
 /// Derive the default `DAGBLOOD_DATA_DIR` from a SQLite database path.
 pub fn default_data_dir(db_path: str) -> str {
     let trimmed = db_path.trim()
     if trimmed.is_empty() || trimmed == ":memory:" || trimmed.starts_with("file:") {
-        return "./dagblood-data"
+        return "/tmp/dagblood-mem-data"
     }
     let bs = std.bytes.of_str(trimmed)
     let found: Option<u64> = .None
@@ -155,7 +161,7 @@ pub fn effective_data_dir(cfg_override: str = "") -> str needs { sql.Db } fails 
     if !stored.is_empty() {
         return stored
     }
-    "./dagblood-data"
+    "/tmp/dagblood-mem-data"
 }
 
 /// Resolve the effective `keep_events` retention limit from explicit override or `app_settings`.
@@ -361,8 +367,141 @@ priv fn has_name(seen: Vec<str>, target: str) -> bool {
     false
 }
 
+priv fn cleanup_orphan_blobs(data_dir: str, hashes: Vec<str>) needs { sql.Db, std.sys.Fs } {
+    for h in hashes {
+        if !is_valid_blake3_hex(h) { continue }
+        let snap_refs = try { sql"SELECT count(*) FROM snapshot_blob_refs WHERE blob_hash = $h".scalar<i64>()? } catch { _ => 1i64 }
+        let ws_refs = try { sql"SELECT count(*) FROM workspace_files WHERE blob_hash = $h".scalar<i64>()? } catch { _ => 1i64 }
+        if snap_refs == 0 && ws_refs == 0 {
+            let _ = try sql"DELETE FROM blobs WHERE hash = $h".exec()
+            let full_path = join_path(data_dir.trim(), expected_rel_path(h))
+            let _ = try std.sys.Fs.remove(full_path)
+        }
+    }
+}
+
+priv fn blob_exists_in_db(hash: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM blobs WHERE hash = $hash".scalar<i64>()?
+    n > 0
+}
+
+priv fn persist_snapshot_rows(
+    run_id: str,
+    step_id: str,
+    eff_kind: str,
+    safe_state: str,
+    parts_json: str,
+    refs: Vec<(str, str)>,
+    ts: i64,
+) -> RunSnapshot needs { sql.Db } fails { sql.Error } {
+    let tx_id = dagblood.store.begin_immediate()?
+    let committed = false
+    defer {
+        if !committed { dagblood.store.rollback_tx_quiet(tx_id) }
+    }
+    let snap = provide { sql.InTx(tx_id) } {
+        let rev = next_snapshot_revision(run_id)?
+        let _ = sql"INSERT INTO run_snapshots (run_id, step_id, revision, kind, state_json, parts_json, created_at_ms) VALUES ($run_id, $step_id, $rev, $eff_kind, $safe_state, $parts_json, $ts)".exec()?
+        let snap_id = sql"SELECT last_insert_rowid()".scalar<i64>()?
+        for r in refs {
+            let _ = sql"INSERT INTO snapshot_blob_refs (snapshot_id, part_name, blob_hash) VALUES ($snap_id, ${r.0}, ${r.1})".exec()?
+        }
+        let ev_payload = "{\"snapshot_id\":$snap_id,\"revision\":$rev,\"kind\":${dagblood.json.quote(eff_kind)},\"parts_count\":${refs.len()}}"
+        dagblood.store.append_event(run_id, step_id, "snapshot.saved", 0, 0, ev_payload, ts)?
+        sql"SELECT id, run_id, step_id, revision, kind, state_json, parts_json, created_at_ms FROM run_snapshots WHERE id = $snap_id".query_one<RunSnapshot>()?
+    }
+    dagblood.store.commit_tx(tx_id)?
+    committed = true
+    snap
+}
+
+priv fn validate_unique_part_name(
+    mut seen_names: Vec<str>,
+    raw_name: str,
+) -> Result<str, dagblood.errors.EngineError> {
+    let pname = raw_name.trim().clone()
+    if pname.is_empty() {
+        return .Err(dagblood.errors.EngineError.bad_request("checkpoint part name must not be empty"))
+    }
+    if has_name(seen_names, pname) {
+        return .Err(dagblood.errors.EngineError.bad_request("duplicate checkpoint part name: $pname"))
+    }
+    seen_names.push(pname.clone())
+    .Ok(pname)
+}
+
+/// Persist a snapshot that mixes pre-existing `blob_hash` references (zero-copy) and new binary parts.
+pub fn save_snapshot_with_refs(
+    data_dir: str,
+    run_id: str,
+    step_id: str,
+    kind: str,
+    state_json: str,
+    existing_refs: Vec<(str, BlobMeta)>,
+    new_parts: Vec<BlobPart>,
+    now_ms: i64 = 0,
+) -> Result<RunSnapshot, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
+    if exists == 0 {
+        return .Err(dagblood.errors.EngineError.not_found("run not found: $run_id"))
+    }
+    let seen_names: Vec<str> = []
+    for er in existing_refs {
+        if validate_unique_part_name(mut seen_names, er.0) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    for p in new_parts {
+        if validate_unique_part_name(mut seen_names, p.name) is .Err(e) {
+            return .Err(e)
+        }
+    }
+
+    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
+    let eff_kind = if kind.trim().is_empty() { "checkpoint" } else { kind.trim().clone() }
+    let safe_state = dagblood.store.redact_text(if state_json.trim().is_empty() { "{}" } else { state_json })?
+
+    let refs: Vec<(str, str)> = []
+    let part_items: Vec<str> = []
+    let newly_created: Vec<str> = []
+    for er in existing_refs {
+        let pname = er.0.trim().clone()
+        refs.push((pname.clone(), er.1.hash.clone()))
+        part_items.push(part_meta_json(pname, er.1))
+    }
+    for p in new_parts {
+        let pname = p.name.trim().clone()
+        let h_candidate = blake3_hex(p.data.view_of())
+        let existed = blob_exists_in_db(h_candidate)?
+        let meta = match put_blob(data_dir, p.content_type, p.data, ts)? {
+            .Ok(m) => m
+            .Err(e) => {
+                cleanup_orphan_blobs(data_dir, newly_created)
+                return .Err(e)
+            }
+        }
+        if !existed {
+            newly_created.push(meta.hash.clone())
+        }
+        refs.push((pname.clone(), meta.hash.clone()))
+        part_items.push(part_meta_json(pname, meta))
+    }
+    let parts_json = dagblood.json.raw_array_json(part_items)
+    let db_res: Result<RunSnapshot, sql.Error> = try {
+        persist_snapshot_rows(run_id, step_id, eff_kind, safe_state, parts_json, refs, ts)?
+    }
+    match db_res {
+        .Ok(snap) => .Ok(snap)
+        .Err(err) => {
+            cleanup_orphan_blobs(data_dir, newly_created)
+            fail err
+        }
+    }
+}
+
 /// Persist a multipart checkpoint: redact `state_json`, store binary parts as `0600` BLAKE3 blobs,
 /// allocate a monotonic revision, record metadata, and emit `"snapshot.saved"`.
+/// Newly written orphan blobs are cleaned up best-effort if the DB insert fails.
 pub fn save_multipart_checkpoint(
     data_dir: str,
     run_id: str,
@@ -372,48 +511,7 @@ pub fn save_multipart_checkpoint(
     parts: Vec<BlobPart>,
     now_ms: i64 = 0,
 ) -> Result<RunSnapshot, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    let exists = sql"SELECT count(*) FROM runs WHERE id = $run_id".scalar<i64>()?
-    if exists == 0 {
-        return .Err(dagblood.errors.EngineError.not_found("run not found: $run_id"))
-    }
-    let seen_names: Vec<str> = []
-    for p in parts {
-        let pname = p.name.trim().clone()
-        if pname.is_empty() {
-            return .Err(dagblood.errors.EngineError.bad_request("checkpoint part name must not be empty"))
-        }
-        if has_name(seen_names, pname) {
-            return .Err(dagblood.errors.EngineError.bad_request("duplicate checkpoint part name: $pname"))
-        }
-        seen_names.push(pname)
-    }
-
-    let ts = if now_ms > 0 { now_ms } else { dagblood.store.now_ms() }
-    let eff_kind = if kind.trim().is_empty() { "checkpoint" } else { kind.trim().clone() }
-    let safe_state = dagblood.store.redact_text(if state_json.trim().is_empty() { "{}" } else { state_json })?
-
-    let refs: Vec<(str, str)> = []
-    let part_items: Vec<str> = []
-    for p in parts {
-        let pname = p.name.trim().clone()
-        let meta = match put_blob(data_dir, p.content_type, p.data, ts)? {
-            .Ok(m) => m
-            .Err(e) => return .Err(e)
-        }
-        refs.push((pname.clone(), meta.hash.clone()))
-        part_items.push(part_meta_json(pname, meta))
-    }
-    let parts_json = dagblood.json.raw_array_json(part_items)
-    let rev = next_snapshot_revision(run_id)?
-    let _ = sql"INSERT INTO run_snapshots (run_id, step_id, revision, kind, state_json, parts_json, created_at_ms) VALUES ($run_id, $step_id, $rev, $eff_kind, $safe_state, $parts_json, $ts)".exec()?
-    let snap_id = sql"SELECT last_insert_rowid()".scalar<i64>()?
-    for r in refs {
-        let _ = sql"INSERT INTO snapshot_blob_refs (snapshot_id, part_name, blob_hash) VALUES ($snap_id, ${r.0}, ${r.1})".exec()?
-    }
-    let ev_payload = "{\"snapshot_id\":$snap_id,\"revision\":$rev,\"kind\":${dagblood.json.quote(eff_kind)},\"parts_count\":${refs.len()}}"
-    dagblood.store.append_event(run_id, step_id, "snapshot.saved", 0, 0, ev_payload, ts)?
-    let snap = sql"SELECT id, run_id, step_id, revision, kind, state_json, parts_json, created_at_ms FROM run_snapshots WHERE id = $snap_id".query_one<RunSnapshot>()?
-    .Ok(snap)
+    save_snapshot_with_refs(data_dir, run_id, step_id, kind, state_json, [], parts, now_ms)?
 }
 
 /// List snapshots for a run ordered by ascending revision (`404` if run does not exist).
@@ -558,7 +656,12 @@ pub fn restore_run_from_snapshot(
 
 /// Return true if a run status is terminal and eligible for retention pruning.
 pub fn is_terminal_status(status: str) -> bool {
-    status == "completed" || status == "failed" || status == "cancelled" || status == "timed_out"
+    status == "completed"
+        || status == "failed"
+        || status == "cancelled"
+        || status == "timed_out"
+        || status == "compensated"
+        || status == "compensate_failed"
 }
 
 priv fn build_terminal_snapshot_json(
@@ -567,13 +670,14 @@ priv fn build_terminal_snapshot_json(
     output_json: str,
 ) -> str needs { sql.Db } fails { sql.Error } {
     let steps = sql"SELECT step_id, status, checkpoint_data, output_json FROM step_states WHERE run_id = $run_id ORDER BY step_id ASC".query_as<StepSnapshotRow>()?
+    let r_idx = dagblood.store.load_redaction_index()?
     let items: Vec<str> = []
     for s in steps {
-        items.push("{\"step_id\":${dagblood.json.quote(s.step_id)},\"status\":${dagblood.json.quote(s.status)},\"checkpoint_data\":${dagblood.json.quote(s.checkpoint_data)},\"output_json\":${dagblood.json.quote(s.output_json)}}")
+        items.push("{\"step_id\":${dagblood.json.quote(s.step_id)},\"status\":${dagblood.json.quote(s.status)},\"checkpoint_data\":${dagblood.json.quote(dagblood.store.redact_with_index(r_idx, s.checkpoint_data))},\"output_json\":${dagblood.json.quote(dagblood.store.redact_with_index(r_idx, s.output_json))}}")
     }
     let out_field = if output_json.trim().is_empty() { "{}" } else { output_json.clone() }
     let raw = "{\"run_id\":${dagblood.json.quote(run_id)},\"status\":${dagblood.json.quote(status)},\"output\":${dagblood.json.quote(out_field)},\"step_states\":${dagblood.json.raw_array_json(items)}}"
-    dagblood.store.redact_text(raw)?
+    dagblood.store.redact_with_index(r_idx, raw)
 }
 
 priv fn ensure_terminal_snapshot(
@@ -617,6 +721,64 @@ priv fn prune_run_task_logs(
     }
     let min_kept = sql"SELECT min(id) FROM (SELECT id FROM task_logs WHERE run_id = $run_id ORDER BY id DESC LIMIT $keep_events)".scalar<i64>()?
     sql"DELETE FROM task_logs WHERE run_id = $run_id AND id < $min_kept".exec()?
+}
+
+/// Delete `blobs` rows (with `created_at_ms <= cutoff_ms` when `cutoff_ms > 0`) and their on-disk
+/// `0600` files that have zero references in both `snapshot_blob_refs` and `workspace_files`.
+/// The DB check-and-delete runs inside an immediate transaction so concurrent snapshot
+/// writes cannot race with garbage collection.
+pub fn gc_unreferenced_blobs_before(
+    data_dir: str,
+    cutoff_ms: i64,
+) -> i64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let tx_id = dagblood.store.begin_immediate()?
+    let committed = false
+    defer {
+        if !committed { dagblood.store.rollback_tx_quiet(tx_id) }
+    }
+    let deleted_hashes: Vec<str> = provide { sql.InTx(tx_id) } {
+        let rows = if cutoff_ms > 0 {
+            sql"SELECT b.hash FROM blobs b WHERE b.created_at_ms <= $cutoff_ms AND NOT EXISTS (SELECT 1 FROM snapshot_blob_refs r WHERE r.blob_hash = b.hash) AND NOT EXISTS (SELECT 1 FROM workspace_files w WHERE w.blob_hash = b.hash)".query_as<BlobHashOnly>()?
+        } else {
+            sql"SELECT b.hash FROM blobs b WHERE NOT EXISTS (SELECT 1 FROM snapshot_blob_refs r WHERE r.blob_hash = b.hash) AND NOT EXISTS (SELECT 1 FROM workspace_files w WHERE w.blob_hash = b.hash)".query_as<BlobHashOnly>()?
+        }
+        let removed: Vec<str> = []
+        for row in rows {
+            let n = sql"DELETE FROM blobs WHERE hash = ${row.hash}".exec()?
+            if n > 0 {
+                removed.push(row.hash.clone())
+            }
+        }
+        move removed
+    }
+    dagblood.store.commit_tx(tx_id)?
+    committed = true
+
+    let dir = data_dir.trim()
+    if !dir.is_empty() {
+        for h in deleted_hashes {
+            if is_valid_blake3_hex(h) {
+                let full_path = join_path(dir, expected_rel_path(h))
+                let _ = try std.sys.Fs.remove(full_path)
+            }
+        }
+    }
+    deleted_hashes.len().to_i64()
+}
+
+/// Delete unreferenced `blobs` rows and their on-disk `0600` files, optionally respecting a
+/// `min_age_ms` grace window (relative to `now_ms`) so concurrent uploads are not swept mid-write.
+pub fn gc_unreferenced_blobs(
+    data_dir: str,
+    min_age_ms: i64 = 0,
+    now_ms: i64 = 0,
+) -> i64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let cutoff: i64 = if min_age_ms > 0 && now_ms > 0 {
+        if now_ms > min_age_ms { now_ms - min_age_ms } else { 1 }
+    } else {
+        0
+    }
+    gc_unreferenced_blobs_before(data_dir, cutoff)?
 }
 
 /// Prune one terminal run's `events` and `task_logs` down to the last `keep_events` rows (SQLite-only).
@@ -688,7 +850,7 @@ pub fn prune_terminal_runs(
     if keep_events < 0 {
         return .Err(dagblood.errors.EngineError.bad_request("keep_events must be >= 0"))
     }
-    let ids = sql"SELECT id FROM runs WHERE status IN (${"completed"}, ${"failed"}, ${"cancelled"}, ${"timed_out"}) ORDER BY completed_at_ms ASC, id ASC".query_as<RunIdOnly>()?
+    let ids = sql"SELECT id FROM runs WHERE status IN (${"completed"}, ${"failed"}, ${"cancelled"}, ${"timed_out"}, ${"compensated"}, ${"compensate_failed"}) ORDER BY completed_at_ms ASC, id ASC".query_as<RunIdOnly>()?
     let runs_scanned: i64 = 0
     let pruned_events: i64 = 0
     let pruned_task_logs: i64 = 0
@@ -711,6 +873,29 @@ pub fn prune_terminal_runs(
         pruned_task_logs,
         total_pruned_events: total_pruned_events()?,
         snapshots_preserved,
+        pruned_blobs: 0,
+    })
+}
+
+/// Prune all terminal runs and run refcount-aware blob garbage collection under `data_dir`.
+pub fn prune_terminal_runs_with_gc(
+    keep_events: i64,
+    data_dir: str,
+    now_ms: i64 = 0,
+    min_blob_age_ms: i64 = 0,
+) -> Result<PruneAllResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let res = match prune_terminal_runs(keep_events, now_ms)? {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let pruned_blobs = gc_unreferenced_blobs(data_dir, min_blob_age_ms, now_ms)?
+    .Ok(PruneAllResult {
+        runs_scanned: res.runs_scanned,
+        pruned_events: res.pruned_events,
+        pruned_task_logs: res.pruned_task_logs,
+        total_pruned_events: res.total_pruned_events,
+        snapshots_preserved: res.snapshots_preserved,
+        pruned_blobs,
     })
 }
 
@@ -734,5 +919,5 @@ pub fn run_snapshot_to_json(s: RunSnapshot) -> str needs { sql.Db } fails { sql.
 
 /// Serialize `PruneAllResult` as JSON.
 pub fn prune_all_to_json(r: PruneAllResult) -> str {
-    "{\"runs_scanned\":${r.runs_scanned},\"pruned_events\":${r.pruned_events},\"pruned_task_logs\":${r.pruned_task_logs},\"total_pruned_events\":${r.total_pruned_events},\"snapshots_preserved\":${r.snapshots_preserved}}"
+    "{\"runs_scanned\":${r.runs_scanned},\"pruned_events\":${r.pruned_events},\"pruned_task_logs\":${r.pruned_task_logs},\"total_pruned_events\":${r.total_pruned_events},\"snapshots_preserved\":${r.snapshots_preserved},\"pruned_blobs\":${r.pruned_blobs}}"
 }
