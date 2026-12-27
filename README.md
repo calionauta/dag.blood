@@ -1,6 +1,6 @@
 # dag.blood
 
-A first-principles replication of [`danmestas/dagnats`](https://github.com/danmestas/dagnats) built in **Blood** (`anomalyco/blood` v0.0.22).
+A first-principles replication of [`danmestas/dagnats`](https://github.com/danmestas/dagnats) built in **Blood** (`anomalyco/blood` v0.0.24).
 
 Instead of embedding a NATS server with 9 JetStream streams and 9 KV buckets, **dagblood** maps every durable workflow primitive onto a **single ACID pure-Blood SQLite database (`sql` + `sql.sqlite` / `bsqlite`)** plus Blood's built-in pure-Blood packages (`http`, `schedule`, `graph`, `metrics`, `ratelimit`).
 
