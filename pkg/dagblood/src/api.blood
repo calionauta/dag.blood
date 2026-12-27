@@ -114,11 +114,9 @@ priv const R_RUN_FUTURES: u32 = 125
 priv const R_CONSOLE_ROOT: u32 = 90
 priv const R_CONSOLE_SLASH: u32 = 91
 priv const R_CONSOLE_API_LIVE: u32 = 92
-priv const R_CONSOLE_CSS: u32 = 93
-priv const R_CONSOLE_JS: u32 = 94
+priv const R_CONSOLE_ASSET: u32 = 93
 priv const R_CONSOLE_SUB_GET: u32 = 95
 priv const R_CONSOLE_SUB_POST: u32 = 96
-priv const R_CONSOLE_DATASTAR_JS: u32 = 97
 priv const R_CONSOLE_DS_LIVE: u32 = 98
 priv const R_CONSOLE_DS_ACTION: u32 = 99
 
@@ -128,9 +126,7 @@ priv fn is_unredacted_static_route(route_id: u32) -> bool {
         || route_id == R_HEALTH_CLUSTER
         || route_id == R_OPENAPI
         || route_id == R_DOCS
-        || route_id == R_CONSOLE_CSS
-        || route_id == R_CONSOLE_JS
-        || route_id == R_CONSOLE_DATASTAR_JS
+        || route_id == R_CONSOLE_ASSET
 }
 
 priv fn is_mutating_core_rest_route(route_id: u32) -> bool {
@@ -269,13 +265,34 @@ priv fn register_console_routes(mut b: http.RouterBuilder) fails { http.RouteCon
     b.add(.Get, "/console", R_CONSOLE_ROOT)?
     b.add(.Get, "/console/", R_CONSOLE_SLASH)?
     b.add(.Get, "/console/api/live", R_CONSOLE_API_LIVE)?
-    b.add(.Get, "/console/assets/console.css", R_CONSOLE_CSS)?
-    b.add(.Get, "/console/assets/console.js", R_CONSOLE_JS)?
-    b.add(.Get, "/console/assets/datastar.js", R_CONSOLE_DATASTAR_JS)?
+    b.add(.Get, "/console/assets/{file}", R_CONSOLE_ASSET)?
     b.add(.Get, "/console/ds/live", R_CONSOLE_DS_LIVE)?
     b.add(.Post, "/console/ds/*action", R_CONSOLE_DS_ACTION)?
     b.add(.Get, "/console/*path", R_CONSOLE_SUB_GET)?
     b.add(.Post, "/console/*path", R_CONSOLE_SUB_POST)?
+}
+
+priv fn serve_console_asset(req: http.Request, file: str) -> http.Response {
+    let manifest = dagblood.console.asset_manifest()
+    let .Some(res) = manifest.resolve("/console/assets/$file") else {
+        return http.Response.text(404, "not found")
+    }
+    let (ct, body, default_cc) = match res.logical_path {
+        "/console/assets/console.css" => ("text/css; charset=utf-8", dagblood.console.assets_css(), "no-cache")
+        "/console/assets/console.js" => ("application/javascript; charset=utf-8", dagblood.console.assets_js(), "no-cache")
+        "/console/assets/datastar.js" => ("application/javascript; charset=utf-8", dagblood.datastar.datastar_js(), "public, max-age=3600")
+        _ => return http.Response.text(404, "not found")
+    }
+    let cc = if res.is_immutable { datastar.assets.CACHE_CONTROL_IMMUTABLE } else { default_cc }
+    if datastar.assets.matches_etag(req.header("If-None-Match"), res.etag) {
+        return http.Response.empty(304)
+            .with_header("ETag", res.etag)
+            .with_header("Cache-Control", cc)
+    }
+    http.Response.text(200, body)
+        .with_content_type(ct)
+        .with_header("ETag", res.etag)
+        .with_header("Cache-Control", cc)
 }
 
 /// Complete Blood `http.App` layer exposing REST API, `/v1/` unified and worker bridge routes,
@@ -317,15 +334,7 @@ priv fn dispatch_console_route(
 ) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
     match req.route_id {
         R_CONSOLE_ROOT => return http.Response.empty(302).with_header("Location", "/console/")
-        R_CONSOLE_CSS => return http.Response.text(200, dagblood.console.assets_css())
-            .with_content_type("text/css; charset=utf-8")
-            .with_header("Cache-Control", "no-cache")
-        R_CONSOLE_JS => return http.Response.text(200, dagblood.console.assets_js())
-            .with_content_type("application/javascript; charset=utf-8")
-            .with_header("Cache-Control", "no-cache")
-        R_CONSOLE_DATASTAR_JS => return http.Response.text(200, dagblood.datastar.datastar_js())
-            .with_content_type("application/javascript; charset=utf-8")
-            .with_header("Cache-Control", "public, max-age=3600")
+        R_CONSOLE_ASSET => return serve_console_asset(req, p0)
         _ => ()
     }
     let actor = match require_operator_auth(cfg, req.header("Authorization"), req.header("X-Forwarded-User"), false) {
@@ -498,7 +507,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         R_MCP => handle_mcp_post(body, auth_hdr, fwd_user, cfg, now)?
 
         // Console
-        R_CONSOLE_ROOT | R_CONSOLE_CSS | R_CONSOLE_JS | R_CONSOLE_DATASTAR_JS
+        R_CONSOLE_ROOT | R_CONSOLE_ASSET
         | R_CONSOLE_DS_LIVE | R_CONSOLE_DS_ACTION | R_CONSOLE_API_LIVE
         | R_CONSOLE_SLASH | R_CONSOLE_SUB_GET | R_CONSOLE_SUB_POST => {
             dispatch_console_route(req, query, body, p0, cfg, now)?

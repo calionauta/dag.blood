@@ -82,13 +82,16 @@ pub fn assets_css() -> str {
     b.push_str(".hbar-val{text-align:right;font-family:ui-monospace,monospace;color:var(--fg2);font-weight:700}\n")
     b.push_str(".dag-canvas{width:100%;min-height:200px;background:radial-gradient(circle at 1px 1px,rgba(148,163,184,.12) 1px,transparent 0) 0 0/22px 22px,#070b14;border:1px solid var(--line);border-radius:9px;overflow:auto;position:relative}\n")
     b.push_str(".dag-inspector{margin-top:8px;background:#070b14;border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:12px;color:#cbd5e1;display:none}\n")
-    // Slide-over Studio Drawer & Command Palette
-    b.push_str(".studio-backdrop,.cmdk-backdrop{position:fixed;inset:0;background:rgba(2,6,23,.72);z-index:60}\n")
-    b.push_str(".studio-drawer{position:fixed;top:0;right:0;bottom:0;width:min(620px,94vw);background:#0b1120;border-left:1px solid var(--line2);box-shadow:-16px 0 48px rgba(0,0,0,.55);z-index:70;display:flex;flex-direction:column}\n")
-    b.push_str(".studio-drawer[hidden],.studio-backdrop[hidden],.cmdk-modal[hidden],.cmdk-backdrop[hidden]{display:none!important}\n")
+    // Slide-over Studio Drawer & Command Palette (native Tier 0 <dialog> + ::backdrop)
+    b.push_str("dialog.studio-drawer,dialog.cmdk-modal{border:none;padding:0;margin:0;color:var(--fg);background:#0b1120;max-width:none;max-height:none}\n")
+    b.push_str("dialog.studio-drawer::backdrop,dialog.cmdk-modal::backdrop{background:rgba(2,6,23,.72)}\n")
+    b.push_str("dialog.studio-drawer{position:fixed;inset:0 0 0 auto;width:min(620px,94vw);height:100vh;border-left:1px solid var(--line2);box-shadow:-16px 0 48px rgba(0,0,0,.55);z-index:70;flex-direction:column}\n")
+    b.push_str("dialog.studio-drawer[open]{display:flex}\n")
+    b.push_str("dialog.studio-drawer:not([open]),dialog.cmdk-modal:not([open]){display:none}\n")
     b.push_str(".studio-drawer-hdr{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line);background:rgba(15,23,42,.9)}\n")
     b.push_str(".studio-drawer-body{padding:14px 16px;overflow-y:auto;flex:1}\n")
-    b.push_str(".cmdk-modal{position:fixed;top:12vh;left:50%;transform:translateX(-50%);width:min(560px,92vw);max-height:70vh;background:#0b1120;border:1px solid var(--line2);border-radius:12px;box-shadow:0 24px 64px rgba(0,0,0,.65);z-index:80;display:flex;flex-direction:column;overflow:hidden}\n")
+    b.push_str("dialog.cmdk-modal{position:fixed;top:12vh;left:50%;transform:translateX(-50%);width:min(560px,92vw);max-height:70vh;border:1px solid var(--line2);border-radius:12px;box-shadow:0 24px 64px rgba(0,0,0,.65);z-index:80;flex-direction:column;overflow:hidden}\n")
+    b.push_str("dialog.cmdk-modal[open]{display:flex}\n")
     b.push_str(".cmdk-hdr{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);font-size:11.5px;color:var(--muted)}\n")
     b.push_str(".cmdk-modal input{border:none;border-bottom:1px solid var(--line);border-radius:0;padding:11px 14px;font-size:13px;background:#070b14}\n")
     b.push_str("#cmdk-list{list-style:none;margin:0;padding:6px;overflow-y:auto;max-height:50vh}\n")
@@ -257,16 +260,17 @@ pub fn assets_js() -> str {
     b.push_str("function renderTimers(){var box=$$('list-timers');if(!box)return;var ts=S.timers||[];if(!ts.length){box.innerHTML='<div class=\"empty\">No pending timers or scheduled runs</div>';return;}var now=Date.now()+S.clockOffset;box.innerHTML=ts.map(function(tm){var rem=Math.max(0,tm.fire_at_ms-now);var pct=rem<=0?100:Math.max(5,100-Math.min(100,(rem/30000)*100));var txt=rem<=0?'due now…':'in '+fmtMs(rem);return '<div class=\"timer-item\"><div class=\"timer-top\"><span><span class=\"badge b-sched\">'+esc(tm.kind)+'</span> <code>'+esc((tm.run_id||'').slice(0,14))+'</code>'+(tm.step_id?' / '+esc(tm.step_id):'')+'</span><span class=\"timer-cd\">'+txt+'</span></div><div class=\"timer-bar\"><div style=\"width:'+pct.toFixed(1)+'%\"></div></div></div>';}).join('');}\n")
     b.push_str("setInterval(renderTimers,250);setInterval(refreshRelTimes,15000);\n")
 
-    // Studio slide-over drawer
-    b.push_str("function openStudio(){var d=$$('studio-card'),bd=$$('studio-backdrop');if(d){d.hidden=false;}if(bd){bd.hidden=false;}}\n")
-    b.push_str("function closeStudio(){var d=$$('studio-card'),bd=$$('studio-backdrop');if(d){d.hidden=true;}if(bd){bd.hidden=true;}}\n")
+    // Native <dialog> helpers (with feature-detected fallback for older browsers without commandfor/closedby)
+    b.push_str("function showDlg(id){var d=$$(id);if(!d)return;if(typeof d.showModal==='function'){if(!d.open)d.showModal();}else{d.setAttribute('open','');}}\n")
+    b.push_str("function closeDlg(id){var d=$$(id);if(!d)return;if(typeof d.close==='function'&&d.open)d.close();d.removeAttribute('open');}\n")
+    b.push_str("function prepCmdk(){var inp=$$('cmdk-input');S.cmdkIdx=0;if(inp){inp.value='';renderCmdk('');requestAnimationFrame(function(){inp.focus();});}}\n")
+    b.push_str("function openCmdk(){showDlg('cmdk-dialog');prepCmdk();}\n")
+    b.push_str("function closeCmdk(){closeDlg('cmdk-dialog');}\n")
 
     // Command Palette (Cmd+K / Ctrl+K / '/')
-    b.push_str("function collectCmdkItems(){var out=[];document.querySelectorAll('#sb-nav a[href]').forEach(function(a){var href=a.getAttribute('href')||'';if(href)out.push({label:a.textContent.trim(),kind:'view',href:href});});if($$('studio-card'))out.push({label:'Open Trigger & Schedule Studio',kind:'action',fn:openStudio});var seen={};document.querySelectorAll('#console-view a[href^=\"/console/runs/\"],#console-view a[href^=\"/console/workflows/\"]').forEach(function(a){var h=a.getAttribute('href');if(h&&!seen[h]){seen[h]=1;out.push({label:a.textContent.trim(),kind:h.indexOf('/runs/')>=0?'run':'workflow',href:h});}});return out;}\n")
+    b.push_str("function collectCmdkItems(){var out=[];document.querySelectorAll('#sb-nav a[href]').forEach(function(a){var href=a.getAttribute('href')||'';if(href)out.push({label:a.textContent.trim(),kind:'view',href:href});});if($$('studio-card'))out.push({label:'Open Trigger & Schedule Studio',kind:'action',fn:function(){showDlg('studio-card');}});var seen={};document.querySelectorAll('#console-view a[href^=\"/console/runs/\"],#console-view a[href^=\"/console/workflows/\"]').forEach(function(a){var h=a.getAttribute('href');if(h&&!seen[h]){seen[h]=1;out.push({label:a.textContent.trim(),kind:h.indexOf('/runs/')>=0?'run':'workflow',href:h});}});return out;}\n")
     b.push_str("function renderCmdk(q){var ul=$$('cmdk-list');if(!ul)return;var term=(q||'').toLowerCase();var all=collectCmdkItems().filter(function(it){return !term||it.label.toLowerCase().indexOf(term)>=0||it.kind.indexOf(term)>=0||(it.href||'').toLowerCase().indexOf(term)>=0;});S.cmdkItems=all.slice(0,24);if(S.cmdkIdx>=S.cmdkItems.length)S.cmdkIdx=0;ul.innerHTML='';S.cmdkItems.forEach(function(it,idx){var li=document.createElement('li');if(idx===S.cmdkIdx)li.className='act';li.setAttribute('role','option');var sp=document.createElement('span');sp.textContent=it.label;var k=document.createElement('span');k.className='cmdk-kind';k.textContent=it.kind;li.appendChild(sp);li.appendChild(k);li.addEventListener('click',function(){runCmdkItem(it);});ul.appendChild(li);});}\n")
     b.push_str("function runCmdkItem(it){closeCmdk();if(!it)return;if(it.fn){it.fn();return;}if(it.href){var br=$$('ds-nav-bridge');window.__dbPush(it.href);if(br){br.dispatchEvent(new CustomEvent('db-nav',{detail:{url:it.href}}));}else{location.href=it.href;}}}\n")
-    b.push_str("function openCmdk(){var dlg=$$('cmdk-dialog'),bd=$$('cmdk-backdrop'),inp=$$('cmdk-input');if(!dlg)return;dlg.hidden=false;if(bd)bd.hidden=false;S.cmdkIdx=0;if(inp){inp.value='';renderCmdk('');inp.focus();}}\n")
-    b.push_str("function closeCmdk(){var dlg=$$('cmdk-dialog'),bd=$$('cmdk-backdrop');if(dlg)dlg.hidden=true;if(bd)bd.hidden=true;}\n")
 
     // Live SSE tailing on Run Detail Stream tab
     b.push_str("function stopTail(){if(S.tailTimer){clearInterval(S.tailTimer);S.tailTimer=null;}var btn=$$('btn-stream-tail');if(btn){btn.textContent='Live Tail: Off';btn.setAttribute('aria-pressed','false');}}\n")
@@ -282,10 +286,9 @@ pub fn assets_js() -> str {
     b.push_str("document.addEventListener('click',function(e){var t=e.target;if(!t||!t.closest)return;\n")
     b.push_str("  if(t.closest('#sb-toggle')){var sb=$$('sb'),btn=$$('sb-toggle');if(sb){var open=sb.classList.toggle('sb-open');if(btn)btn.setAttribute('aria-expanded',open?'true':'false');}return;}\n")
     b.push_str("  if(t.closest('#sb-nav a')){var sb2=$$('sb'),b2=$$('sb-toggle');if(sb2)sb2.classList.remove('sb-open');if(b2)b2.setAttribute('aria-expanded','false');return;}\n")
-    b.push_str("  if(t.closest('#cmdk-trigger')){openCmdk();return;}\n")
-    b.push_str("  if(t.closest('#cmdk-close')||t.id==='cmdk-backdrop'){closeCmdk();return;}\n")
-    b.push_str("  if(t.closest('#btn-open-studio')){openStudio();return;}\n")
-    b.push_str("  if(t.closest('#btn-close-studio')||t.id==='studio-backdrop'){closeStudio();return;}\n")
+    b.push_str("  if(t.closest('#cmdk-trigger')){prepCmdk();}\n")
+    b.push_str("  if(!('commandForElement' in HTMLButtonElement.prototype)){var cb=t.closest('button[commandfor][command]');if(cb){var tid=cb.getAttribute('commandfor'),cm=cb.getAttribute('command');if(cm==='show-modal')showDlg(tid);else if(cm==='close')closeDlg(tid);return;}}\n")
+    b.push_str("  if(!('closedBy' in HTMLDialogElement.prototype)&&t.tagName==='DIALOG'&&t.getAttribute('closedby')==='any'&&t.open){closeDlg(t.id);return;}\n")
     b.push_str("  var cp=t.closest('.js-copy');if(cp){copyText(cp.value||cp.textContent||'');return;}\n")
     b.push_str("  var sr=t.closest('.js-sec-rotate');if(sr){var ni=$$('sec-rev-name'),vi=$$('sec-rev-value');if(ni){ni.value=sr.value||'';ni.scrollIntoView({behavior:'smooth',block:'center'});}if(vi)vi.focus();toast('Ready to rotate '+sr.value,false);return;}\n")
     b.push_str("  var ti=t.closest('.js-tool-invoke');if(ti){var parts=(ti.value||'').split('@');var tn=$$('tool-invoke-name'),tv=$$('tool-invoke-version'),ta=$$('tool-invoke-args');if(tn){tn.value=parts[0]||'';tn.scrollIntoView({behavior:'smooth',block:'center'});}if(tv)tv.value=parts[1]||'';if(ta)ta.focus();return;}\n")
@@ -307,11 +310,10 @@ pub fn assets_js() -> str {
     b.push_str("  if(t.id==='cmdk-input'){S.cmdkIdx=0;renderCmdk(t.value);return;}\n")
     b.push_str("  if(t.id==='auth-b-owner'||t.id==='auth-b-rec'||t.id==='auth-b-target'){syncGrantBuilder();return;}\n")
     b.push_str("});\n")
-    b.push_str("document.addEventListener('keydown',function(e){var dlg=$$('cmdk-dialog'),isOpen=dlg&&!dlg.hidden;\n")
+    b.push_str("document.addEventListener('keydown',function(e){var dlg=$$('cmdk-dialog'),isOpen=Boolean(dlg&&dlg.open);\n")
     b.push_str("  if((e.metaKey||e.ctrlKey)&&String(e.key).toLowerCase()==='k'){e.preventDefault();if(isOpen)closeCmdk();else openCmdk();return;}\n")
     b.push_str("  var tag=(e.target&&e.target.tagName)||'';var typing=(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT');\n")
     b.push_str("  if(!isOpen&&!typing&&e.key==='/'){e.preventDefault();openCmdk();return;}\n")
-    b.push_str("  if(e.key==='Escape'){closeCmdk();closeStudio();return;}\n")
     b.push_str("  if(isOpen){if(e.key==='ArrowDown'){e.preventDefault();S.cmdkIdx=Math.min(S.cmdkItems.length-1,S.cmdkIdx+1);renderCmdk(($$('cmdk-input')||{}).value||'');}else if(e.key==='ArrowUp'){e.preventDefault();S.cmdkIdx=Math.max(0,S.cmdkIdx-1);renderCmdk(($$('cmdk-input')||{}).value||'');}else if(e.key==='Enter'){e.preventDefault();runCmdkItem(S.cmdkItems[S.cmdkIdx]);}}\n")
     b.push_str("});\n")
 
@@ -323,3 +325,13 @@ pub fn assets_js() -> str {
     b.push_str("})();\n")
     b.finish()
 }
+
+/// Deterministic BLAKE3 manifest for the embedded Mission Control console assets.
+pub fn asset_manifest() -> datastar.assets.AssetManifest {
+    let m = datastar.assets.AssetManifest.new()
+    let _ = m.register_str("/console/assets/console.css", assets_css())
+    let _ = m.register_str("/console/assets/console.js", assets_js())
+    let _ = m.register_str("/console/assets/datastar.js", dagblood.datastar.datastar_js())
+    move m
+}
+

@@ -76,8 +76,8 @@ test "wave4_console_mission_control_cmdk_and_ux_fixes" {
         assert dash.contains(">Govern</div>")
         assert dash.contains(">Configure</div>")
         assert dash.contains("id=\"sb-toggle\"") && dash.contains("aria-controls=\"sb-nav\"")
-        assert dash.contains("id=\"cmdk-dialog\"") && dash.contains("role=\"dialog\"") && dash.contains("for=\"cmdk-input\"")
-        assert dash.contains("class=\"studio-drawer\"") && dash.contains("id=\"btn-open-studio\"") && dash.contains("id=\"btn-close-studio\"")
+        assert dash.contains("<dialog id=\"cmdk-dialog\"") && dash.contains("closedby=\"any\"") && dash.contains("commandfor=\"cmdk-dialog\"") && dash.contains("for=\"cmdk-input\"")
+        assert dash.contains("<dialog id=\"studio-card\"") && dash.contains("class=\"studio-drawer\"") && dash.contains("id=\"btn-open-studio\"") && dash.contains("commandfor=\"studio-card\"") && dash.contains("id=\"btn-close-studio\"")
         assert dash.contains("id=\"kpi-rate\" class=\"kpi\" data-text=\"$$kpiRate\">—</div>")
 
         // 4. Workers: chips + b-warn unrestricted pill + relative heartbeat

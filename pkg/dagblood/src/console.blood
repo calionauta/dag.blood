@@ -160,7 +160,12 @@ pub fn fmt_ts_cell(epoch_ms: i64, now_ms: i64) -> str {
 
 priv fn fn_nav(active: str, href: str, label: str, key: str) -> str {
     let cls = if active == key { " class=\"act\"" } else { "" }
-    "<a href=\"$href\"$cls data-class:act=\"$$page === '$key'\" data-on:click=\"evt.preventDefault(); window.__dbPush('$href'); @get('$href', {filterSignals:{include:/^$$/}})\">$label</a>"
+    let safe_url = match (try datastar.html.SafeUrl.local(href)) {
+        .Ok(u) => u.as_str()
+        .Err(_) => "/console/"
+    }
+    let e_href = dagblood.html.esc(safe_url)
+    "<a href=\"$e_href\"$cls data-class:act=\"$$page === '$key'\" data-on:click=\"evt.preventDefault(); window.__dbPush('$e_href'); @get('$e_href', {filterSignals:{include:/^$$/}})\">$label</a>"
 }
 
 priv fn initial_signals_json(page: str, title: str, route: str, init_sync: str) -> str {
@@ -219,7 +224,7 @@ priv fn render_sidebar_nav(active: str) -> str {
 }
 
 priv fn render_cmdk_dialog() -> str {
-    "<div id=\"cmdk-backdrop\" class=\"cmdk-backdrop\" hidden></div><div id=\"cmdk-dialog\" class=\"cmdk-modal\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"cmdk-label\" hidden><div class=\"cmdk-hdr\"><label id=\"cmdk-label\" for=\"cmdk-input\">Jump to view, action, or ID</label><button id=\"cmdk-close\" type=\"button\" class=\"btn-sm\" aria-label=\"Close command palette\">Esc</button></div><input id=\"cmdk-input\" type=\"text\" autocomplete=\"off\" placeholder=\"Filter 18 views, actions, or visible IDs…\"><ul id=\"cmdk-list\" role=\"listbox\" aria-label=\"Command palette results\"></ul></div>"
+    "<dialog id=\"cmdk-dialog\" class=\"cmdk-modal\" ${datastar.html.dialog_closedby_attr(.Any)} aria-labelledby=\"cmdk-label\"><div class=\"cmdk-hdr\"><label id=\"cmdk-label\" for=\"cmdk-input\">Jump to view, action, or ID</label><button id=\"cmdk-close\" type=\"button\" class=\"btn-sm\" commandfor=\"cmdk-dialog\" command=\"close\" aria-label=\"Close command palette\">Esc</button></div><input id=\"cmdk-input\" type=\"text\" autocomplete=\"off\" placeholder=\"Filter 18 views, actions, or visible IDs…\"><ul id=\"cmdk-list\" role=\"listbox\" aria-label=\"Command palette results\"></ul></dialog>"
 }
 
 priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, nonce: str, origin: str, now_ms: i64) -> str {
@@ -229,14 +234,18 @@ priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, n
     let e_nonce = dagblood.html.esc(nonce)
     let e_origin = dagblood.html.esc(origin)
     let e_sync = dagblood.html.esc(init_sync)
+    let manifest = asset_manifest()
+    let css_url = manifest.url("/console/assets/console.css")
+    let js_url = manifest.url("/console/assets/console.js")
+    let ds_url = manifest.url("/console/assets/datastar.js")
     let out = std.text.Builder.new()
     out.push_str("<!DOCTYPE html><html lang=\"en\" data-nonce=\"$e_nonce\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"db-origin\" content=\"$e_origin\"><title id=\"doc-title\">")
     out.push_str(dagblood.html.esc(title))
     out.push_str(" · dagblood</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1120'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23f43f5e'/%3E%3C/svg%3E\">")
-    out.push_str("<link rel=\"stylesheet\" href=\"/console/assets/console.css\">")
+    out.push_str("<link rel=\"stylesheet\" href=\"$css_url\">")
     out.push_str("<style nonce=\"$e_nonce\">a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--run);outline-offset:2px}button:disabled,input:disabled,select:disabled,textarea:disabled{opacity:.5;cursor:not-allowed}</style>")
-    out.push_str("<script nonce=\"$e_nonce\" src=\"/console/assets/console.js\"></script>")
-    out.push_str("<script nonce=\"$e_nonce\" type=\"module\" src=\"/console/assets/datastar.js\"></script>")
+    out.push_str("<script nonce=\"$e_nonce\" src=\"$js_url\"></script>")
+    out.push_str("<script nonce=\"$e_nonce\" type=\"module\" src=\"$ds_url\"></script>")
     out.push_str("</head><body data-signals=\"$sig_attr\">")
     out.push_str("<div id=\"ds-nav-bridge\" style=\"display:none\" data-on:db-nav=\"@get(evt.detail.url, {filterSignals:{include:/^$$/}})\"></div>")
     out.push_str("<aside id=\"sb\" class=\"side\"><div class=\"side-top\"><div class=\"brand\"><span class=\"dot\"></span>dagblood</div><button id=\"sb-toggle\" class=\"sb-toggle btn-sm\" type=\"button\" aria-expanded=\"false\" aria-controls=\"sb-nav\" aria-label=\"Toggle navigation menu\">Menu</button></div>")
@@ -247,15 +256,18 @@ priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, n
     out.push_str(dagblood.html.esc(title))
     out.push_str("</h1><div class=\"hdr-sub\">Blood + SQLite + Datastar v1 · Last sync: <span id=\"last-sync\" data-text=\"$$lastSync\">$e_sync</span></div></div>")
     out.push_str("<div class=\"hdr-actions\">")
-    out.push_str("<button id=\"cmdk-trigger\" class=\"btn-sm cmdk-btn\" type=\"button\" aria-label=\"Open command palette\">Jump <kbd>⌘K</kbd></button>")
+    out.push_str("<button id=\"cmdk-trigger\" class=\"btn-sm cmdk-btn\" type=\"button\" commandfor=\"cmdk-dialog\" command=\"show-modal\" aria-label=\"Open command palette\">Jump <kbd>⌘K</kbd></button>")
     out.push_str("<button id=\"live-pill\" class=\"live-pill\" type=\"button\" data-class:paused=\"!$$live\" data-on:click=\"$$live = !$$live; $$live && $$page === 'dash' && @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\"><span class=\"pulse-dot\"></span><span id=\"live-label\" data-text=\"$$live ? 'LIVE' : 'PAUSED'\">LIVE</span></button>")
     out.push_str("<button type=\"button\" class=\"btn-sm\" data-on:click=\"$$page === 'dash' ? @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}}) : @get($$route, {filterSignals:{include:/^$$/}})\">Refresh</button>")
     if !readonly {
-        out.push_str("<button id=\"btn-open-studio\" class=\"btn-primary btn-sm\" type=\"button\" data-show=\"$$page === 'dash'\">+ Trigger / Schedule</button>")
+        out.push_str("<button id=\"btn-open-studio\" class=\"btn-primary btn-sm\" type=\"button\" commandfor=\"studio-card\" command=\"show-modal\" data-show=\"$$page === 'dash'\">+ Trigger / Schedule</button>")
     }
     out.push_str("</div></div>")
     out.push_str(wrap_view(active, title, body))
     out.push_str(render_cmdk_dialog())
+    if !readonly {
+        out.push_str(render_studio_drawer())
+    }
     out.push_str("<div id=\"toast-wrap\" class=\"toast-wrap\" data-effect=\"if($$_toastSeq > 0) window.__dbToast($$_toastSeq, $$_toastMsg, $$_toastErr)\"></div>")
     out.push_str("</main></body></html>")
     out.finish()

@@ -2,7 +2,11 @@ namespace dagblood.console
 
 /// Render an internal console link using Datastar partial navigation (no full reload).
 pub fn ds_link(href: str, label_html: str) -> str {
-    let e_href = dagblood.html.esc(href)
+    let safe_url = match (try datastar.html.SafeUrl.local(href)) {
+        .Ok(u) => u.as_str()
+        .Err(_) => "/console/"
+    }
+    let e_href = dagblood.html.esc(safe_url)
     "<a href=\"$e_href\" data-on:click=\"evt.preventDefault(); window.__dbPush('$e_href'); @get('$e_href', {filterSignals:{include:/^$$/}})\">$label_html</a>"
 }
 

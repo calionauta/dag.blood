@@ -59,18 +59,16 @@ pub fn render_dashboard(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } 
     b.push_str("<div class=\"card\"><div class=\"card-hdr\"><div class=\"card-title\">Configured Triggers</div>${ds_link("/console/triggers", "Manage →")}</div><div class=\"tbl-scroll\"><table><thead><tr><th>ID</th><th>Workflow</th><th>Kind</th><th>State</th><th>Action</th></tr></thead><tbody id=\"tbl-triggers\"></tbody></table></div></div>")
     b.push_str("</div>")
 
-    // Trigger & Schedule Studio in a clean slide-over drawer (kept in DOM for tests & instant open)
-    if !cfg.readonly {
-        render_studio_drawer(mut b)
-    }
-
     ("Dashboard", "dash", b.finish())
 }
 
-priv fn render_studio_drawer(mut b: std.text.Builder) {
-    b.push_str("<div id=\"studio-backdrop\" class=\"studio-backdrop\" hidden></div>")
-    b.push_str("<aside id=\"studio-card\" class=\"studio-drawer\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"studio-title\" hidden>")
-    b.push_str("<div class=\"studio-drawer-hdr\"><div><div id=\"studio-title\" class=\"card-title\">Trigger &amp; Schedule Studio</div><div class=\"card-meta\">Datastar SSE hypermedia · zero-reload dispatch</div></div><button id=\"btn-close-studio\" type=\"button\" class=\"btn-sm\" aria-label=\"Close studio drawer\">Close (Esc)</button></div>")
+/// Render the Trigger & Schedule Studio as a native Tier 0 `<dialog closedby="any">`.
+/// Rendered inside `layout()` on every non-readonly console view so `commandfor="studio-card"`
+/// and Command Palette actions work globally with zero orphan HTML targets.
+pub fn render_studio_drawer() -> str {
+    let b = std.text.Builder.new()
+    b.push_str("<dialog id=\"studio-card\" class=\"studio-drawer\" ${datastar.html.dialog_closedby_attr(.Any)} aria-labelledby=\"studio-title\">")
+    b.push_str("<div class=\"studio-drawer-hdr\"><div><div id=\"studio-title\" class=\"card-title\">Trigger &amp; Schedule Studio</div><div class=\"card-meta\">Datastar SSE hypermedia · zero-reload dispatch</div></div><button id=\"btn-close-studio\" type=\"button\" class=\"btn-sm\" commandfor=\"studio-card\" command=\"close\" aria-label=\"Close studio drawer\">Close (Esc)</button></div>")
     b.push_str("<div class=\"studio-drawer-body\">")
     b.push_str("<div class=\"tabs\">")
     b.push_str("<button type=\"button\" class=\"tab-btn act\" data-class:act=\"$$tab === 'run'\" data-on:click=\"$$tab = 'run'\">Run / Schedule</button>")
@@ -83,7 +81,8 @@ priv fn render_studio_drawer(mut b: std.text.Builder) {
     render_studio_tab_trigger(mut b)
     render_studio_tab_event(mut b)
     render_studio_tab_wf(mut b)
-    b.push_str("</div></aside>")
+    b.push_str("</div></dialog>")
+    b.finish()
 }
 
 priv fn render_studio_tab_run(mut b: std.text.Builder) {

@@ -2,29 +2,7 @@ namespace dagblood.html
 
 /// Escape untrusted text for safe inclusion inside HTML element content and quoted attributes.
 pub fn esc(s: str) -> str {
-    let out = std.text.Builder.new()
-    let raw = std.bytes.of_str(s)
-    let bytes = raw.view_of()
-    let n = bytes.len()
-    let i: u64 = 0
-    while i < n {
-        let b = bytes[i]
-        match b {
-            '&' => out.push_str("&amp;")
-            '<' => out.push_str("&lt;")
-            '>' => out.push_str("&gt;")
-            '"' => out.push_str("&quot;")
-            '\'' => out.push_str("&#x27;")
-            c if c < 128 => out.push_byte(c)
-            _ => {
-                // Copy multi-byte UTF-8 sequence intact
-                i = dagblood.text.push_utf8_sequence(mut out, bytes, i)
-                continue
-            }
-        }
-        i += 1
-    }
-    out.finish()
+    datastar.html.esc_html(s)
 }
 
 /// Escape a value for URL query parameters (RFC 3986 unreserved kept literal).

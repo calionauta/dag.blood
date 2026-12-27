@@ -119,7 +119,7 @@ flowchart LR
 | Language & Runtime | **Blood `0.0.25`** | Ownership-checked native binary, structured concurrency, typed capability services |
 | Persistence | **`sql` + `sql.sqlite` / `bsqlite`** | Pure-Blood ACID SQLite (WAL, 38 tables, 20 hot-path indexes, savepoint-safe tx) |
 | HTTP & Core Libraries | **`http`, `schedule`, `graph`, `metrics`** | Built-in pure-Blood packages (routing, cron/tz, `DiGraph.toposort()`, Prometheus) |
-| Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.7.2`** | Zero-dep (`deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle |
+| Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.8.0`** | Zero-dep (`deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle |
 | Cyclic Graphs | **[`pkg/stategraph`](pkg/stategraph/)** | Standalone embeddable package (`deps: [bsqlite]`, zero HTTP/console/DAG deps) |
 | External Runtime Deps | **None** | Single binary + SQLite file + optional local blob/workspace directory |
 

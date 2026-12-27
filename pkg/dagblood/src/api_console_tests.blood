@@ -198,9 +198,21 @@ test "api rest workflow run worker bridge webhook durable endpoint metrics and c
         assert dash_body.contains("window.__dbPush")
         assert dash_body.contains("data-nonce=")
         assert dash_body.contains("id=\"doc-title\"")
-        assert dash_body.contains("/console/assets/datastar.js")
+        assert dash_body.contains("/console/assets/datastar.")
         assert dash_body.contains("chart-throughput")
         assert dash_body.contains("Trigger &amp; Schedule Studio")
+        let css_url = dagblood.console.asset_manifest().url("/console/assets/console.css")
+        assert css_url != "/console/assets/console.css"
+        let fp_css = http.call(.Get, css_url.clone())
+        assert fp_css.status == 200
+        let fp_cc = w4_hdr(fp_css, "Cache-Control")
+        assert fp_cc.contains("immutable")
+        let fp_etag = w4_hdr(fp_css, "ETag")
+        assert !fp_etag.is_empty()
+        let fp_304 = http.call(.Get, css_url, "If-None-Match: $fp_etag\r\n", "")
+        assert fp_304.status == 304
+        assert http.call(.Get, "/console/assets/console.000000000000.css").status == 404
+        assert http.call(.Get, "/console/assets/console.css").status == 200
         assert http.call(.Get, "/console/workflows").status == 200
         assert http.call(.Get, "/console/workflows/apiwf").status == 200
         assert http.call(.Get, "/console/triggers").status == 200
