@@ -717,3 +717,11 @@ pub fn parse_str_map(json_str: str) -> Vec<(str, str)> {
     }
     move out
 }
+
+/// Return a raw JSON field value or `fallback` when absent or null.
+pub fn field_raw_or(val: JsonVal, key: str, fallback: str) -> str {
+    match val.get(key) {
+        .Some(.Null) | .None => fallback.clone()
+        .Some(v) => v.to_json()
+    }
+}

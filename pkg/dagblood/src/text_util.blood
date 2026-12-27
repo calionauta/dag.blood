@@ -10,3 +10,33 @@ pub fn push_utf8_sequence(mut out: std.text.Builder, bytes: [u8], start: u64) ->
     out.push_utf8_lossy(bytes[start..i])
     i
 }
+
+/// Return true if `s` contains a `..` path segment.
+pub fn has_dotdot_segment(s: str) -> bool {
+    s == ".." || s.starts_with("../") || s.ends_with("/..") || s.contains("/../")
+}
+
+/// Parse an ASCII hex digit into `0..=15`.
+pub fn from_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// Return true if `b` is allowed in path-like identifiers (`[a-zA-Z0-9._/-]`).
+pub fn is_path_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '/'
+}
+
+/// Return trimmed `actor`, or `"system"` when blank.
+pub fn actor_or_system(actor: str) -> str {
+    let trimmed = actor.trim()
+    if trimmed.is_empty() { "system" } else { trimmed.clone() }
+}

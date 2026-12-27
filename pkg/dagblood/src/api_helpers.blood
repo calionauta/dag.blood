@@ -316,10 +316,7 @@ pub fn split_run_step(dot: Option<u64>, p0: str, parsed: dagblood.json.JsonVal) 
 
 /// Return a raw JSON field value or a default JSON snippet when absent/null.
 pub fn json_field_raw(parsed: dagblood.json.JsonVal, key: str, fallback: str) -> str {
-    match parsed.get(key) {
-        .Some(.Null) | .None => fallback.clone()
-        .Some(v) => v.to_json()
-    }
+    dagblood.json.field_raw_or(parsed, key, fallback)
 }
 
 /// Parse an optional non-negative integer JSON field.

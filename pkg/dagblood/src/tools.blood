@@ -100,16 +100,6 @@ priv struct SecretCtx {
     worker_grants: Option<Vec<str>>,
 }
 
-priv fn is_tool_name_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '_'
-        || b == '-'
-        || b == '.'
-        || b == '/'
-}
-
 priv fn is_tool_version_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
         || (b >= 'A' && b <= 'Z')
@@ -118,10 +108,6 @@ priv fn is_tool_version_char(b: u8) -> bool {
         || b == '-'
         || b == '.'
         || b == '+'
-}
-
-priv fn has_dotdot_segment(s: str) -> bool {
-    s == ".." || s.starts_with("../") || s.ends_with("/..") || s.contains("/../")
 }
 
 /// Validate a tool name identifier (no whitespace, no traversal, 1..=128 bytes).
@@ -135,12 +121,12 @@ pub fn validate_tool_name(name: str) -> Result<(), str> {
     if name.starts_with("/") || name.ends_with("/") || name.contains("//") {
         return .Err("tool name must not start/end with '/' or contain '//'")
     }
-    if has_dotdot_segment(name) {
+    if dagblood.text.has_dotdot_segment(name) {
         return .Err("tool name must not contain '..' path traversal")
     }
     let raw = std.bytes.of_str(name)
     for b in raw.view_of() {
-        if !is_tool_name_char(b) {
+        if !dagblood.text.is_path_ident_char(b) {
             return .Err("tool name contains invalid character (allowed: [a-zA-Z0-9._/-])")
         }
     }
@@ -317,11 +303,6 @@ pub fn compute_revision_hash(
     dagblood.html.to_hex(digest)
 }
 
-priv fn actor_or_system(actor: str) -> str {
-    let t = actor.trim()
-    if t.is_empty() { "system" } else { t.clone() }
-}
-
 /// Register an immutable `(name, version)` tool revision.
 /// Conflicting payload for an existing `(name, version)` returns `409 Conflict`.
 /// Host shell transports return `400 Bad Request`.
@@ -395,7 +376,7 @@ pub fn register_tool(
         return .Err(dagblood.errors.EngineError.conflict("tool '${req.name}@${req.version}' already exists with a different immutable definition"))
     }
 
-    let who = actor_or_system(req.actor)
+    let who = dagblood.text.actor_or_system(req.actor)
     let desc = req.description.trim().clone()
     let _ = sql"INSERT INTO tools_revisions (name, version, revision_hash, transport_kind, commands_json, positional_args_json, options_json, constraints_json, streams_json, result_schema_json, error_cases_json, middleware_json, description, created_by, created_at_ms) VALUES (${req.name}, ${req.version}, $rev_hash, $transport, $cmd_j, $pos_j, $opt_j, $con_j, $str_j, $res_j, $err_j, $mw_j, $desc, $who, $now_ms)".exec()?
 
