@@ -1,6 +1,6 @@
 Package {
     name: "stategraph"
-    version: "0.5.0"
+    version: "0.5.1"
     caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

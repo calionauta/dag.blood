@@ -2,7 +2,7 @@
 
 **Durable DAG & cyclic-graph workflow engine and AI agent governance runtime in a single native Blood binary — backed by one ACID pure-Blood SQLite database and an embedded Datastar v1 Mission Control console.**
 
-`Blood 0.0.24` · `Single Native Binary (~14 MB)` · `Pure-Blood SQLite (WAL)` · `Zero External Brokers` · `11 Step Types` · `6 Trigger Kinds` · `18-View Mission Control` · `MCP + OpenAPI 3.1 + Prometheus`
+`Blood 0.0.25` · `Single Native Binary (~14 MB)` · `Pure-Blood SQLite (WAL)` · `Zero External Brokers` · `11 Step Types` · `6 Trigger Kinds` · `18-View Mission Control` · `MCP + OpenAPI 3.1 + Prometheus`
 
 ## Table of Contents
 
@@ -116,10 +116,10 @@ flowchart LR
 
 | Layer | Technology | Role |
 | --- | --- | --- |
-| Language & Runtime | **Blood `0.0.24`** | Ownership-checked native binary, structured concurrency, typed capability services |
+| Language & Runtime | **Blood `0.0.25`** | Ownership-checked native binary, structured concurrency, typed capability services |
 | Persistence | **`sql` + `sql.sqlite` / `bsqlite`** | Pure-Blood ACID SQLite (WAL, 38 tables, 20 hot-path indexes, savepoint-safe tx) |
 | HTTP & Core Libraries | **`http`, `schedule`, `graph`, `metrics`** | Built-in pure-Blood packages (routing, cron/tz, `DiGraph.toposort()`, Prometheus) |
-| Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.7.1`** | Zero-dep (`deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle |
+| Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.7.2`** | Zero-dep (`deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle |
 | Cyclic Graphs | **[`pkg/stategraph`](pkg/stategraph/)** | Standalone embeddable package (`deps: [bsqlite]`, zero HTTP/console/DAG deps) |
 | External Runtime Deps | **None** | Single binary + SQLite file + optional local blob/workspace directory |
 
@@ -263,7 +263,7 @@ Add both the dependency **and** the transitive `bsqlite` grant to your `package.
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.0", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.1", path: "pkg/stategraph" }
     caps: [.Clock, .Fs, .Random, .Stdio]
 }
 grants: [
@@ -291,7 +291,7 @@ provide { stategraph.SqliteStore("./state.db") } {
 
 You can run the full DAG engine, SQLite store, and embedded workers inside your own Blood binary — with **no HTTP server and no separate process** — by composing `dagblood.store`, `dagblood.engine`, and a custom `dagblood.worker.TaskHandler` layer (the same pattern used in [`cmd/dagblood/src/demo.blood`](cmd/dagblood/src/demo.blood)).
 
-Because `dag.blood` is structured as a 3-member monorepo (`pkg/dagblood`, `pkg/stategraph`, `cmd/dagblood`), Blood `0.0.24` resolves `pkg/stategraph` automatically as a workspace sibling at the exact same commit. Add `dagblood` (plus `sql` / `sql.sqlite`) and the 6 minimal transitive `grants` to your `package.blood` (or root `workspace.blood`):
+Because `dag.blood` is structured as a 3-member monorepo (`pkg/dagblood`, `pkg/stategraph`, `cmd/dagblood`), Blood `0.0.25` resolves `pkg/stategraph` automatically as a workspace sibling at the exact same commit. Add `dagblood` (plus `sql` / `sql.sqlite`) and the 6 minimal transitive `grants` to your `package.blood` (or root `workspace.blood`):
 
 ```blood
 Package {
@@ -302,7 +302,7 @@ Package {
     deps: [
         Dep {
             name: "dagblood"
-            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.0", path: "pkg/dagblood" }
+            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.1", path: "pkg/dagblood" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
