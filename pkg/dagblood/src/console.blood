@@ -15,6 +15,16 @@ pub struct ConsoleConfig {
     pub workspace_quota_bytes: i64 = 67_108_864,
     pub artifact_wait_ms: i64 = 5_000,
     pub allow_simulate_crash: bool = false,
+    pub asset_manifest: datastar.assets.AssetManifest = datastar.assets.AssetManifest.new(),
+}
+
+/// Return the precomputed console `AssetManifest` when populated, or compute it on demand.
+pub fn resolve_asset_manifest(config: ConsoleConfig) -> datastar.assets.AssetManifest {
+    if config.asset_manifest.len() > 0 {
+        config.asset_manifest.clone_manifest()
+    } else {
+        asset_manifest()
+    }
 }
 
 /// Service carrying console/runtime config into `http.App` cleanly (zero global state).
@@ -39,6 +49,7 @@ pub layer LiveConfig(cfg: ConsoleConfig): RuntimeConfig {
             workspace_quota_bytes: cfg.workspace_quota_bytes,
             artifact_wait_ms: cfg.artifact_wait_ms,
             allow_simulate_crash: cfg.allow_simulate_crash,
+            asset_manifest: cfg.asset_manifest.clone_manifest(),
         }
     }
 }
@@ -227,14 +238,13 @@ priv fn render_cmdk_dialog() -> str {
     "<dialog id=\"cmdk-dialog\" class=\"cmdk-modal\" ${datastar.html.dialog_closedby_attr(.Any)} aria-labelledby=\"cmdk-label\"><div class=\"cmdk-hdr\"><label id=\"cmdk-label\" for=\"cmdk-input\">Jump to view, action, or ID</label><button id=\"cmdk-close\" type=\"button\" class=\"btn-sm\" commandfor=\"cmdk-dialog\" command=\"close\" aria-label=\"Close command palette\">Esc</button></div><input id=\"cmdk-input\" type=\"text\" autocomplete=\"off\" placeholder=\"Filter 18 views, actions, or visible IDs…\"><ul id=\"cmdk-list\" role=\"listbox\" aria-label=\"Command palette results\"></ul></dialog>"
 }
 
-priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, nonce: str, origin: str, now_ms: i64) -> str {
+priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, nonce: str, origin: str, now_ms: i64, manifest: datastar.assets.AssetManifest) -> str {
     let ro_banner = if readonly { "<div class=\"ro-banner\">READ-ONLY MODE — mutations are disabled</div>" } else { "" }
     let init_sync = "${fmt_hms_utc(now_ms)} UTC"
     let sig_attr = dagblood.html.esc(initial_signals_json(active, title, route, init_sync))
     let e_nonce = dagblood.html.esc(nonce)
     let e_origin = dagblood.html.esc(origin)
     let e_sync = dagblood.html.esc(init_sync)
-    let manifest = asset_manifest()
     let css_url = manifest.url("/console/assets/console.css")
     let js_url = manifest.url("/console/assets/console.js")
     let ds_url = manifest.url("/console/assets/datastar.js")
@@ -288,7 +298,7 @@ pub fn ds_page_response(
     if !is_ds {
         let nonce = dagblood.store.gen_secret_token()
         let csp = "default-src 'self'; script-src 'self' 'nonce-$nonce'; style-src 'self' 'nonce-$nonce'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-        let html = dagblood.store.redact_text(layout(title, active, route, body, cfg.readonly, nonce, origin, now_ms))?
+        let html = dagblood.store.redact_text(layout(title, active, route, body, cfg.readonly, nonce, origin, now_ms, resolve_asset_manifest(cfg)))?
         return http.Response.text(200, move html)
             .with_content_type("text/html; charset=utf-8")
             .with_header("Content-Security-Policy", csp)

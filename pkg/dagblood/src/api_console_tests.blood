@@ -205,10 +205,17 @@ test "api rest workflow run worker bridge webhook durable endpoint metrics and c
         assert css_url != "/console/assets/console.css"
         let fp_css = http.call(.Get, css_url.clone())
         assert fp_css.status == 200
+        assert w4_hdr(fp_css, "X-Content-Type-Options") == "nosniff"
         let fp_cc = w4_hdr(fp_css, "Cache-Control")
         assert fp_cc.contains("immutable")
         let fp_etag = w4_hdr(fp_css, "ETag")
         assert !fp_etag.is_empty()
+        let fp_head = http.call(.Head, css_url.clone())
+        assert fp_head.status == 200
+        assert resp_body_str(fp_head).is_empty()
+        assert w4_hdr(fp_head, "Cache-Control").contains("immutable")
+        assert w4_hdr(fp_head, "ETag") == fp_etag
+        assert w4_hdr(fp_head, "X-Content-Type-Options") == "nosniff"
         let fp_304 = http.call(.Get, css_url, "If-None-Match: $fp_etag\r\n", "")
         assert fp_304.status == 304
         assert http.call(.Get, "/console/assets/console.000000000000.css").status == 404

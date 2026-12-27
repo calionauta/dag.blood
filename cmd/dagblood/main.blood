@@ -182,6 +182,7 @@ pub fn parse_serve_config(args: Vec<str>) -> Result<ServeConfig, str> needs { st
         workspace_quota_bytes,
         artifact_wait_ms,
         allow_simulate_crash,
+        asset_manifest: dagblood.console.asset_manifest(),
     }
     let auth_mode = dagblood.console.effective_auth_mode(console)
     .Ok(ServeConfig { console, bind_ip, bind_port, auth_mode })

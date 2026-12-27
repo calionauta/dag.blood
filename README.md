@@ -119,7 +119,7 @@ flowchart LR
 | Language & Runtime | **Blood `0.0.25`** | Ownership-checked native binary, structured concurrency, typed capability services |
 | Persistence | **`sql` + `sql.sqlite` / `bsqlite`** | Pure-Blood ACID SQLite (WAL, 38 tables, 20 hot-path indexes, savepoint-safe tx) |
 | HTTP & Core Libraries | **`http`, `schedule`, `graph`, `metrics`** | Built-in pure-Blood packages (routing, cron/tz, `DiGraph.toposort()`, Prometheus) |
-| Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.8.0`** | Zero-dep (`deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle |
+| Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.8.1`** | Zero-dep (`deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle |
 | Cyclic Graphs | **[`pkg/stategraph`](pkg/stategraph/)** | Standalone embeddable package (`deps: [bsqlite]`, zero HTTP/console/DAG deps) |
 | External Runtime Deps | **None** | Single binary + SQLite file + optional local blob/workspace directory |
 
@@ -263,7 +263,7 @@ Add both the dependency **and** the transitive `bsqlite` grant to your `package.
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.1", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.2", path: "pkg/stategraph" }
     caps: [.Clock, .Fs, .Random, .Stdio]
 }
 grants: [
@@ -302,7 +302,7 @@ Package {
     deps: [
         Dep {
             name: "dagblood"
-            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.1", path: "pkg/dagblood" }
+            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.5.2", path: "pkg/dagblood" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

@@ -272,8 +272,8 @@ priv fn register_console_routes(mut b: http.RouterBuilder) fails { http.RouteCon
     b.add(.Post, "/console/*path", R_CONSOLE_SUB_POST)?
 }
 
-priv fn serve_console_asset(req: http.Request, file: str) -> http.Response {
-    let manifest = dagblood.console.asset_manifest()
+priv fn serve_console_asset(req: http.Request, file: str, cfg: dagblood.console.ConsoleConfig) -> http.Response {
+    let manifest = dagblood.console.resolve_asset_manifest(cfg)
     let .Some(res) = manifest.resolve("/console/assets/$file") else {
         return http.Response.text(404, "not found")
     }
@@ -288,11 +288,20 @@ priv fn serve_console_asset(req: http.Request, file: str) -> http.Response {
         return http.Response.empty(304)
             .with_header("ETag", res.etag)
             .with_header("Cache-Control", cc)
+            .with_header("X-Content-Type-Options", "nosniff")
+    }
+    if req.method() is .Head {
+        return http.Response.empty(200)
+            .with_content_type(ct)
+            .with_header("ETag", res.etag)
+            .with_header("Cache-Control", cc)
+            .with_header("X-Content-Type-Options", "nosniff")
     }
     http.Response.text(200, body)
         .with_content_type(ct)
         .with_header("ETag", res.etag)
         .with_header("Cache-Control", cc)
+        .with_header("X-Content-Type-Options", "nosniff")
 }
 
 /// Complete Blood `http.App` layer exposing REST API, `/v1/` unified and worker bridge routes,
@@ -334,7 +343,7 @@ priv fn dispatch_console_route(
 ) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { sql.Error } {
     match req.route_id {
         R_CONSOLE_ROOT => return http.Response.empty(302).with_header("Location", "/console/")
-        R_CONSOLE_ASSET => return serve_console_asset(req, p0)
+        R_CONSOLE_ASSET => return serve_console_asset(req, p0, cfg)
         _ => ()
     }
     let actor = match require_operator_auth(cfg, req.header("Authorization"), req.header("X-Forwarded-User"), false) {

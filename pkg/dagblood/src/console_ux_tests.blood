@@ -200,5 +200,8 @@ test "wave4_console_actions_fork_signal_and_simulate" {
         assert sim_ro.status == 200
         assert resp_body_str(sim_ro).contains("id=\"auth-sim-result\"")
         assert dagblood.store.count_table("events")? == ev_before
+        let ro_dash = http.call(.Get, "/console/")
+        assert ro_dash.status == 200
+        datastar.lint.assert_clean(datastar.lint.lint_html(resp_body_str(ro_dash), w4_lint_cfg()))?
     }
 }
