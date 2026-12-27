@@ -87,10 +87,6 @@ priv fn is_op_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
 }
 
-priv fn has_dotdot_segment(target: str) -> bool {
-    target == ".." || target.starts_with("../") || target.ends_with("/..") || target.contains("/../")
-}
-
 priv fn validate_wildcard_star(field: str, s: str) -> Result<(), str> {
     let raw = std.bytes.of_str(s)
     let bytes = raw.view_of()
@@ -218,7 +214,7 @@ pub fn parse_grant(raw: str) -> Result<Grant, str> {
 
     let target = after_c1[c2 + 1..after_c1.len()].trim().clone()
     validate_token("target", target, true)?
-    if (rt == "filesystem" || rt == "path") && has_dotdot_segment(target) {
+    if (rt == "filesystem" || rt == "path") && dagblood.text.has_dotdot_segment(target) {
         return .Err("target must not contain '..' path traversal")
     }
 
@@ -681,7 +677,7 @@ priv fn resolve_req_grant(req: AuthRequest, bindings: PlaceholderBindings, recip
     if target.is_empty() {
         return .Err("target must not be empty")
     }
-    if (req.resource_type == "filesystem" || req.resource_type == "path") && has_dotdot_segment(target) {
+    if (req.resource_type == "filesystem" || req.resource_type == "path") && dagblood.text.has_dotdot_segment(target) {
         return .Err("path traversal '..' denied")
     }
     .Ok(Grant {

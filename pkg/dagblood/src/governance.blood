@@ -586,50 +586,20 @@ priv struct ForkSgState {
     inserted_checkpoints: Vec<stategraph.CheckpointRecord>,
 }
 
-priv fn make_sg_run(
-    id: str, graph_name: str, status: str, current_revision: i64, current_node: str,
-    parent_run_id: str, parent_revision: i64, created_at_ms: i64, updated_at_ms: i64,
-) -> stategraph.RunRecord {
-    // bandage-ignore-next-line code-duplication -- mirrors stategraph.RunRecord constructor
-    stategraph.RunRecord {
-        id: id.clone(), graph_name: graph_name.clone(), status: status.clone(),
-        current_revision, current_node: current_node.clone(), parent_run_id: parent_run_id.clone(),
-        parent_revision, created_at_ms, updated_at_ms,
-    }
-}
-
-priv fn make_sg_ck(
-    // bandage-ignore-next-line code-duplication -- mirrors sg_bridge.build_checkpoint_record without editing unowned sg_bridge.blood
-    run_id: str, revision: i64, parent_run_id: str, parent_revision: i64, node_id: str,
-    next_node_id: str, branch: str, status: str, step_key: str, state_json: str,
-    pause_token: str, pause_reason: str, pause_prompt_json: str, resume_answer_json: str,
-    error_text: str, created_at_ms: i64,
-) -> stategraph.CheckpointRecord {
-    // bandage-ignore-next-line code-duplication -- mirrors stategraph.CheckpointRecord constructor
-    stategraph.CheckpointRecord {
-        run_id: run_id.clone(), revision, parent_run_id: parent_run_id.clone(), parent_revision,
-        node_id: node_id.clone(), next_node_id: next_node_id.clone(), branch: branch.clone(),
-        status: status.clone(), step_key: step_key.clone(), state_json: state_json.clone(),
-        pause_token: pause_token.clone(), pause_reason: pause_reason.clone(),
-        pause_prompt_json: pause_prompt_json.clone(), resume_answer_json: resume_answer_json.clone(),
-        error_text: error_text.clone(), created_at_ms,
-    }
-}
-
 priv fn fork_build_run(r: GovSgRunRow) -> stategraph.RunRecord {
-    make_sg_run(r.id, r.graph_name, r.status, r.current_revision, r.current_node, r.parent_run_id, r.parent_revision, r.created_at_ms, r.updated_at_ms)
+    dagblood.sg_bridge.build_run_record(r.id, r.graph_name, r.status, r.current_revision, r.current_node, r.parent_run_id, r.parent_revision, r.created_at_ms, r.updated_at_ms)
 }
 
 priv fn fork_build_ck(c: GovSgCkRow) -> stategraph.CheckpointRecord {
-    make_sg_ck(c.run_id, c.revision, c.parent_run_id, c.parent_revision, c.node_id, c.next_node_id, c.branch, c.status, c.step_key, c.state_json, c.pause_token, c.pause_reason, c.pause_prompt_json, c.resume_answer_json, c.error_text, c.created_at_ms)
+    dagblood.sg_bridge.build_checkpoint_record(c.run_id, c.revision, c.parent_run_id, c.parent_revision, c.node_id, c.next_node_id, c.branch, c.status, c.step_key, c.state_json, c.pause_token, c.pause_reason, c.pause_prompt_json, c.resume_answer_json, c.error_text, c.created_at_ms)
 }
 
 priv fn fork_dup_run(r: stategraph.RunRecord) -> stategraph.RunRecord {
-    make_sg_run(r.id, r.graph_name, r.status, r.current_revision, r.current_node, r.parent_run_id, r.parent_revision, r.created_at_ms, r.updated_at_ms)
+    dagblood.sg_bridge.build_run_record(r.id, r.graph_name, r.status, r.current_revision, r.current_node, r.parent_run_id, r.parent_revision, r.created_at_ms, r.updated_at_ms)
 }
 
 priv fn fork_dup_ck(c: stategraph.CheckpointRecord) -> stategraph.CheckpointRecord {
-    make_sg_ck(c.run_id, c.revision, c.parent_run_id, c.parent_revision, c.node_id, c.next_node_id, c.branch, c.status, c.step_key, c.state_json, c.pause_token, c.pause_reason, c.pause_prompt_json, c.resume_answer_json, c.error_text, c.created_at_ms)
+    dagblood.sg_bridge.build_checkpoint_record(c.run_id, c.revision, c.parent_run_id, c.parent_revision, c.node_id, c.next_node_id, c.branch, c.status, c.step_key, c.state_json, c.pause_token, c.pause_reason, c.pause_prompt_json, c.resume_answer_json, c.error_text, c.created_at_ms)
 }
 
 priv layer ForkSgStore(

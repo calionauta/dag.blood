@@ -92,16 +92,6 @@ priv fn has_null_byte(s: str) -> bool {
     false
 }
 
-priv fn is_scope_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '_'
-        || b == '-'
-        || b == '.'
-        || b == '/'
-}
-
 /// Validate a secret scope pattern (`[a-zA-Z0-9._/-]` with optional trailing `*`, no `..`).
 pub fn validate_secret_scope(scope: str) -> Result<(), str> {
     if scope.is_empty() {
@@ -126,7 +116,7 @@ pub fn validate_secret_scope(scope: str) -> Result<(), str> {
         }
         let raw_b = std.bytes.of_str(base)
         for ch in raw_b.view_of() {
-            if !is_scope_char(ch) {
+            if !dagblood.text.is_path_ident_char(ch) {
                 return .Err("secret_scope contains invalid character")
             }
         }

@@ -99,13 +99,6 @@ pub fn form_get(pairs: Vec<(str, str)>, key: str) -> Option<str> {
     .None
 }
 
-priv fn from_hex(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { .Some(b - '0') }
-    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
-    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
-    else { .None }
-}
-
 pub fn form_decode(s: str) -> str {
     let raw = std.bytes.of_str(s)
     let bytes = raw.view_of()
@@ -118,8 +111,8 @@ pub fn form_decode(s: str) -> str {
             out.push_byte(' ')
             i += 1
         } else if b == '%' && i + 2 < n {
-            let h1 = from_hex(bytes[i + 1])
-            let h2 = from_hex(bytes[i + 2])
+            let h1 = dagblood.text.from_hex_digit(bytes[i + 1])
+            let h2 = dagblood.text.from_hex_digit(bytes[i + 2])
             match (h1, h2) {
                 (.Some(hi), .Some(lo)) => {
                     out.push_byte((hi << 4) | lo)

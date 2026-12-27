@@ -50,7 +50,7 @@ priv struct SgBridgeState {
     inserted_checkpoints: Vec<stategraph.CheckpointRecord>,
 }
 
-priv fn build_run_record(
+pub fn build_run_record(
     id: str,
     graph_name: str,
     status: str,
@@ -74,7 +74,7 @@ priv fn build_run_record(
     }
 }
 
-priv fn build_checkpoint_record(
+pub fn build_checkpoint_record(
     run_id: str, revision: i64, parent_run_id: str, parent_revision: i64,
     node_id: str, next_node_id: str, branch: str, status: str,
     step_key: str, state_json: str, pause_token: str, pause_reason: str,

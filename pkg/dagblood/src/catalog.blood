@@ -35,13 +35,6 @@ pub struct CatalogCounts {
     pub sub_workflows: i64,
 }
 
-priv fn raw_obj_or(val: dagblood.json.JsonVal, key: str, fallback: str) -> str {
-    match val.get(key) {
-        .Some(.Null) | .None => fallback.clone()
-        .Some(v) => v.to_json()
-    }
-}
-
 priv fn push_workflow_target_val(wv: dagblood.json.JsonVal, mut sub_targets: Vec<str>) {
     match wv {
         .Str(name) if !name.trim().is_empty() => sub_targets.push(name.trim().clone())
@@ -78,7 +71,7 @@ priv fn extract_steps_summary_json(def_val: dagblood.json.JsonVal) -> (str, i64,
             let sid = s.str_or("id", "")
             let stype = s.str_or("type", "normal")
             let task = s.str_or("task", "")
-            let tool_raw = raw_obj_or(s, "tool", "null")
+            let tool_raw = dagblood.json.field_raw_or(s, "tool", "null")
             if stype == "sub_workflow" {
                 collect_sub_workflow_targets(s, mut sub_targets)
             }
@@ -133,7 +126,7 @@ pub fn list_catalog_workflows() -> Vec<CatalogWorkflowEntry> needs { sql.Db } fa
             _ => w.def_json.clone()
         }
         let parsed = try { dagblood.json.parse(def_src)? } catch { _ => dagblood.json.JsonVal.Null }
-        let input_schema = raw_obj_or(parsed, "input_schema", "{}")
+        let input_schema = dagblood.json.field_raw_or(parsed, "input_schema", "{}")
         let safe_schema = dagblood.store.redact_text(input_schema)?
         let (steps_json, step_count, targets) = extract_steps_summary_json(parsed)
         for t in targets {
