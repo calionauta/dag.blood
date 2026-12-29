@@ -162,40 +162,42 @@ priv fn render_events_html(prev_seq: i64) -> (str, i64) needs { sql.Db } fails {
     (b.finish(), out_seq)
 }
 
-/// Build a Datastar SSE writer containing morphed dashboard HTML fragments and live signals.
-pub fn build_live_ds_writer(
+priv fn ds_method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Delete => "DELETE"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        _ => "GET"
+    }
+}
+
+priv fn read_ds_signals(method: http.Method, query: str, body: str) -> str {
+    let raw = datastar.read_signals_raw(ds_method_name(method), query, body)
+    if raw.trim().is_empty() { "{}" } else { raw }
+}
+
+priv fn ds_patch_opts() -> datastar.PatchSignalsOptions {
+    datastar.PatchSignalsOptions { only_if_missing: false }
+}
+
+priv fn populate_live_ds_writer(
+    mut w: datastar.SseWriter,
     prev_seq: i64,
     now_ms: i64,
     toast_msg: str,
     toast_err: bool,
     extra_signals_raw: str,
-) -> dagblood.datastar.SseWriter needs { sql.Db } fails { sql.Error } {
+) needs { sql.Db } fails { sql.Error } {
+    let kpis = load_live_kpis()?
     let tele_json = build_live_telemetry_json(now_ms)?
-    let tele_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(tele_json)
-    let kpis: dagblood.json.JsonVal = match tele_opt {
-        .Some(root) => root.get("kpis") ?? .Null
-        .None => .Null
-    }
-    let wf_total = kpis.i64_or("workflows", 0)
-    let runs_total = kpis.i64_or("runs_total", 0)
-    let runs_running = kpis.i64_or("runs_running", 0)
-    let runs_failed = kpis.i64_or("runs_failed", 0)
-    let runs_sched = kpis.i64_or("runs_scheduled", 0)
-    let runs_comp = kpis.i64_or("runs_compensated", 0)
-    let q_pending = kpis.i64_or("queue_pending", 0)
-    let q_claimed = kpis.i64_or("queue_claimed", 0)
-    let timers_pending = kpis.i64_or("timers_pending", 0)
-    let dlq_active = kpis.i64_or("dlq_active", 0)
-    let tr_enabled = kpis.i64_or("triggers_enabled", 0)
-    let wk_online = kpis.i64_or("workers_online", 0)
-    let ev_total = kpis.i64_or("events_total", 0)
-    let rate = kpis.i64_or("success_rate_pct", -1)
-    let rate_str = if rate >= 0 { "${rate}%" } else { "—" }
-    let avg_ms = kpis.i64_or("avg_duration_ms", 0)
-    let p95_ms = kpis.i64_or("p95_duration_ms", 0)
-
     let (ev_html, new_seq) = render_events_html(prev_seq)?
-    let w = dagblood.datastar.SseWriter.new()
+    let sig = build_dash_signals_dto(kpis, new_seq, now_ms)
+    let sig_json = std.json.encode<DashSignalsDto>(sig)
+    let base_obj = if sig_json.len() >= 2 { sig_json[0..sig_json.len() - 1].clone() } else { "{" }
+
     w.patch_elements_outer(render_approvals_tbody_html()?)
     w.patch_elements_outer(render_tasks_tbody_html()?)
     w.patch_elements_outer(render_runs_tbody_html(now_ms)?)
@@ -203,30 +205,38 @@ pub fn build_live_ds_writer(
     w.patch_elements_outer(ev_html)
 
     let sb = std.text.Builder.new()
-    sb.push_str("{")
-    sb.push_str("\"lastSync\":${dagblood.json.quote("${fmt_hms_utc(now_ms)} UTC")},")
-    sb.push_str("\"lastSeq\":$new_seq,")
-    sb.push_str("\"kpiRuns\":\"$runs_total\",")
-    sb.push_str("\"kpiRunning\":\"$runs_running\",")
-    sb.push_str("\"kpiRate\":${dagblood.json.quote(rate_str)},")
-    sb.push_str("\"kpiDlq\":\"$dlq_active\",")
-    sb.push_str("\"kpiTimers\":\"$timers_pending\",")
-    sb.push_str("\"kpiEvents\":\"$ev_total\",")
-    sb.push_str("\"kpiSubWf\":${dagblood.json.quote("$wf_total workflows · $tr_enabled triggers")},")
-    sb.push_str("\"kpiSubQ\":${dagblood.json.quote("$q_pending queued · $q_claimed claimed")},")
-    sb.push_str("\"kpiSubLat\":${dagblood.json.quote("avg ${fmt_dur_ms(avg_ms)} · p95 ${fmt_dur_ms(p95_ms)}")},")
-    sb.push_str("\"kpiSubFail\":${dagblood.json.quote("$runs_failed failed · $runs_comp compensated")},")
-    sb.push_str("\"kpiSubSched\":${dagblood.json.quote("$runs_sched scheduled runs")},")
-    sb.push_str("\"kpiSubWk\":${dagblood.json.quote("$wk_online workers registered")},")
+    sb.push_str(base_obj)
     if !toast_msg.is_empty() {
-        sb.push_str("\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote(toast_msg)},\"_toastErr\":$toast_err,")
+        sb.push_str(",\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote(toast_msg)},\"_toastErr\":$toast_err")
     }
     if !extra_signals_raw.is_empty() {
-        sb.push_str("$extra_signals_raw,")
+        sb.push_str(",$extra_signals_raw")
     }
-    sb.push_str("\"_telemetry\":$tele_json}")
-    w.patch_signals(sb.finish(), false)
+    sb.push_str(",\"_telemetry\":$tele_json}")
+    w.patch_signals(sb.finish(), ds_patch_opts())
+}
+
+/// Build a Datastar SSE writer containing morphed dashboard HTML fragments and live signals.
+pub fn build_live_ds_writer(
+    prev_seq: i64,
+    now_ms: i64,
+    toast_msg: str,
+    toast_err: bool,
+    extra_signals_raw: str,
+) -> datastar.SseWriter needs { sql.Db } fails { sql.Error } {
+    let w = datastar.SseWriter.new_text()
+    populate_live_ds_writer(mut w, prev_seq, now_ms, toast_msg, toast_err, extra_signals_raw)?
     move w
+}
+
+/// Build structured Datastar SSE events for pushing dashboard updates through `http.SseHub`.
+pub fn build_live_ds_events(
+    prev_seq: i64,
+    now_ms: i64,
+) -> Vec<datastar.SseEvent> needs { sql.Db } fails { sql.Error } {
+    let w = datastar.SseWriter.new_events_only()
+    populate_live_ds_writer(mut w, prev_seq, now_ms, "", false, "")?
+    w.into_events()
 }
 
 priv fn redacted_sse_resp(status: u16, raw: str) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -243,7 +253,7 @@ pub fn handle_ds_live(
     now_ms: i64,
 ) -> http.Response needs { sql.Db } fails { sql.Error } {
     let _ = cfg
-    let sig_raw = dagblood.datastar.read_signals_json(.Get, query, "")
+    let sig_raw = read_ds_signals(.Get, query, "")
     let sig_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(sig_raw)
     let prev_seq: i64 = match sig_opt {
         .Some(v) => v.i64_or("lastSeq", 0)
@@ -262,10 +272,9 @@ pub fn handle_ds_action(
     actor: str,
     now_ms: i64,
 ) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let sig_raw = dagblood.datastar.read_signals_json(.Post, query, body)
-    let sig = try { dagblood.json.parse(sig_raw)? } catch {
-        _ => dagblood.json.JsonVal.Null
-    }
+    let sig_raw = read_ds_signals(.Post, query, body)
+    let sig_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse(sig_raw)
+    let sig = sig_opt ?? dagblood.json.JsonVal.Null
     let prev_seq = sig.i64_or("lastSeq", 0)
 
     if action == "cron-preview" {
@@ -279,22 +288,22 @@ pub fn handle_ds_action(
                     pb.push_str("• ${dagblood.cron.format_iso_utc(ts)}<br>")
                 }
                 pb.push_str("</div>")
-                let w = dagblood.datastar.SseWriter.new()
+                let w = datastar.SseWriter.new_text()
                 w.patch_elements_outer(pb.finish())
-                w.patch_signals("{\"cronPreview\":\"ok\"}", false)
+                w.patch_signals("{\"cronPreview\":\"ok\"}", ds_patch_opts())
                 return redacted_sse_resp(200, w.finish())?
             }
             .Err(msg) => {
-                let w = dagblood.datastar.SseWriter.new()
-                w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote("Cron error: $msg")},\"_toastErr\":true}", false)
+                let w = datastar.SseWriter.new_text()
+                w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote("Cron error: $msg")},\"_toastErr\":true}", ds_patch_opts())
                 return redacted_sse_resp(200, w.finish())?
             }
         }
     }
 
     if cfg.readonly {
-        let w = dagblood.datastar.SseWriter.new()
-        w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":\"Read-only mode: mutations are disabled\",\"_toastErr\":true}", false)
+        let w = datastar.SseWriter.new_text()
+        w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":\"Read-only mode: mutations are disabled\",\"_toastErr\":true}", ds_patch_opts())
         return redacted_sse_resp(403, w.finish())?
     }
 
@@ -441,19 +450,19 @@ priv fn ds_exec_task_resolve(sig: dagblood.json.JsonVal, now_ms: i64) -> (str, b
     let rid = sig.str_or("run_id", "")
     let sid = sig.str_or("step_id", "")
     let act = sig.str_or("action", "complete")
-    let .Some(fence) = dagblood.store.active_claim_fence(rid.clone(), sid.clone())? else {
+    let .Some(fence) = dagblood.store.active_claim_fence(rid, sid)? else {
         return ("No active task claim for $sid", true)
     }
     if act == "complete" {
         let out_s = sig.str_or("output", "{\"ok\":true}")
         let o_check: Option<dagblood.json.JsonVal> = try dagblood.json.parse(out_s)
         if o_check is .None { return ("Invalid task output JSON", true) }
-        return match dagblood.engine.complete_step(rid, sid.clone(), fence.dispatch_nonce.clone(), out_s, now_ms, fence.claim_epoch)? {
+        return match dagblood.engine.complete_step(rid, sid, fence.dispatch_nonce, out_s, now_ms, fence.claim_epoch)? {
             .Ok(()) => ("Task $sid → complete", false)
             .Err(e) => (e.message, true)
         }
     }
-    match dagblood.engine.fail_step(rid, sid.clone(), fence.dispatch_nonce.clone(), "failed from dashboard", now_ms, fence.claim_epoch)? {
+    match dagblood.engine.fail_step(rid, sid, fence.dispatch_nonce, "failed from dashboard", now_ms, fence.claim_epoch)? {
         .Ok(()) => ("Task $sid → fail", false)
         .Err(e) => (e.message, true)
     }

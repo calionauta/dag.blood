@@ -53,7 +53,21 @@ test "wave4_console_mission_control_cmdk_and_ux_fixes" {
         assert ds_live.contains("\"kpiRate\":\"—\"")
         assert !ds_live.contains("\"kpiRate\":\"100%\"")
 
-        // 2. CSS fixes: .ev-row grid, KPI wrapping, mobile drawer, no var(--sched)
+        // 1b. Typed live.blood endpoints (/console/live?once=1&codec=datastar|native) decode cleanly
+        let live_ds_once = resp_body_str(http.call(.Get, "/console/live?once=1&codec=datastar"))
+        let .Some((ds_ev, ds_data)) = parse_last_sse_event("HTTP/1.1 200 OK\r\n\r\n$live_ds_once", "datastar-patch-signals") else {
+            assert false
+            return ()
+        }
+        assert live.decode<dagblood.console.LiveTelemetryDto>(ds_ev, ds_data, .Datastar)?.kpis.runs_total == 1
+        let live_nat_once = resp_body_str(http.call(.Get, "/console/live?once=1&codec=native"))
+        let .Some((nat_ev, nat_data)) = parse_last_sse_event("HTTP/1.1 200 OK\r\n\r\n$live_nat_once", "live-patch") else {
+            assert false
+            return ()
+        }
+        assert live.decode<dagblood.console.LiveTelemetryDto>(nat_ev, nat_data, .Native)?.kpis.runs_total == 1
+
+        // 2. CSS fixes & zero-polling JS contract
         let css = resp_body_str(http.call(.Get, "/console/assets/console.css"))
         assert css.contains("minmax(132px,auto) minmax(0,1fr)")
         assert css.contains("overflow-wrap:anywhere")
@@ -62,14 +76,19 @@ test "wave4_console_mission_control_cmdk_and_ux_fixes" {
         assert css.contains(".cmdk-modal")
         assert css.contains(":focus-visible{outline:2px solid var(--run);outline-offset:2px}")
         assert !css.contains("var(--sched)")
+        let js = resp_body_str(http.call(.Get, "/console/assets/console.js"))
+        assert js.contains("new EventSource(")
+        assert !js.contains("setInterval(pollStreamOnce")
 
-        // 3. Dashboard: 4-group 18-link nav, mobile toggle, cmdk dialog, CSP header, studio drawer, — rate
+        // 3. Dashboard: 4-group 18-link nav, mobile toggle, cmdk dialog, CSP header, studio drawer, — rate, push SSE mount
         let dash_r = http.call(.Get, "/console/")
         assert dash_r.status == 200
         let csp = w4_hdr(dash_r, "Content-Security-Policy")
         assert csp.contains("script-src 'self' 'nonce-")
         assert csp.contains("frame-ancestors 'none'")
         let dash = resp_body_str(dash_r)
+        assert dash.contains("data-init=\"@get('/console/ds/live'")
+        assert !dash.contains("data-on-interval")
         assert count_occurrences(dash, "data-class:act=\"$$page === ") == 18
         assert dash.contains(">Monitor</div>")
         assert dash.contains(">Operate</div>")

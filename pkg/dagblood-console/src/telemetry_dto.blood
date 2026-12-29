@@ -1,0 +1,221 @@
+namespace dagblood.console
+
+/// Typed KPI summary shared by Datastar dashboard signals, `live.blood` SSE streams,
+/// and telemetry JSON snapshots without serialize->parse->serialize round-trips.
+@derive(std.Json, Eq, Show)
+pub struct LiveKpisDto {
+    pub workflows: i64,
+    pub runs_total: i64,
+    pub runs_running: i64,
+    pub runs_completed: i64,
+    pub runs_failed: i64,
+    pub runs_scheduled: i64,
+    pub runs_queued: i64,
+    pub runs_cancelled: i64,
+    pub runs_compensated: i64,
+    pub queue_pending: i64,
+    pub queue_claimed: i64,
+    pub timers_pending: i64,
+    pub dlq_active: i64,
+    pub triggers_enabled: i64,
+    pub workers_online: i64,
+    pub events_total: i64,
+    pub has_terminal: bool,
+    pub success_rate_pct: i64,
+    pub avg_duration_ms: i64,
+    pub p95_duration_ms: i64,
+}
+
+/// Typed compact live telemetry snapshot encoded via `live.encode<LiveTelemetryDto>`
+/// on `GET /console/live` (both `.Datastar` and `.Native` codecs).
+@derive(std.Json, Eq, Show)
+pub struct LiveTelemetryDto {
+    pub now_ms: i64,
+    pub max_event_seq: i64,
+    pub kpis: LiveKpisDto,
+    pub last_sync_utc: str,
+}
+
+/// Typed Datastar signal patch emitted for dashboard KPI updates.
+@derive(std.Json, Eq, Show)
+pub struct DashSignalsDto {
+    pub lastSync: str,
+    pub lastSeq: i64,
+    pub kpiRuns: str,
+    pub kpiRunning: str,
+    pub kpiRate: str,
+    pub kpiDlq: str,
+    pub kpiTimers: str,
+    pub kpiEvents: str,
+    pub kpiSubWf: str,
+    pub kpiSubQ: str,
+    pub kpiSubLat: str,
+    pub kpiSubFail: str,
+    pub kpiSubSched: str,
+    pub kpiSubWk: str,
+}
+
+/// Cheap O(1) index probe returning the current highest `events.seq` (0 when empty).
+/// Allows push-SSE publishers to skip all telemetry queries and HTML rendering when idle.
+pub fn fast_max_event_seq() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(seq), 0) FROM events".scalar<i64>()?
+}
+
+/// Compute `LiveKpisDto` and the 5 latency histogram buckets directly from SQLite.
+pub fn load_live_kpis_and_latency() -> (LiveKpisDto, Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let wf_total = dagblood.store.count_table("workflow_defs")?
+    let runs_total = dagblood.store.count_table("runs")?
+    let ev_total = dagblood.store.count_table("events")?
+    let tr_enabled = sql"SELECT count(*) FROM triggers WHERE enabled = 1".scalar<i64>()?
+    let wk_total = dagblood.store.count_table("workers")?
+    let q_pending = sql"SELECT count(*) FROM task_queue WHERE status = ${"pending"}".scalar<i64>()?
+    let q_claimed = sql"SELECT count(*) FROM task_queue WHERE status = ${"claimed"}".scalar<i64>()?
+    let timers_pending = sql"SELECT count(*) FROM timers WHERE fired = 0".scalar<i64>()?
+    let dlq_active = sql"SELECT count(*) FROM dlq WHERE discarded_at_ms = 0 AND replayed_at_ms = 0".scalar<i64>()?
+
+    let st_rows = sql"SELECT status, count(*) AS cnt FROM runs GROUP BY status".query_as<StatusCountRow>()?
+    let c_completed: i64 = 0
+    let c_running: i64 = 0
+    let c_scheduled: i64 = 0
+    let c_queued: i64 = 0
+    let c_failed: i64 = 0
+    let c_compensated: i64 = 0
+    let c_cancelled: i64 = 0
+    let c_compensating: i64 = 0
+    let c_timed_out: i64 = 0
+    for sr in st_rows {
+        match sr.status {
+            "completed" => c_completed += sr.cnt
+            "running" => c_running += sr.cnt
+            "scheduled" => c_scheduled += sr.cnt
+            "queued" => c_queued += sr.cnt
+            "failed" | "compensate_failed" => c_failed += sr.cnt
+            "timed_out" => c_timed_out += sr.cnt
+            "compensated" => c_compensated += sr.cnt
+            "compensating" => c_compensating += sr.cnt
+            "cancelled" => c_cancelled += sr.cnt
+            _ => ()
+        }
+    }
+    let terminal_ok = c_completed
+    let terminal_bad = c_failed + c_compensated + c_timed_out
+    let terminal_all = terminal_ok + terminal_bad + c_cancelled
+    let has_terminal = terminal_all > 0
+    let success_rate: i64 = if has_terminal { (terminal_ok * 100) / terminal_all } else { -1 }
+
+    let (avg_dur, p95_dur, lat_buckets) = compute_recent_duration_stats()?
+    let kpis = LiveKpisDto {
+        workflows: wf_total,
+        runs_total,
+        runs_running: c_running + c_compensating,
+        runs_completed: c_completed,
+        runs_failed: c_failed + c_timed_out,
+        runs_scheduled: c_scheduled,
+        runs_queued: c_queued,
+        runs_cancelled: c_cancelled,
+        runs_compensated: c_compensated,
+        queue_pending: q_pending,
+        queue_claimed: q_claimed,
+        timers_pending,
+        dlq_active,
+        triggers_enabled: tr_enabled,
+        workers_online: wk_total,
+        events_total: ev_total,
+        has_terminal,
+        success_rate_pct: success_rate,
+        avg_duration_ms: avg_dur,
+        p95_duration_ms: p95_dur,
+    }
+    (kpis, move lat_buckets)
+}
+
+/// Compute `LiveKpisDto` directly from SQLite without intermediate JSON encoding/parsing.
+pub fn load_live_kpis() -> LiveKpisDto needs { sql.Db } fails { sql.Error } {
+    let (kpis, _) = load_live_kpis_and_latency()?
+    kpis
+}
+
+priv fn compute_recent_duration_stats() -> (i64, i64, Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let timings = sql"SELECT status, created_at_ms, started_at_ms, completed_at_ms FROM runs ORDER BY created_at_ms DESC LIMIT 500".query_as<RunTimingRow>()?
+    let lat_b0: i64 = 0
+    let lat_b1: i64 = 0
+    let lat_b2: i64 = 0
+    let lat_b3: i64 = 0
+    let lat_b4: i64 = 0
+    let dur_sum: i64 = 0
+    let durs: Vec<i64> = []
+    for tr in timings {
+        if tr.completed_at_ms > 0 && tr.started_at_ms > 0 && tr.completed_at_ms >= tr.started_at_ms {
+            let d = tr.completed_at_ms - tr.started_at_ms
+            dur_sum += d
+            durs.push(d)
+            if d < 100 { lat_b0 += 1 }
+            else if d < 1_000 { lat_b1 += 1 }
+            else if d < 5_000 { lat_b2 += 1 }
+            else if d < 30_000 { lat_b3 += 1 }
+            else { lat_b4 += 1 }
+        }
+    }
+    let avg_dur: i64 = if !durs.is_empty() { dur_sum / durs.len().to_i64() } else { 0 }
+    let sorted = sort_i64(move durs)
+    let p95_dur: i64 = if !sorted.is_empty() {
+        let idx = ((sorted.len() - 1) * 95) / 100
+        sorted[idx]
+    } else {
+        0
+    }
+    (avg_dur, p95_dur, [lat_b0, lat_b1, lat_b2, lat_b3, lat_b4])
+}
+
+/// Build the typed `LiveTelemetryDto` snapshot (safe: contains only aggregate counts and timestamps).
+pub fn build_live_telemetry_dto(now_ms: i64) -> LiveTelemetryDto needs { sql.Db } fails { sql.Error } {
+    let kpis = load_live_kpis()?
+    let max_seq = fast_max_event_seq()?
+    LiveTelemetryDto {
+        now_ms,
+        max_event_seq: max_seq,
+        kpis,
+        last_sync_utc: "${fmt_hms_utc(now_ms)} UTC",
+    }
+}
+
+/// Build a `DashSignalsDto` directly from `LiveKpisDto` without JSON re-parsing.
+pub fn build_dash_signals_dto(kpis: LiveKpisDto, new_seq: i64, now_ms: i64) -> DashSignalsDto {
+    let rate_str = if kpis.success_rate_pct >= 0 { "${kpis.success_rate_pct}%" } else { "—" }
+    DashSignalsDto {
+        lastSync: "${fmt_hms_utc(now_ms)} UTC",
+        lastSeq: new_seq,
+        kpiRuns: "${kpis.runs_total}",
+        kpiRunning: "${kpis.runs_running}",
+        kpiRate: rate_str,
+        kpiDlq: "${kpis.dlq_active}",
+        kpiTimers: "${kpis.timers_pending}",
+        kpiEvents: "${kpis.events_total}",
+        kpiSubWf: "${kpis.workflows} workflows · ${kpis.triggers_enabled} triggers",
+        kpiSubQ: "${kpis.queue_pending} queued · ${kpis.queue_claimed} claimed",
+        kpiSubLat: "avg ${fmt_dur_ms(kpis.avg_duration_ms)} · p95 ${fmt_dur_ms(kpis.p95_duration_ms)}",
+        kpiSubFail: "${kpis.runs_failed} failed · ${kpis.runs_compensated} compensated",
+        kpiSubSched: "${kpis.runs_scheduled} scheduled runs",
+        kpiSubWk: "${kpis.workers_online} workers registered",
+    }
+}
+
+/// Encode a `LiveTelemetryDto` SSE frame via `live.blood` (`Codec.Native` or `Codec.Datastar`).
+pub fn build_live_typed_frame(now_ms: i64, codec: live.Codec) -> str needs { sql.Db } fails { sql.Error } {
+    let dto = build_live_telemetry_dto(now_ms)?
+    let id = if dto.max_event_seq > 0 { dto.max_event_seq.to_u64() } else { 0u64 }
+    live.encode<LiveTelemetryDto>(dto, codec, id)
+}
+
+/// Encode a `LiveTelemetryDto` into an `http.SseFrame` for `http.SseHub` push delivery,
+/// matching `live.encode` / `live.decode` wire format for both `.Native` and `.Datastar`.
+pub fn build_live_typed_sse_frame(now_ms: i64, codec: live.Codec) -> http.SseFrame needs { sql.Db } fails { sql.Error } {
+    let dto = build_live_telemetry_dto(now_ms)?
+    let seq_id = if dto.max_event_seq > 0 { "${dto.max_event_seq}" } else { "" }
+    let json = std.json.encode<LiveTelemetryDto>(dto)
+    let data = match codec {
+        .Native => move json
+        .Datastar => "signals $json"
+    }
+    http.SseFrame { event: codec.event_name(), id: seq_id, data }
+}

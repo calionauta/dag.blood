@@ -1,0 +1,196 @@
+namespace dagblood.api
+
+/// Topic name for persistent Datastar dashboard SSE connections (`GET /console/ds/live`).
+pub const TOPIC_CONSOLE_DASH: str = "console:dash"
+
+/// Topic name for typed `live.blood` SSE connections using `Codec.Datastar`.
+pub const TOPIC_CONSOLE_LIVE_DS: str = "console:live:datastar"
+
+/// Topic name for typed `live.blood` SSE connections using `Codec.Native`.
+pub const TOPIC_CONSOLE_LIVE_NATIVE: str = "console:live:native"
+
+/// Topic name for the global event firehose SSE stream (`GET /events/stream?follow=1`).
+pub const TOPIC_EVENTS_ALL: str = "events:all"
+
+/// Topic name for a specific run's live SSE stream (`GET /runs/{id}/stream?format=sse&follow=1`).
+pub fn topic_run_stream(run_id: str) -> str {
+    "run:$run_id"
+}
+
+/// Shareable process-local coordination bus for push-first SSE fan-out and host tool wakeup.
+pub shareable service SseBus default SseBus.None {
+    fn is_active() -> bool { true }
+    fn advance_published_seq(new_seq: i64) -> i64;
+    fn last_published_seq() -> i64;
+    fn wake_tools();
+    fn tool_wake_seq() -> u64;
+}
+
+/// Default no-op `SseBus` layer used by single-shot `http.call` tests without a live reactor.
+pub layer SseBus.None: SseBus {
+    @inline fn is_active() -> bool { false }
+    @inline fn advance_published_seq(_new_seq: i64) -> i64 { 0 }
+    @inline fn last_published_seq() -> i64 { 0 }
+    @inline fn wake_tools() {}
+    @inline fn tool_wake_seq() -> u64 { 0u64 }
+}
+
+priv fn bus_release(
+    move pub_seq: std.sync.Shared<std.sync.Atomic<i64>>,
+    move wake_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    std.sync.Shared.release_atomic(move wake_gen)
+    std.sync.Shared.release_atomic(move pub_seq)
+}
+
+priv fn bus_advance_seq(pub_seq: std.sync.Shared<std.sync.Atomic<i64>>, new_seq: i64) -> i64 {
+    std.sync.Shared.with(pub_seq, { a =>
+        let cur = a.load(std.sync.Ordering.Acquire)
+        loop {
+            if new_seq <= cur {
+                return cur
+            }
+            let (prev, won) = a.compare_exchange(cur, new_seq, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if won {
+                return cur
+            }
+            cur = prev
+        }
+    })
+}
+
+priv fn bus_load_i64(s: std.sync.Shared<std.sync.Atomic<i64>>) -> i64 {
+    std.sync.Shared.with(s, { a => a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn bus_inc_u64(s: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with(s, { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
+}
+
+priv fn bus_load_u64(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(s, { a => a.load(std.sync.Ordering.Acquire) })
+}
+
+/// In-memory lock-free `SseBus` backed by atomic sequence and wakeup counters.
+pub layer SseBus.Memory: SseBus {
+    let pub_seq: std.sync.Shared<std.sync.Atomic<i64>> = std.sync.Shared.new_atomic<i64>(0)
+    let wake_gen: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer bus_release(move pub_seq, move wake_gen)
+
+    fn advance_published_seq(new_seq: i64) -> i64 { bus_advance_seq(pub_seq, new_seq) }
+    fn last_published_seq() -> i64 { bus_load_i64(pub_seq) }
+    fn wake_tools() { bus_inc_u64(wake_gen) }
+    fn tool_wake_seq() -> u64 { bus_load_u64(wake_gen) }
+}
+
+/// Convert a pure `datastar.SseEvent` into an `http.SseFrame` with zero HTTP coupling in `datastar.blood`.
+pub fn datastar_event_to_frame(move ev: datastar.SseEvent) -> http.SseFrame {
+    http.SseFrame { event: ev.event, id: ev.id, data: ev.data }
+}
+
+/// Check whether any dashboard, typed-live, or global-events subscriber is currently connected.
+pub fn has_live_global_subscribers() -> bool needs { http.SseHub } {
+    http.SseHub.subscriber_count(TOPIC_CONSOLE_DASH) > 0u64
+        || http.SseHub.subscriber_count(TOPIC_CONSOLE_LIVE_DS) > 0u64
+        || http.SseHub.subscriber_count(TOPIC_CONSOLE_LIVE_NATIVE) > 0u64
+        || http.SseHub.subscriber_count(TOPIC_EVENTS_ALL) > 0u64
+}
+
+/// Publish redacted Datastar events directly to one connection (initial snapshot on SSE connect).
+pub fn push_initial_dash_snapshot(
+    conn: http.ConnId,
+    prev_seq: i64,
+    now_ms: i64,
+) needs { sql.Db, http.SseHub } fails { sql.Error } {
+    let idx = dagblood.store.load_redaction_index()?
+    let events = dagblood.console.build_live_ds_events(prev_seq, now_ms)?
+    for ev in events {
+        let safe = dagblood.store.redact_with_index(idx, ev.data)
+        let _ = http.SseHub.push_to(conn, http.SseFrame { event: ev.event.clone(), id: ev.id.clone(), data: safe })
+    }
+}
+
+/// Publish incremental global event frames since `since_seq` to one connection.
+pub fn push_initial_events_backlog(
+    conn: http.ConnId,
+    since_seq: i64,
+    now_ms: i64,
+) needs { sql.Db, http.SseHub } fails { sql.Error } {
+    let idx = dagblood.store.load_redaction_index()?
+    let snap = dagblood.console.build_live_telemetry_json_with_index(now_ms, idx)?
+    let max_seq = dagblood.console.fast_max_event_seq()?
+    let _ = http.SseHub.push_to(conn, http.SseFrame { event: "snapshot", id: "$max_seq", data: snap })
+    if since_seq > 0 {
+        let fresh = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE seq > $since_seq ORDER BY seq ASC LIMIT 50".query_as<dagblood.store.EventRow>()?
+        for e in fresh {
+            let safe_ev = dagblood.store.redact_with_index(
+                idx,
+                "{\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"type\":${dagblood.json.quote(e.event_type)},\"created_at_ms\":${e.created_at_ms}}",
+            )
+            let _ = http.SseHub.push_to(conn, http.SseFrame { event: "run_event", id: "${e.seq}", data: safe_ev })
+        }
+    }
+}
+
+/// Push any new events since the last published sequence to subscribed SSE topics.
+/// Short-circuits with zero DB queries when no subscribers are connected, and with one O(1)
+/// `max(seq)` probe when nothing changed since the last push.
+pub fn publish_live_updates(now_ms: i64, force: bool = false) needs { sql.Db, http.SseHub, SseBus } fails { sql.Error } {
+    if !http.SseHub.is_active() || !has_live_global_subscribers() {
+        return
+    }
+    let cur_seq = dagblood.console.fast_max_event_seq()?
+    let prev_seq = SseBus.last_published_seq()
+    if !force && cur_seq <= prev_seq {
+        return
+    }
+    let old_seq = SseBus.advance_published_seq(cur_seq)
+    let idx = dagblood.store.load_redaction_index()?
+
+    if http.SseHub.subscriber_count(TOPIC_CONSOLE_DASH) > 0u64 {
+        let events = dagblood.console.build_live_ds_events(old_seq, now_ms)?
+        for ev in events {
+            let frame = datastar_event_to_frame(ev.clone())
+            let safe_data = dagblood.store.redact_with_index(idx, frame.data)
+            let _ = http.SseHub.publish(TOPIC_CONSOLE_DASH, http.SseFrame { event: frame.event, id: frame.id, data: safe_data })
+        }
+    }
+    if http.SseHub.subscriber_count(TOPIC_CONSOLE_LIVE_DS) > 0u64 {
+        let frame = dagblood.console.build_live_typed_sse_frame(now_ms, .Datastar)?
+        let _ = http.SseHub.publish(TOPIC_CONSOLE_LIVE_DS, frame)
+    }
+    if http.SseHub.subscriber_count(TOPIC_CONSOLE_LIVE_NATIVE) > 0u64 {
+        let frame = dagblood.console.build_live_typed_sse_frame(now_ms, .Native)?
+        let _ = http.SseHub.publish(TOPIC_CONSOLE_LIVE_NATIVE, frame)
+    }
+    if http.SseHub.subscriber_count(TOPIC_EVENTS_ALL) > 0u64 && cur_seq > old_seq {
+        let fresh = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE seq > $old_seq ORDER BY seq ASC LIMIT 100".query_as<dagblood.store.EventRow>()?
+        for e in fresh {
+            let safe_ev = dagblood.store.redact_with_index(
+                idx,
+                "{\"seq\":${e.seq},\"run_id\":${dagblood.json.quote(e.run_id)},\"step_id\":${dagblood.json.quote(e.step_id)},\"type\":${dagblood.json.quote(e.event_type)},\"created_at_ms\":${e.created_at_ms}}",
+            )
+            let _ = http.SseHub.publish(TOPIC_EVENTS_ALL, http.SseFrame { event: "run_event", id: "${e.seq}", data: safe_ev })
+        }
+    }
+}
+
+/// Read the current maximum `events.seq` for a single run (0 when empty).
+pub fn run_max_event_seq(run_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(seq), 0) FROM events WHERE run_id = $run_id".scalar<i64>()?
+}
+
+/// Push redacted stream events appended after `after_seq` to live followers of `run_id`.
+pub fn publish_run_stream_after(run_id: str, after_seq: i64) needs { sql.Db, std.sys.Clock, http.SseHub } fails { sql.Error } {
+    let topic = topic_run_stream(run_id)
+    if !http.SseHub.is_active() || http.SseHub.subscriber_count(topic) == 0u64 {
+        return
+    }
+    if dagblood.streams.read_run_stream(run_id, after_seq, 200)? is .Ok(page) {
+        let idx = dagblood.store.load_redaction_index()?
+        for e in page.events {
+            let safe = dagblood.store.redact_with_index(idx, dagblood.streams.stream_event_to_json(e))
+            let _ = http.SseHub.publish(topic, http.SseFrame { event: e.event_type.clone(), id: "${e.seq}", data: safe })
+        }
+    }
+}

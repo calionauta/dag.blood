@@ -1,0 +1,369 @@
+namespace dagblood.tests
+
+priv fn load_stop_flag(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, { f => f.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn store_stop_flag(stop: std.sync.Shared<std.sync.Atomic<bool>>, v: bool) {
+    std.sync.Shared.with(stop, { f => f.store(v, std.sync.Ordering.Release) })
+}
+
+priv fn store_port(port_slot: std.sync.Shared<std.sync.Atomic<u64>>, p: u16) {
+    std.sync.Shared.with(port_slot, { a => a.store(p.to_u64(), std.sync.Ordering.Release) })
+}
+
+priv fn load_port(port_slot: std.sync.Shared<std.sync.Atomic<u64>>) -> u16 {
+    std.sync.Shared.with(port_slot, { a => a.load(std.sync.Ordering.Acquire) }).to_u16()
+}
+
+priv fn test_sse_tick(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> http.TickAction needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, dagblood.api.SseBus } {
+    if load_stop_flag(stop) {
+        return http.TickAction.Stop
+    }
+    let t = dagblood.store.now_ms()
+    if !(try dagblood.engine.tick_once(t)).is_ok() || !(try dagblood.api.publish_live_updates(t, false)).is_ok() {
+        return http.TickAction.Stop
+    }
+    http.TickAction.Continue
+}
+
+priv layer TestSseTicker(stop: std.sync.Shared<std.sync.Atomic<bool>>): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, dagblood.api.SseBus } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        test_sse_tick(stop)
+    }
+}
+
+priv fn tcp_dial_retry(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let tries: u64 = 0u64
+    loop {
+        match try std.sys.Net.connect(addr, .None) {
+            .Ok(fd) => return move fd
+            .Err(err) => {
+                tries += 1u64
+                if tries >= 50u64 {
+                    fail err
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        }
+    }
+}
+
+priv fn tcp_read_until(
+    fd: std.os.Fd,
+    needle: str,
+    max_iters: u64 = 60u64,
+) -> str needs { std.sys.Net, std.sys.Clock } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..max_iters {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let read_res = try std.sys.Net.recv_upto(fd, mut chunk, 4096u64)
+        match read_res {
+            .Ok(n) => {
+                if n > 0u64 {
+                    buf.push_bytes(chunk.view_of())
+                    let text = dagblood.api.bytes_to_str(buf.view_of())
+                    if text.contains(needle) {
+                        return text
+                    }
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(25))
+                }
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+    dagblood.api.bytes_to_str(buf.view_of())
+}
+
+priv fn tcp_read_eof(
+    fd: std.os.Fd,
+    max_iters: u64 = 40u64,
+) -> str needs { std.sys.Net, std.sys.Clock } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..max_iters {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let read_res = try std.sys.Net.recv_upto(fd, mut chunk, 4096u64)
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                buf.push_bytes(chunk.view_of())
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+    dagblood.api.bytes_to_str(buf.view_of())
+}
+
+priv fn tcp_http_post(port: u16, path: str, body: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = tcp_dial_retry(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = "POST $path HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    std.sys.Net.send(fd, raw)?
+    tcp_read_eof(fd, 40u64)
+}
+
+priv fn tcp_http_get_close(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = tcp_dial_retry(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+    tcp_read_eof(fd, 40u64)
+}
+
+priv fn parse_last_sse_event(raw: str, wanted_event: str) -> Option<(str, str)> {
+    let body_start = match (try raw.find("\r\n\r\n")) {
+        .Ok(pos) => pos + 4u64
+        .Err(_) => 0u64
+    }
+    let body = raw[body_start..raw.len()].clone()
+    let found: Option<(str, str)> = .None
+    for block in body.split("\n\n") {
+        let ev_name = ""
+        let data_buf = std.text.Builder.new()
+        let has_data = false
+        for line in block.split("\n") {
+            let clean = if line.ends_with("\r") { line[0..line.len() - 1u64].clone() } else { line.clone() }
+            if clean.starts_with("event: ") {
+                ev_name = clean[7..clean.len()].clone()
+            } else if clean.starts_with("data: ") {
+                if has_data { data_buf.push_byte('\n') }
+                data_buf.push_str(clean[6..clean.len()].clone())
+                has_data = true
+            }
+        }
+        if ev_name == wanted_event && has_data {
+            found = .Some((ev_name, data_buf.finish()))
+        }
+    }
+    found
+}
+
+priv fn wait_for_sub_count(topic: str, expected: u64, max_ms: u64 = 1500u64) -> bool needs { http.SseHub, std.sys.Clock } {
+    let waited: u64 = 0u64
+    loop {
+        if http.SseHub.subscriber_count(topic) == expected {
+            return true
+        }
+        if waited >= max_ms {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20u64
+    }
+}
+
+priv fn wait_for_port(port_slot: std.sync.Shared<std.sync.Atomic<u64>>) -> u16 needs { std.sys.Clock } {
+    for _ in 0u64..100u64 {
+        let p = load_port(port_slot)
+        if p > 0u16 {
+            return p
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    0u16
+}
+
+priv fn run_test_exchange_server(
+    move port_slot: std.sync.Shared<std.sync.Atomic<u64>>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move srv_err: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, http.SseHub, dagblood.api.SseBus } {
+    try {
+        provide {
+            sql.sqlite.Memory,
+            GovConsoleAllowCrashCfg,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            dagblood.api.DagBloodExchange,
+            TestSseTicker(stop),
+        } {
+            if !(try dagblood.store.migrate()).is_ok() {
+                store_stop_flag(srv_err, true)
+            } else {
+                let (server, h) = http.BoundServer.bind(http.ServerConfig {
+                    addr: http.LOOPBACK,
+                    port: 0u16,
+                    tick_ms: .Some(50u64),
+                    drain_ms: 200u64,
+                })?
+                defer h.release()
+                store_port(port_slot, server.port())
+                server.run()?
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => store_stop_flag(srv_err, true)
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => store_stop_flag(srv_err, true)
+        sql.Error.Connection
+        | sql.Error.Busy
+        | sql.Error.Timeout
+        | sql.Error.UniqueViolation
+        | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint
+        | sql.Error.Syntax { .. }
+        | sql.Error.NotFound
+        | sql.Error.Decode
+        | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. }
+        | sql.Error.Usage
+        | sql.Error.Internal => store_stop_flag(srv_err, true)
+    }
+    std.sync.Shared.release_atomic(move srv_err)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move port_slot)
+}
+
+priv fn verify_sse_push_flows(port: u16) needs { std.sys.Net, std.sys.Clock, http.SseHub } fails { std.sys.IoError, live.Error } {
+    // 1. Open persistent Datastar SSE stream (/console/ds/live)
+    let dash_fd = tcp_dial_retry(port)?
+    defer std.sys.Net.close_quiet(move dash_fd)
+    std.sys.Net.set_nonblocking(dash_fd, true)?
+    std.sys.Net.send(dash_fd, "GET /console/ds/live HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n")?
+    let dash_init = tcp_read_until(dash_fd, "datastar-patch-signals", 80u64)
+    assert dash_init.contains("200 OK")
+    assert dash_init.contains("text/event-stream")
+    assert dash_init.contains("datastar-patch-elements")
+    assert wait_for_sub_count(dagblood.api.TOPIC_CONSOLE_DASH, 1u64)
+
+    // 2. Open persistent typed live.blood stream (/console/live?codec=datastar and native)
+    let live_ds_fd = tcp_dial_retry(port)?
+    defer std.sys.Net.close_quiet(move live_ds_fd)
+    std.sys.Net.set_nonblocking(live_ds_fd, true)?
+    std.sys.Net.send(live_ds_fd, "GET /console/live?codec=datastar HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+    let live_ds_raw = tcp_read_until(live_ds_fd, "datastar-patch-signals", 80u64)
+    let .Some((ds_ev, ds_data)) = parse_last_sse_event(live_ds_raw, "datastar-patch-signals") else {
+        assert false
+        return ()
+    }
+    let ds_dto0 = live.decode<dagblood.console.LiveTelemetryDto>(ds_ev, ds_data, .Datastar)?
+    assert ds_dto0.kpis.runs_total == 0
+
+    let live_nat_fd = tcp_dial_retry(port)?
+    defer std.sys.Net.close_quiet(move live_nat_fd)
+    std.sys.Net.set_nonblocking(live_nat_fd, true)?
+    std.sys.Net.send(live_nat_fd, "GET /console/live?codec=native HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+    let live_nat_raw = tcp_read_until(live_nat_fd, "live-patch", 80u64)
+    let .Some((nat_ev, nat_data)) = parse_last_sse_event(live_nat_raw, "live-patch") else {
+        assert false
+        return ()
+    }
+    let nat_dto0 = live.decode<dagblood.console.LiveTelemetryDto>(nat_ev, nat_data, .Native)?
+    assert nat_dto0.kpis.runs_total == 0
+
+    // 3. Open persistent /events/stream?follow=1
+    let ev_fd = tcp_dial_retry(port)?
+    defer std.sys.Net.close_quiet(move ev_fd)
+    std.sys.Net.set_nonblocking(ev_fd, true)?
+    std.sys.Net.send(ev_fd, "GET /events/stream?follow=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+    let ev_init = tcp_read_until(ev_fd, "event: snapshot", 80u64)
+    assert ev_init.contains("200 OK")
+
+    // 4. Trigger real mutation over separate connection — ALREADY-OPEN SSE streams must receive push!
+    let wf_resp = tcp_http_post(port, "/workflows", "{\"name\":\"sse-wf\",\"version\":\"1.0\",\"steps\":[{\"id\":\"s1\",\"task\":\"sse.work\"}]}")?
+    assert wf_resp.contains("201 Created")
+    let run_resp = tcp_http_post(port, "/runs", "{\"workflow\":\"sse-wf\",\"input\":{\"k\":1}}")?
+    assert run_resp.contains("201 Created")
+    let body_pos = match (try run_resp.find("\r\n\r\n")) {
+        .Ok(p) => p + 4u64
+        .Err(_) => 0u64
+    }
+    let run_json = run_resp[body_pos..run_resp.len()].clone()
+    let run_id = gov_console_parse_json(run_json).str_or("id", "")
+    assert !run_id.is_empty()
+
+    let dash_push = tcp_read_until(dash_fd, "sse-wf", 80u64)
+    assert dash_push.contains("sse-wf")
+    let ds_push = tcp_read_until(live_ds_fd, "\"runs_total\":1", 80u64)
+    let .Some((ds_ev1, ds_data1)) = parse_last_sse_event(ds_push, "datastar-patch-signals") else {
+        assert false
+        return ()
+    }
+    assert live.decode<dagblood.console.LiveTelemetryDto>(ds_ev1, ds_data1, .Datastar)?.kpis.runs_total == 1
+    let nat_push = tcp_read_until(live_nat_fd, "\"runs_total\":1", 80u64)
+    let .Some((nat_ev1, nat_data1)) = parse_last_sse_event(nat_push, "live-patch") else {
+        assert false
+        return ()
+    }
+    assert live.decode<dagblood.console.LiveTelemetryDto>(nat_ev1, nat_data1, .Native)?.kpis.runs_total == 1
+    let ev_push = tcp_read_until(ev_fd, "event: run_event", 80u64)
+    assert ev_push.contains("run_event")
+
+    // 5. Run stream follow=1 receives backlog + live appended chunk
+    let rs_fd = tcp_dial_retry(port)?
+    defer std.sys.Net.close_quiet(move rs_fd)
+    std.sys.Net.set_nonblocking(rs_fd, true)?
+    std.sys.Net.send(rs_fd, "GET /runs/$run_id/stream?format=sse&follow=1&after_seq=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+    let rs_init = tcp_read_until(rs_fd, "run.started", 80u64)
+    assert rs_init.contains("200 OK")
+    let app_resp = tcp_http_post(port, "/runs/$run_id/stream/append", "{\"idempotency_key\":\"sse-1\",\"event_type\":\"stream.chunk\",\"payload\":{\"msg\":\"pushed-live\"}}")?
+    assert app_resp.contains("201 Created")
+    let rs_push = tcp_read_until(rs_fd, "pushed-live", 80u64)
+    assert rs_push.contains("stream.chunk")
+}
+
+test "DagBloodExchange pushes live SSE updates for dashboard, live.blood codecs, run stream, and unsubscribes on close" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Poll.Live,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        dagblood.api.SseBus.Memory,
+    } {
+        let port_slot = std.sync.Shared.new_atomic<u64>(0u64)
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let srv_err = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move srv_err)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer std.sync.Shared.release_atomic(move port_slot)
+
+        let flow_ok = false
+        let subs_zero = false
+        scope {
+            let srv_task = fork {
+                run_test_exchange_server(
+                    std.sync.Shared.share(port_slot),
+                    std.sync.Shared.share(stop_flag),
+                    std.sync.Shared.share(srv_err),
+                )
+            }
+            let port = wait_for_port(port_slot)
+            if port > 0u16 {
+                flow_ok = try { verify_sse_push_flows(port)?; true } catch {
+                    std.sys.IoError { .. } => false
+                    live.Error.WrongEvent => false
+                    live.Error.MissingPayload => false
+                    live.Error.UnsupportedDirective => false
+                    live.Error.InvalidJson => false
+                }
+                let _ = try tcp_http_get_close(port, "/health")
+                subs_zero = wait_for_sub_count(dagblood.api.TOPIC_CONSOLE_DASH, 0u64)
+                    && wait_for_sub_count(dagblood.api.TOPIC_CONSOLE_LIVE_DS, 0u64)
+                    && wait_for_sub_count(dagblood.api.TOPIC_CONSOLE_LIVE_NATIVE, 0u64)
+                    && wait_for_sub_count(dagblood.api.TOPIC_EVENTS_ALL, 0u64)
+            }
+            store_stop_flag(stop_flag, true)
+            if port > 0u16 {
+                let _ = try tcp_http_get_close(port, "/health")
+            }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        assert !load_stop_flag(srv_err)
+        assert flow_ok
+        assert subs_zero
+    }
+}

@@ -1,0 +1,82 @@
+namespace dagblood_bench
+
+priv fn sample_kpis() -> dagblood.console.LiveKpisDto {
+    dagblood.console.LiveKpisDto {
+        workflows: 6,
+        runs_total: 120,
+        runs_running: 4,
+        runs_completed: 112,
+        runs_failed: 2,
+        runs_scheduled: 1,
+        runs_queued: 1,
+        runs_cancelled: 0,
+        runs_compensated: 0,
+        queue_pending: 3,
+        queue_claimed: 2,
+        timers_pending: 1,
+        dlq_active: 0,
+        triggers_enabled: 4,
+        workers_online: 2,
+        events_total: 980,
+        has_terminal: true,
+        success_rate_pct: 98,
+        avg_duration_ms: 42,
+        p95_duration_ms: 180,
+    }
+}
+
+pub fn bench_workflow_builder_validate(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let built = try {
+            dagblood.dag.WorkflowBuilder.new("bench-wf", "1.0")
+                .task("fetch", "git.fetch")
+                .task("lint", "ci.lint", ["fetch"])
+                .task("notify", "ops.notify", ["lint"])
+                .build()?
+        } catch {
+            dagblood.dag.ValidationError { .. } => continue
+        }
+        acc = acc.wrapping_add(built.steps.len())
+    }
+    acc
+}
+
+pub fn bench_json_parse_eval_cond(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let sample = "{\"status\":\"ok\",\"score\":92,\"meta\":{\"env\":\"prod\"}}"
+    while b.step() {
+        if dagblood.json.eval_cond(sample, "score", "gte", "80") {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
+
+pub fn bench_live_encode_telemetry_dto(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let dto = dagblood.console.LiveTelemetryDto {
+        now_ms: 1_700_000_000_000,
+        max_event_seq: 980,
+        kpis: sample_kpis(),
+        last_sync_utc: "12:00:00 UTC",
+    }
+    while b.step() {
+        let frame = live.encode<dagblood.console.LiveTelemetryDto>(dto, .Datastar, 980u64)
+        acc = acc.wrapping_add(frame.len())
+    }
+    acc
+}
+
+pub fn bench_datastar_sse_writer(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let kpis = sample_kpis()
+    while b.step() {
+        let w = datastar.SseWriter.new_text()
+        let sig = dagblood.console.build_dash_signals_dto(kpis, 980, 1_700_000_000_000)
+        w.patch_elements_outer("<div id=\"kpi-runs\">120</div>")
+        w.patch_signals(std.json.encode<dagblood.console.DashSignalsDto>(sig), datastar.PatchSignalsOptions { only_if_missing: false })
+        acc = acc.wrapping_add(w.finish().len())
+    }
+    acc
+}

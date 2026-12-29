@@ -1,0 +1,44 @@
+namespace dagblood.testing
+
+/// Register a workflow JSON definition and immediately launch a run in one helper call.
+pub fn seed_and_start_run(
+    wf_json: str,
+    workflow_name: str,
+    input_json: str,
+    actor: str,
+    now_ms: i64,
+) -> Result<dagblood.store.RunRow, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    match dagblood.engine.register_workflow(wf_json, actor, now_ms)? {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+        workflow_name: workflow_name.clone(),
+        input_json: input_json.clone(),
+        actor: actor.clone(),
+    }, now_ms)?
+}
+
+/// Complete every pending/claimed task step for `run_id` using `output_json` and tick timers until terminal or bounded.
+pub fn run_workflow_to_completion(
+    run_id: str,
+    output_json: str,
+    start_ms: i64,
+    max_turns: u64 = 16u64,
+) -> Option<dagblood.store.RunRow> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let now = start_ms
+    for _ in 0u64..max_turns {
+        let cur = sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
+        let .Some(r) = cur else { return .None }
+        if dagblood.engine.is_run_terminal(r.status) {
+            return .Some(r)
+        }
+        let tasks = sql"SELECT id, run_id, step_id, task_name, worker_group, sticky_worker_id, priority, attempt, iteration, dispatch_nonce, claim_epoch, payload_json, status, claimed_by, claimed_at_ms, lease_expires_ms, visible_at_ms, created_at_ms FROM task_queue WHERE run_id = $run_id AND status IN (${"pending"}, ${"claimed"}) ORDER BY id ASC".query_as<dagblood.store.TaskRow>()?
+        for t in tasks {
+            let _ = dagblood.engine.complete_step(run_id, t.step_id, t.dispatch_nonce, output_json, now, t.claim_epoch)?
+        }
+        let _ = dagblood.engine.tick_once(now)?
+        now += 10
+    }
+    sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
+}

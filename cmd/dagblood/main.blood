@@ -24,8 +24,12 @@ pub fn main() -> u8 needs {
     let args = std.os.args()
     let pos = dagblood_cli.cli.positional_args(args)
     if pos.is_empty() || pos[0] == "help" || pos[0] == "--help" || pos[0] == "-h" {
-        let _ = try dagblood_cli.cli.print_help()
-        return 0u8
+        return try { dagblood_cli.cli.print_help()?; 0u8 } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("help output io error: $kind")
+                1u8
+            }
+        }
     }
 
     match pos[0] {
@@ -89,13 +93,13 @@ priv fn run_local_tool_invoke(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.s
     let db_path = dagblood_cli.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
     let env_val = (std.sys.Env.var("DAGBLOOD_ENV") ?? "").trim().clone()
     try {
-        dagblood.store.ensure_db_file_mode(db_path.clone())?
+        dagblood.store.ensure_db_file_mode(db_path)?
         let is_mem = db_path == ":memory:" || db_path.starts_with("file:")
         provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), std.sys.SystemFs, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             dagblood.store.configure_connection_pragmas(is_mem)
             dagblood.store.migrate()?
             seed_app_settings()?
-            let _ = dagblood.store.ensure_db_file_mode(db_path.clone())?
+            let _ = dagblood.store.ensure_db_file_mode(db_path)?
             let code = dagblood_cli.cli.run_tool_invoke(args, pos, env_val, dagblood.store.now_ms())?
             exit_u8(code)
         }
@@ -191,7 +195,7 @@ pub fn parse_serve_config(args: Vec<str>) -> Result<ServeConfig, str> needs { st
 priv fn run_doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let (cfg, _, _, _, _) = build_console_config_raw(args)
     let is_mem = cfg.db_path == ":memory:" || cfg.db_path.starts_with("file:")
-    let db_exists = is_mem || (try { std.sys.Fs.exists(cfg.db_path)? } catch { _ => false })
+    let db_exists = is_mem || (try { std.sys.Fs.exists(cfg.db_path)? } catch { std.sys.IoError { .. } => false })
     let (db_ok, tbl_count, db_detail): (bool, i64, str) = if db_exists {
         try {
             provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }) } {
@@ -311,34 +315,75 @@ priv fn seed_app_settings(
     })?
 }
 
+priv fn server_tick_once(
+    is_mem: bool,
+) -> http.TickAction needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, http.Client, http.SseHub, dagblood.api.SseBus } {
+    let t = dagblood.store.now_ms()
+    if (try dagblood.engine.tick_once(t)) is .Err(err) {
+        std.sys.Stdio.eprintln("tick_once error: $err")
+    }
+    if is_mem {
+        if (try dagblood.engine.drain_host_tool_tasks(t, 4)) is .Err(err) {
+            std.sys.Stdio.eprintln("drain_host_tool_tasks error: $err")
+        }
+    }
+    if (try dagblood.api.publish_live_updates(t, false)) is .Err(err) {
+        std.sys.Stdio.eprintln("publish_live_updates error: $err")
+    }
+    http.TickAction.Continue
+}
+
+priv layer DagBloodTicker(is_mem: bool): http.Ticker needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, http.Client, http.SseHub, dagblood.api.SseBus } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        server_tick_once(is_mem)
+    }
+}
+
+priv fn wait_for_tool_wake(last_seq: u64, backoff_ms: i64) -> (u64, i64) needs { std.sys.Clock, dagblood.api.SseBus } {
+    let cur = dagblood.api.SseBus.tool_wake_seq()
+    if cur != last_seq {
+        return (cur, dagblood.wakeup.BACKOFF_MIN_MS)
+    }
+    let next_bo = dagblood.wakeup.sleep_backoff_ms(backoff_ms, 1000)
+    (dagblood.api.SseBus.tool_wake_seq(), next_bo)
+}
+
 priv fn host_tool_drainer_loop(
     db_path: str,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let open_res = try {
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, http.SseHub, dagblood.api.SseBus } {
+    try {
         provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             dagblood.store.configure_connection_pragmas(false)
-            loop (backoff: i64 = dagblood.wakeup.BACKOFF_MIN_MS) {
+            loop (backoff: i64 = dagblood.wakeup.BACKOFF_MIN_MS, seen_wake: u64 = dagblood.api.SseBus.tool_wake_seq()) {
                 let done = std.sync.Shared.with(stop, { flag => flag.load(std.sync.Ordering.Acquire) })
                 if done {
                     break
                 }
-                let drained = try { dagblood.engine.drain_host_tool_tasks(dagblood.store.now_ms(), 4)? } catch { _ => 0 }
-                let next_bo = if drained > 0 {
-                    dagblood.wakeup.BACKOFF_MIN_MS
-                } else {
-                    dagblood.wakeup.sleep_backoff_ms(backoff, 200)
+                let drained = match (try dagblood.engine.drain_host_tool_tasks(dagblood.store.now_ms(), 4)) {
+                    .Ok(n) => n
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("host tool drainer error: $err")
+                        0
+                    }
                 }
-                continue(next_bo)
+                if drained > 0 {
+                    if (try dagblood.api.publish_live_updates(dagblood.store.now_ms(), false)) is .Err(err) {
+                        std.sys.Stdio.eprintln("host tool publish_live_updates error: $err")
+                    }
+                    continue(dagblood.wakeup.BACKOFF_MIN_MS, dagblood.api.SseBus.tool_wake_seq())
+                }
+                let (next_wake, next_bo) = wait_for_tool_wake(seen_wake, backoff)
+                continue(next_bo, next_wake)
             }
         }
-    } catch { _ => () }
-    let _ = open_res
+    } catch {
+        err => std.sys.Stdio.eprintln("host tool drainer failed to open db: $err")
+    }
     std.sync.Shared.release_atomic(move stop)
 }
 
-// bandage-ignore-next-line code-duplication -- host service capability list must be explicit in needs
-priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } {
     let cfg = scfg.console
     let is_mem = cfg.db_path == ":memory:" || cfg.db_path.starts_with("file:")
     let auth_label = if scfg.auth_mode == "disabled" {
@@ -348,8 +393,20 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
     }
 
     try {
-        dagblood.store.ensure_db_file_mode(cfg.db_path.clone())?
-        provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), dagblood.console.LiveConfig(cfg), std.sys.SystemFs, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), dagblood.api.DagBloodApp } {
+        dagblood.store.ensure_db_file_mode(cfg.db_path)?
+        provide {
+            sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }),
+            dagblood.console.LiveConfig(cfg),
+            std.sys.SystemFs,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.SseHub.Memory(http.SseHubConfig {}),
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            dagblood.api.SseBus.Memory,
+            dagblood.api.DagBloodExchange,
+            DagBloodTicker(is_mem),
+        } {
             dagblood.store.configure_connection_pragmas(is_mem)
             dagblood.store.migrate()?
             dagblood.console.seed_app_settings_from_config(cfg)?
@@ -357,37 +414,33 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
                 std.sys.Stdio.eprintln("failed to project DAGBLOOD_MCP_SERVERS: ${e.message}")
                 return 1u8
             }
-            let _ = dagblood.store.ensure_db_file_mode(cfg.db_path.clone())?
-            let listener = http.listen_on(scfg.bind_ip, scfg.bind_port)?
-            defer { std.sys.Net.close(move listener) ?? () }
+            let _ = dagblood.store.ensure_db_file_mode(cfg.db_path)?
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer { signals.close() ?? () }
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                addr: scfg.bind_ip,
+                port: scfg.bind_port,
+                tick_ms: .Some(200u64),
+            })?
+            defer handle.release()
 
             std.sys.Stdio.eprintln("dagblood listening on http://${cfg.bind_addr}")
             std.sys.Stdio.eprintln("  console: http://${cfg.bind_addr}/console/ (auth=$auth_label)")
             std.sys.Stdio.eprintln("  sqlite:  ${cfg.db_path}")
 
-            let opts = http.ServeOptions { addr: scfg.bind_ip, tick_ms: .Some(200) }
             if is_mem {
-                http.serve_on_signals(listener, signals, opts, { _ =>
-                    let t = dagblood.store.now_ms()
-                    let _ = try dagblood.engine.tick_once(t)
-                    let _ = try dagblood.engine.drain_host_tool_tasks(t, 4)
-                    http.TickAction.Continue
-                })?
+                server.run_on_signals(signals)?
             } else {
                 let stop_flag = std.sync.Shared.new_atomic<bool>(false)
                 let bg_db = cfg.db_path.clone()
                 let serve_failed = false
                 let serve_io_path = ""
                 let serve_rc_dup = false
+                let serve_err_msg = ""
                 scope {
                     let drainer = fork { host_tool_drainer_loop(bg_db, std.sync.Shared.share(stop_flag)) }
                     try {
-                        http.serve_on_signals(listener, signals, opts, { _ =>
-                            let _ = try dagblood.engine.tick_once(dagblood.store.now_ms())
-                            http.TickAction.Continue
-                        })?
+                        server.run_on_signals(signals)?
                     } catch {
                         std.sys.IoError { path, .. } => {
                             serve_failed = true
@@ -397,8 +450,9 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
                             serve_failed = true
                             serve_rc_dup = true
                         }
-                        _ => {
+                        e => {
                             serve_failed = true
+                            serve_err_msg = "$e"
                         }
                     }
                     std.sync.Shared.with(stop_flag, { f => f.store(true, std.sync.Ordering.Release) })
@@ -411,7 +465,7 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
                     } else if !serve_io_path.is_empty() {
                         std.sys.Stdio.eprintln("server io error on $serve_io_path")
                     } else {
-                        std.sys.Stdio.eprintln("server error: http serve loop failed")
+                        std.sys.Stdio.eprintln("server error: $serve_err_msg")
                     }
                     return 1u8
                 }

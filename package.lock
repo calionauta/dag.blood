@@ -1,10 +1,19 @@
 Lock {
   deps: [
     LockedDep {
+      name: "aiconnect"
+      url: "https://github.com/calionauta/aiconnect.blood.git"
+      version: "0.7.4"
+      ref: "refs/tags/v0.7.4"
+      commit: "37d01c9510c9bb8aaab7f84b641d81367784cc50"
+      hash: "blake3:17287260c11ef1ec001573e828c480dbb9955773e43da42c5b24f7911ff539c9"
+      deps: ["http"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
       name: "bsqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
       commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:bfa154fc1d93e5fe45e89a6c3e4e7de5e4746764765cc8b4b2e58fea6792392b"
       path: "pkg/bsqlite"
@@ -13,10 +22,10 @@ Lock {
     LockedDep {
       name: "datastar"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.8.1"
-      ref: "refs/tags/v0.8.1"
-      commit: "27854af097e274b3aeb0eb78aa1f9dbbba7507b1"
-      hash: "blake3:5d276dfe2dc443a133c4be59f66db24860ffc4ae1445f12f60145add30b66bd3"
+      version: "0.9.1"
+      ref: "refs/tags/v0.9.1"
+      commit: "49c686c60d52e59040fe7cb6f7b0769f65285e65"
+      hash: "blake3:ee2b8ee119e0b12e1fff7c0a55a9ca348dff07beee2461830197dfd9e4d52d2c"
     }
     LockedDep {
       name: "graph"
@@ -45,6 +54,14 @@ Lock {
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "live"
+      url: "https://github.com/calionauta/live.blood.git"
+      version: "0.1.2"
+      ref: "refs/tags/v0.1.2"
+      commit: "4cb42263f9a3d9d6614c216d90f88c112d389aab"
+      hash: "blake3:184ae58525e178947a11e09f17a281a227b2bf14654c2a6dc3511d3995e85810"
     }
     LockedDep {
       name: "metrics"
@@ -89,12 +106,11 @@ Lock {
     LockedDep {
       name: "stategraph"
       url: "https://github.com/calionauta/stategraph.blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "cef6ff7019ea614c423dbd8328f930bea9a3834d"
-      hash: "blake3:a845b40df8c7a19402cb5a4b38b8e7545beabbb92c671469fba7f74fd5c84d53"
-      deps: ["bsqlite"]
-      caps: [.Clock, .Fs, .Random, .Stdio]
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "9268cc6fb5f1a1350b7ccdb7a4c0fc9f560f3e19"
+      hash: "blake3:d54b2a3c88666bea862a16e9c45db4b39e9b65db00985b0d4e56749005f1630b"
+      path: "pkg/stategraph"
     }
     LockedDep {
       name: "tls"
