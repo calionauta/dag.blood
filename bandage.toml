@@ -13,7 +13,6 @@ entry = [
     "dagblood.snapshots.restore_run_from_snapshot",
     "dagblood.store.RedactionIndex.generation",
     "dagblood.store.save_step_checkpoint",
-    "dagblood.datastar.SseWriter.*",
 ]
 
 [complexity]

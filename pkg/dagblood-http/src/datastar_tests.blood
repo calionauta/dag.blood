@@ -1,0 +1,45 @@
+namespace dagblood.tests
+
+layer DsProbeApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/ds-probe", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let flag = if datastar.is_datastar_request_header(req.header("Datastar-Request")) { "true" } else { "false" }
+        http.Response.text(200, flag)
+    }
+}
+
+priv fn ds_probe_body(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        _ => ""
+    }
+}
+
+test "datastar v0.9 integration with http request header and embedded bundle" {
+    let js = datastar.datastar_js()
+    assert !js.is_empty()
+    assert js.contains("datastar-patch-elements")
+    assert js.contains("datastar-patch-signals")
+
+    provide { DsProbeApp } {
+        assert ds_probe_body(http.call(.Get, "/ds-probe", "Datastar-Request: true\r\n", "")) == "true"
+        assert ds_probe_body(http.call(.Get, "/ds-probe", "datastar-request: TRUE\r\n", "")) == "true"
+        assert ds_probe_body(http.call(.Get, "/ds-probe", "Datastar-Request: false\r\n", "")) == "false"
+        assert ds_probe_body(http.call(.Get, "/ds-probe", "", "")) == "false"
+    }
+
+    assert datastar.read_signals_raw("GET", "datastar=%7B%22selectedWf%22%3A%22wf1%22%7D", "") == "{\"selectedWf\":\"wf1\"}"
+    assert datastar.read_signals_raw("POST", "", "{\"tab\":\"trigger\"}") == "{\"tab\":\"trigger\"}"
+
+    let w = datastar.SseWriter.new_text()
+    w.patch_elements_outer("<div id=\"a\"><span>hi</span></div>")
+    w.patch_signals("{\"count\":42}", datastar.PatchSignalsOptions { only_if_missing: true })
+    let out = w.finish()
+    assert out.contains("event: datastar-patch-elements\ndata: elements <div id=\"a\"><span>hi</span></div>\n\n")
+    assert out.contains("event: datastar-patch-signals\ndata: onlyIfMissing true\ndata: signals {\"count\":42}\n\n")
+}
+
+

@@ -260,15 +260,15 @@ priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, n
     out.push_str("<div id=\"ds-nav-bridge\" style=\"display:none\" data-on:db-nav=\"@get(evt.detail.url, {filterSignals:{include:/^$$/}})\"></div>")
     out.push_str("<aside id=\"sb\" class=\"side\"><div class=\"side-top\"><div class=\"brand\"><span class=\"dot\"></span>dagblood</div><button id=\"sb-toggle\" class=\"sb-toggle btn-sm\" type=\"button\" aria-expanded=\"false\" aria-controls=\"sb-nav\" aria-label=\"Toggle navigation menu\">Menu</button></div>")
     out.push_str(render_sidebar_nav(active))
-    out.push_str("</aside><main class=\"main\" data-on-interval__duration.1500ms=\"$$live && $$page === 'dash' && @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\">")
+    out.push_str("</aside><main class=\"main\">")
     out.push_str(ro_banner)
     out.push_str("<div class=\"hdr\"><div class=\"hdr-left\"><h1 id=\"page-title\" data-effect=\"if($$title) document.title = $$title + ' · dagblood'\">")
     out.push_str(dagblood.html.esc(title))
     out.push_str("</h1><div class=\"hdr-sub\">Blood + SQLite + Datastar v1 · Last sync: <span id=\"last-sync\" data-text=\"$$lastSync\">$e_sync</span></div></div>")
     out.push_str("<div class=\"hdr-actions\">")
     out.push_str("<button id=\"cmdk-trigger\" class=\"btn-sm cmdk-btn\" type=\"button\" commandfor=\"cmdk-dialog\" command=\"show-modal\" aria-label=\"Open command palette\">Jump <kbd>⌘K</kbd></button>")
-    out.push_str("<button id=\"live-pill\" class=\"live-pill\" type=\"button\" data-class:paused=\"!$$live\" data-on:click=\"$$live = !$$live; $$live && $$page === 'dash' && @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\"><span class=\"pulse-dot\"></span><span id=\"live-label\" data-text=\"$$live ? 'LIVE' : 'PAUSED'\">LIVE</span></button>")
-    out.push_str("<button type=\"button\" class=\"btn-sm\" data-on:click=\"$$page === 'dash' ? @get('/console/ds/live', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}}) : @get($$route, {filterSignals:{include:/^$$/}})\">Refresh</button>")
+    out.push_str("<button id=\"live-pill\" class=\"live-pill\" type=\"button\" data-class:paused=\"!$$live\" data-on:click=\"$$live = !$$live; $$live && $$page === 'dash' && @get('/console/ds/live?once=1', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}})\"><span class=\"pulse-dot\"></span><span id=\"live-label\" data-text=\"$$live ? 'LIVE' : 'PAUSED'\">LIVE</span></button>")
+    out.push_str("<button type=\"button\" class=\"btn-sm\" data-on:click=\"$$page === 'dash' ? @get('/console/ds/live?once=1', {filterSignals:{include:/^(selectedWf|lastSeq)$$/}}) : @get($$route, {filterSignals:{include:/^$$/}})\">Refresh</button>")
     if !readonly {
         out.push_str("<button id=\"btn-open-studio\" class=\"btn-primary btn-sm\" type=\"button\" commandfor=\"studio-card\" command=\"show-modal\" data-show=\"$$page === 'dash'\">+ Trigger / Schedule</button>")
     }
@@ -303,7 +303,7 @@ pub fn ds_page_response(
             .with_content_type("text/html; charset=utf-8")
             .with_header("Content-Security-Policy", csp)
     }
-    let w = dagblood.datastar.SseWriter.new()
+    let w = datastar.SseWriter.new_text()
     let sync_str = "${fmt_hms_utc(now_ms)} UTC"
     w.patch_elements_outer("<title id=\"doc-title\">${dagblood.html.esc(title)} · dagblood</title>")
     w.patch_elements_outer("<h1 id=\"page-title\" data-effect=\"if($$title) document.title = $$title + ' · dagblood'\">${dagblood.html.esc(title)}</h1>")
@@ -313,7 +313,7 @@ pub fn ds_page_response(
     } else {
         ""
     }
-    w.patch_signals("{\"page\":${dagblood.json.quote(active)},\"title\":${dagblood.json.quote(title)},\"route\":${dagblood.json.quote(route)},\"lastSync\":${dagblood.json.quote(sync_str)}$extra_toast}", false)
+    w.patch_signals("{\"page\":${dagblood.json.quote(active)},\"title\":${dagblood.json.quote(title)},\"route\":${dagblood.json.quote(route)},\"lastSync\":${dagblood.json.quote(sync_str)}$extra_toast}", datastar.PatchSignalsOptions { only_if_missing: false })
     let safe = dagblood.store.redact_text(w.finish())?
     http.Response.text(200, move safe)
         .with_content_type("text/event-stream; charset=utf-8")

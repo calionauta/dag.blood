@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 README="README.md"
-API="pkg/dagblood/src/api.blood"
+API="pkg/dagblood-http/src/api.blood"
 CLI="cmd/dagblood/src/cli.blood"
 MAIN="cmd/dagblood/main.blood"
 METRICS="pkg/dagblood/src/metrics_store.blood"

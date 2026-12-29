@@ -1,11 +1,11 @@
-This is a 2-member Blood workspace (`workspace.blood` + member `package.blood` manifests and `.blood` files): `pkg/dagblood` and `cmd/dagblood`, consuming standalone [`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) via `.Git`.
+This is a 6-member Blood workspace (`workspace.blood` + member `package.blood` manifests and `.blood` files): `pkg/dagblood`, `pkg/dagblood-console`, `pkg/dagblood-http`, `cmd/dagblood`, `bench`, and `examples/durable-ai-agent`, consuming standalone [`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) (`path: "pkg/stategraph"`, `caps: []`), [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood), [`calionauta/live.blood`](https://github.com/calionauta/live.blood), and [`calionauta/aiconnect.blood`](https://github.com/calionauta/aiconnect.blood) via `.Git`.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood pkg fetch` once if workspace dependencies are not cached, then run `blood --frozen check`, `blood test`, and `bandage --fail-on warn` after edits (both `blood` commands auto-sync disk), plus `./scripts/check-readme-surfaces.sh`.
+Run `blood pkg fetch` once if workspace dependencies are not cached, then run `blood --frozen check`, `blood test`, `blood bench`, and `bandage --fail-on warn` after edits (both `blood` commands auto-sync disk), plus `./scripts/check-readme-surfaces.sh`.
 Run `blood lint` on edited files and resolve warnings and applicable advice; keep touched functions within `bandage` complexity limits (`bandage complexity`). Never silence real findings with `blood-lint.json` allow lists or unjustified `bandage-ignore-next-line` comments.
 
 ## Workspace Modularity & Language
 
-- Reuse `stategraph`'s pure Sans-I/O core (`SCHEMA_SQL`, `Graph`, `step`, `plan_time_travel`, `build_lineage`, `build_revision_chain`) over `dag.blood`'s single SQLite database (`sql.Db`) — never instantiate `stategraph.SqliteStore`.
+- Reuse `stategraph`'s pure Sans-I/O core (`SCHEMA_SQL`, `Graph`, `step`, `plan_time_travel`, `build_lineage`, `build_revision_chain`) over `dag.blood`'s single SQLite database (`sql.Db`) — never instantiate `stategraph.sqlite.SqliteStore`.
 - Keep all code, identifiers, filenames, comments, and documentation in **English**.
 
 ## Testing Standards (High-Value Only)

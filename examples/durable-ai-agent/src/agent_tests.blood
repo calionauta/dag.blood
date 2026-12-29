@@ -1,0 +1,94 @@
+namespace durable_ai_agent
+
+priv fn stub_model() -> aiconnect.Model {
+    aiconnect.Model {
+        provider: .OpenAI,
+        provider_id: "openai",
+        pricing_provider: "openai",
+        model: "gpt-4o-mini",
+        api_key: "stub-offline-key",
+        max_retries: 0,
+    }
+}
+
+test "durable AI agent bridges aiconnect pause, metering, single-DB stategraph fork, and live.blood codecs offline" {
+    let draft_reply = aiconnect.StubReply.Response(aiconnect.GenerateResponse {
+        text: "Draft v1: push-first SSE design",
+        usage: aiconnect.Usage { input_tokens: 120u64, output_tokens: 80u64, total_tokens: 200u64 },
+        cost: .Some(aiconnect.Cost.estimated(500_000u64)),
+        finish_reason: .Stop,
+        model: "gpt-4o-mini",
+        provider: "openai",
+    })
+    let review_reply = aiconnect.StubReply.Response(aiconnect.GenerateResponse {
+        text: "Checking safety policy",
+        tool_calls: [aiconnect.ToolCall { id: "tc_1", name: "request_approval", arguments_json: "{}" }],
+        usage: aiconnect.Usage { input_tokens: 90u64, output_tokens: 30u64, total_tokens: 120u64 },
+        cost: .Some(aiconnect.Cost.estimated(300_000u64)),
+        finish_reason: .ToolCalls,
+        model: "gpt-4o-mini",
+        provider: "openai",
+    })
+
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        sql.sqlite.Memory,
+        aiconnect.Ai.Stub([draft_reply, review_reply]),
+        DagBloodAiObserver,
+        aiconnect.Ai.Observe,
+    } {
+        dagblood.store.migrate()?
+
+        // Exercise dagblood.testing harness end-to-end
+        let wf_json = "{\"name\":\"agent-host\",\"version\":\"1.0\",\"steps\":[{\"id\":\"prep\",\"task\":\"agent.prep\"}]}"
+        let started = match dagblood.testing.seed_and_start_run(wf_json, "agent-host", "{\"topic\":\"sse\"}", "test", 1_000)? {
+            .Ok(r) => r
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        let completed_host = dagblood.testing.run_workflow_to_completion(started.id, "{\"ok\":true}", 1_010)?
+        assert completed_host is .Some(hr) && hr.status == "completed"
+
+        // Run cyclic StateGraph Draft -> Review (ToolOutcome.Pause) on the SAME SQLite DB
+        let g = build_review_graph()?
+        let paused = run_draft_and_review_turn(g, started.id, "agent-host", stub_model(), "Write SSE spec", 2_000)?
+        assert paused.status is .Paused
+        assert paused.node_id == "review"
+        assert paused.state.pause_reason == "human approval required"
+        assert paused.flushed_calls == 2
+
+        // Metering recorded real AI tokens, estimated USD cost, and call count in dagblood's usage_ledger
+        let totals = dagblood.metering.run_usage_totals(started.id)?
+        assert totals.tokens == 320
+        assert totals.calls == 2
+        assert totals.cost > 0.0
+
+        // Resume with human approval -> publish -> END
+        let done = resume_review_and_publish(g, started.id, paused.state, true, 3_000)?
+        assert done.status is .Completed
+        assert done.node_id == stategraph.END
+        assert done.state.approved
+
+        // Time-travel fork from revision 0 directly inside the SAME SQLite DB
+        let fork_id = "${started.id}-fork"
+        let forked = dagblood.sg_bridge.fork_via_stategraph(started.id, 0, fork_id, 4_000)?
+        assert forked is .Ok(_)
+        let lin_opt = dagblood.sg_bridge.inspect_run_lineage(fork_id)
+        assert lin_opt is .Some(lin) && lin.parent_run_id == started.id
+
+        // Typed live.blood wire round-trip in both Datastar and Native codecs
+        let ds_frame = encode_agent_snapshot(done.state, .Datastar, 2u64)
+        let nat_frame = encode_agent_snapshot(done.state, .Native, 2u64)
+        let ds_data = ds_frame.split("\n")[2]
+        let nat_data = nat_frame.split("\n")[2]
+        assert ds_data.starts_with("data: ")
+        assert nat_data.starts_with("data: ")
+        let ds_decoded = live.decode<AgentState>("datastar-patch-signals", ds_data[6..ds_data.len()].clone(), .Datastar)?
+        let nat_decoded = live.decode<AgentState>("live-patch", nat_data[6..nat_data.len()].clone(), .Native)?
+        assert ds_decoded == done.state
+        assert nat_decoded == done.state
+    }
+}

@@ -678,6 +678,7 @@ priv fn is_non_api_allowlisted(path: str) -> bool {
         || path == "/openapi.json"
         || path == "/console"
         || path == "/console/api/live"
+        || path == "/console/live"
         || path.starts_with("/console/assets/")
         || path.starts_with("/console/ds/")
         || path == "/console/*path"
@@ -736,15 +737,15 @@ test "openapi_lists_all_new_routes" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let api_src = try {
-            std.sys.Fs.read_text("pkg/dagblood/src/api.blood")?
+            std.sys.Fs.read_text("pkg/dagblood-http/src/api.blood")?
         } catch {
             _ => try {
                 std.sys.Fs.read_text("src/api.blood")?
             } catch {
                 _ => try {
-                    std.sys.Fs.read_text("../dagblood/src/api.blood")?
+                    std.sys.Fs.read_text("../dagblood-http/src/api.blood")?
                 } catch {
-                    _ => std.sys.Fs.read_text("../../pkg/dagblood/src/api.blood")?
+                    _ => std.sys.Fs.read_text("../../pkg/dagblood-http/src/api.blood")?
                 }
             }
         }

@@ -1,0 +1,278 @@
+namespace durable_ai_agent
+
+/// Typed durable state for a cyclic Draft -> Review -> Publish AI agent workflow.
+@derive(std.Json, Eq, Show)
+pub struct AgentState {
+    pub draft: str = "",
+    pub approved: bool = false,
+    pub revision: i64 = 0,
+    pub total_tokens: i64 = 0,
+    pub pause_reason: str = "",
+}
+
+/// Result returned after the draft/review turn pauses or completes.
+@derive(Eq, Show)
+pub struct TurnOutcome {
+    pub run_id: str,
+    pub revision: i64,
+    pub status: stategraph.RunStatus,
+    pub node_id: str,
+    pub state: AgentState,
+    pub flushed_calls: i64,
+}
+
+/// Shareable buffer letting `DagBloodAiObserver` capture `CallRecord`s without holding non-shareable `sql.Db`.
+pub shareable service AiUsageBuffer {
+    fn drain() -> Vec<aiconnect.CallRecord>;
+}
+
+priv fn obs_buf_new() -> std.sync.Shared<std.sync.Mutex<Vec<aiconnect.CallRecord>>> {
+    let empty: Vec<aiconnect.CallRecord> = []
+    std.sync.Shared.new_mutex<Vec<aiconnect.CallRecord>>(move empty)
+}
+
+priv fn obs_buf_drop(move buf: std.sync.Shared<std.sync.Mutex<Vec<aiconnect.CallRecord>>>) {
+    std.sync.Shared.release_mutex<Vec<aiconnect.CallRecord>>(move buf)
+}
+
+priv fn obs_buf_push(
+    buf: std.sync.Shared<std.sync.Mutex<Vec<aiconnect.CallRecord>>>,
+    record: aiconnect.CallRecord,
+) {
+    std.sync.Shared.with(buf, { m =>
+        std.sync.Mutex.with(m, { mut xs =>
+            xs.push(record.clone())
+        })
+    })
+}
+
+priv fn obs_buf_drain(
+    buf: std.sync.Shared<std.sync.Mutex<Vec<aiconnect.CallRecord>>>,
+) -> Vec<aiconnect.CallRecord> {
+    std.sync.Shared.with(buf, { m =>
+        std.sync.Mutex.with(m, { mut xs =>
+            let out: Vec<aiconnect.CallRecord> = []
+            for r in xs {
+                out.push(r.clone())
+            }
+            xs = []
+            move out
+        })
+    })
+}
+
+/// Shareable `aiconnect.AiObserver` buffering call telemetry for atomic flush into `dagblood.metering`.
+pub layer DagBloodAiObserver: aiconnect.AiObserver, AiUsageBuffer {
+    let buf: std.sync.Shared<std.sync.Mutex<Vec<aiconnect.CallRecord>>> = obs_buf_new()
+    defer obs_buf_drop(move buf)
+
+    fn on_call(record: aiconnect.CallRecord) { obs_buf_push(buf, record) }
+    fn drain() -> Vec<aiconnect.CallRecord> { obs_buf_drain(buf) }
+}
+
+/// Drain buffered `aiconnect.CallRecord`s into `dagblood.metering`'s shared SQLite `usage_ledger`.
+pub fn flush_ai_usage_to_dagblood(
+    run_id: str,
+    workflow_name: str,
+    step_id: str,
+    iteration: i64,
+    now_ms: i64,
+) -> i64 needs { sql.Db, AiUsageBuffer } fails { sql.Error } {
+    let records = AiUsageBuffer.drain()
+    let flushed: i64 = 0
+    for r in records {
+        let tokens_u = if r.usage.total_tokens > 0u64 {
+            r.usage.total_tokens
+        } else {
+            r.usage.input_tokens + r.usage.output_tokens
+        }
+        let cost_usd = match r.cost {
+            .Some(c) => std.u64.to_f64(c.nano_usd) / 1_000_000_000.0
+            .None => 0.0
+        }
+        let source = "aiconnect:${r.provider}/${r.model}"
+        dagblood.metering.record_usage(
+            run_id,
+            workflow_name,
+            step_id,
+            iteration,
+            tokens_u.to_i64(),
+            cost_usd,
+            0,
+            1,
+            source,
+            now_ms,
+        )?
+        flushed += 1
+    }
+    flushed
+}
+
+/// Build the cyclic pure `stategraph.CompiledGraph`: `draft -> review`, `review --revise--> draft`, `review --approve--> publish -> END`.
+pub fn build_review_graph() -> stategraph.CompiledGraph fails { stategraph.GraphError } {
+    stategraph.Graph.new("durable-review-agent")
+        .node("draft", "Draft")
+        .node("review", "Review", ["revise", "approve"])
+        .node("publish", "Publish", [], true)
+        .edge(stategraph.START, "draft")
+        .edge("draft", "review")
+        .branch("review", "revise", "draft")
+        .branch("review", "approve", "publish")
+        .edge("publish", stategraph.END)
+        .compile()?
+}
+
+/// Encode `AgentState` as a typed SSE frame using `live.blood` (`.Datastar` or `.Native`).
+pub fn encode_agent_snapshot(st: AgentState, codec: live.Codec, seq: u64) -> str {
+    live.encode<AgentState>(st, codec, seq)
+}
+
+/// Execute the `draft` and `review` nodes via `aiconnect.run_tools`, mapping `ToolOutcome.Pause`
+/// to `stategraph.StepEvent.Paused`, flushing usage into `dagblood.metering`, and persisting
+/// checkpoints into `dag.blood`'s single SQLite DB (`sg_runs`/`sg_checkpoints`).
+pub fn run_draft_and_review_turn(
+    g: stategraph.CompiledGraph,
+    run_id: str,
+    workflow_name: str,
+    model: aiconnect.Model,
+    prompt: str,
+    now_ms: i64,
+) -> TurnOutcome needs { sql.Db, aiconnect.Ai, AiUsageBuffer } fails { sql.Error, aiconnect.AiError, stategraph.GraphError } {
+    // 1. Draft turn via aiconnect
+    let draft_resp = aiconnect.run_tools(
+        model.clone(),
+        aiconnect.GenerateRequest.prompt(prompt),
+        2u64,
+        { _call => aiconnect.ToolOutcome.Output("{\"ok\":true}") },
+    )?
+    let flushed_1 = flush_ai_usage_to_dagblood(run_id, workflow_name, "draft", 1, now_ms)?
+    let st_draft = AgentState {
+        draft: draft_resp.text.clone(),
+        approved: false,
+        revision: 1,
+        total_tokens: draft_resp.usage.total_tokens.to_i64(),
+        pause_reason: "",
+    }
+    let draft_json = std.json.encode<AgentState>(st_draft.clone())
+    let d1 = stategraph.step(
+        g,
+        stategraph.StepCursor { node_id: "draft", steps_taken: 0u64, state_json: draft_json.clone() },
+        .Completed { state_json: draft_json.clone() },
+        16u64,
+    )?
+    let next_after_draft = match d1 {
+        .Advance { next_node, .. } => next_node
+        _ => "review"
+    }
+    let _ = match dagblood.sg_bridge.record_checkpoint(run_id, g.name, "draft", next_after_draft, "", .Running, draft_json, now_ms)? {
+        .Ok(ck) => ck
+        .Err(e) => fail e
+    }
+
+    // 2. Review turn: tool requests human approval via ToolOutcome.Pause
+    let review_resp = aiconnect.run_tools(
+        model,
+        aiconnect.GenerateRequest.prompt("Review draft: ${st_draft.draft}"),
+        2u64,
+        { _call => aiconnect.ToolOutcome.Pause { reason: "human approval required" } },
+    )?
+    let flushed_2 = flush_ai_usage_to_dagblood(run_id, workflow_name, "review", 1, now_ms + 1)?
+    let st_paused = AgentState {
+        draft: st_draft.draft.clone(),
+        approved: false,
+        revision: 2,
+        total_tokens: st_draft.total_tokens + review_resp.usage.total_tokens.to_i64(),
+        pause_reason: review_resp.paused_reason.clone(),
+    }
+    let paused_json = std.json.encode<AgentState>(st_paused.clone())
+    let ev = if !review_resp.paused_reason.is_empty() {
+        stategraph.StepEvent.Paused { state_json: paused_json.clone(), reason: review_resp.paused_reason.clone() }
+    } else {
+        stategraph.StepEvent.Completed { state_json: paused_json.clone(), branch: "approve" }
+    }
+    let d2 = stategraph.step(
+        g,
+        stategraph.StepCursor { node_id: "review", steps_taken: 1u64, state_json: paused_json.clone() },
+        ev,
+        16u64,
+    )?
+    let (status, next_node) = match d2 {
+        .Pause { next_node_id, .. } => (stategraph.RunStatus.Paused, next_node_id)
+        .Advance { next_node, .. } => (stategraph.RunStatus.Running, next_node)
+        _ => (stategraph.RunStatus.Completed, stategraph.END)
+    }
+    let ck2 = match dagblood.sg_bridge.record_checkpoint(run_id, g.name, "review", next_node, "", status, paused_json, now_ms + 2)? {
+        .Ok(ck) => ck
+        .Err(e) => fail e
+    }
+    TurnOutcome {
+        run_id: run_id.clone(),
+        revision: ck2.revision,
+        status,
+        node_id: "review",
+        state: st_paused,
+        flushed_calls: flushed_1 + flushed_2,
+    }
+}
+
+/// Resume from a paused `review` node with human approval, advancing to `publish -> END`.
+pub fn resume_review_and_publish(
+    g: stategraph.CompiledGraph,
+    run_id: str,
+    prev: AgentState,
+    approved: bool,
+    now_ms: i64,
+) -> TurnOutcome needs { sql.Db } fails { sql.Error, stategraph.GraphError } {
+    let branch = if approved { "approve" } else { "revise" }
+    let st_resumed = AgentState {
+        draft: prev.draft.clone(),
+        approved,
+        revision: prev.revision + 1,
+        total_tokens: prev.total_tokens,
+        pause_reason: "",
+    }
+    let resumed_json = std.json.encode<AgentState>(st_resumed.clone())
+    let d_rev = stategraph.step(
+        g,
+        stategraph.StepCursor { node_id: "review", steps_taken: 1u64, state_json: resumed_json.clone(), skip_pause_once: true },
+        .Completed { state_json: resumed_json.clone(), branch: branch.clone() },
+        16u64,
+    )?
+    let target = match d_rev {
+        .Advance { next_node, .. } => next_node
+        _ => "publish"
+    }
+    let ck_rev = match dagblood.sg_bridge.record_checkpoint(run_id, g.name, "review", target, branch, .Running, resumed_json, now_ms)? {
+        .Ok(ck) => ck
+        .Err(e) => fail e
+    }
+    if !approved {
+        return TurnOutcome {
+            run_id: run_id.clone(),
+            revision: ck_rev.revision,
+            status: .Running,
+            node_id: target,
+            state: st_resumed,
+            flushed_calls: 0,
+        }
+    }
+    let d_pub = stategraph.step(
+        g,
+        stategraph.StepCursor { node_id: "publish", steps_taken: 2u64, state_json: resumed_json.clone() },
+        .Done { state_json: resumed_json.clone() },
+        16u64,
+    )?
+    let _ = d_pub
+    let ck_pub = match dagblood.sg_bridge.record_checkpoint(run_id, g.name, "publish", stategraph.END, "", .Completed, resumed_json, now_ms + 1)? {
+        .Ok(ck) => ck
+        .Err(e) => fail e
+    }
+    TurnOutcome {
+        run_id: run_id.clone(),
+        revision: ck_pub.revision,
+        status: .Completed,
+        node_id: stategraph.END,
+        state: st_resumed,
+        flushed_calls: 0,
+    }
+}
