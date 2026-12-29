@@ -1,9 +1,0 @@
-Package {
-    name: "stategraph"
-    version: "0.5.2"
-    caps: [.Clock, .Fs, .Random, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
-    deps: [
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-    ]
-}

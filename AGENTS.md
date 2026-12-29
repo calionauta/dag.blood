@@ -1,11 +1,11 @@
-This is a 3-member Blood workspace (`workspace.blood` + member `package.blood` manifests and `.blood` files): `pkg/dagblood`, `pkg/stategraph`, and `cmd/dagblood`.
+This is a 2-member Blood workspace (`workspace.blood` + member `package.blood` manifests and `.blood` files): `pkg/dagblood` and `cmd/dagblood`, consuming standalone [`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) via `.Git`.
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood pkg fetch` once if workspace dependencies are not cached, then run `blood check`, `blood test`, and `bandage --fail-on warn` after edits (both `blood` commands auto-sync disk). Verify all three members (`pkg/dagblood`, `cmd/dagblood`, and standalone `(cd pkg/stategraph && blood check && blood test)`) plus `./scripts/check-readme-surfaces.sh`.
+Run `blood pkg fetch` once if workspace dependencies are not cached, then run `blood --frozen check`, `blood test`, and `bandage --fail-on warn` after edits (both `blood` commands auto-sync disk), plus `./scripts/check-readme-surfaces.sh`.
 Run `blood lint` on edited files and resolve warnings and applicable advice; keep touched functions within `bandage` complexity limits (`bandage complexity`). Never silence real findings with `blood-lint.json` allow lists or unjustified `bandage-ignore-next-line` comments.
 
 ## Workspace Modularity & Language
 
-- Keep `pkg/stategraph` standalone and embeddable (`deps: [bsqlite]` only, with zero HTTP/console/DAG dependencies).
+- Reuse `stategraph`'s pure Sans-I/O core (`SCHEMA_SQL`, `Graph`, `step`, `plan_time_travel`, `build_lineage`, `build_revision_chain`) over `dag.blood`'s single SQLite database (`sql.Db`) — never instantiate `stategraph.SqliteStore`.
 - Keep all code, identifiers, filenames, comments, and documentation in **English**.
 
 ## Testing Standards (High-Value Only)
@@ -23,6 +23,6 @@ Run `blood lint` on edited files and resolve warnings and applicable advice; kee
 
 ## Where Docs Live
 
-- `README.md` = setup, usage, architecture overview, and `pkg/stategraph` embedding (only existing doc page)
+- `README.md` = setup, usage, architecture overview, and `pkg/dagblood` embedding (only existing doc page)
 
 Use the repo's exact filename and only pages that exist. Update the page that already owns the fact; create a new page only when no existing page can own it.

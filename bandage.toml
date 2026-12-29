@@ -1,6 +1,5 @@
 entry = [
     "dagblood_cli.main",
-    "stategraph.*",
     "dagblood.dag.WorkflowBuilder",
     "dagblood.dag.WorkflowBuilder.*",
     "dagblood.dag.canonical_def_hash",
