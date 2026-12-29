@@ -164,62 +164,24 @@ priv fn validate_inline_triggers(wf_name: str, triggers: Vec<TriggerDef>, root_o
     }
 }
 
-priv fn validate_state_graph_nodes(step_id: str, cfg: StateGraphStepConfig) -> Map<str, StateGraphNodeSpec> fails { ValidationError } {
-    if cfg.nodes.is_empty() {
-        fail ValidationError { message: "step '$step_id': state_graph requires non-empty nodes" }
-    }
-    let node_map: Map<str, StateGraphNodeSpec> = Map.new()
-    for n in cfg.nodes {
-        if n.id.trim().is_empty() {
-            fail ValidationError { message: "step '$step_id': state_graph node id must not be blank" }
-        }
-        if node_map.contains(n.id) {
-            fail ValidationError { message: "step '$step_id': duplicate state_graph node id '${n.id}'" }
-        }
-        if !n.task.is_empty() && !dagblood.subject.is_valid_task_name(n.task) {
-            fail ValidationError { message: "step '$step_id': state_graph node '${n.id}' has invalid task '${n.task}'" }
-        }
-        node_map.insert(n.id.clone(), n.dup())
-    }
-    if !node_map.contains(cfg.entry_node) {
-        fail ValidationError { message: "step '$step_id': state_graph entry_node '${cfg.entry_node}' not found in nodes" }
-    }
-    for n in cfg.nodes {
-        if !n.next_node.is_empty() && !node_map.contains(n.next_node) {
-            fail ValidationError { message: "step '$step_id': state_graph node '${n.id}' next_node '${n.next_node}' not found in nodes" }
-        }
-    }
-    move node_map
-}
-
 priv fn validate_state_graph_cfg(step_id: str, cfg: StateGraphStepConfig) fails { ValidationError } {
-    if cfg.graph_name.trim().is_empty() {
-        fail ValidationError { message: "step '$step_id': state_graph graph_name must not be empty" }
-    }
     if cfg.max_steps <= 0 || cfg.max_steps > 1_000 {
         fail ValidationError { message: "step '$step_id': state_graph max_steps must be in 1..=1000" }
     }
-    let node_map = validate_state_graph_nodes(step_id, cfg)?
-    let visited: Set<str> = Set.new()
-    let queue: Vec<str> = [cfg.entry_node.clone()]
-    let found_terminal = false
-    let head: u64 = 0
-    while head < queue.len() {
-        let cur = queue[head].clone()
-        head += 1u64
-        if visited.contains(cur) { continue }
-        let _ = visited.insert(cur.clone())
-        let .Some(spec) = node_map.lookup(cur) else { continue }
-        if spec.terminal || spec.next_node.is_empty() {
-            found_terminal = true
-            break
-        }
-        if !visited.contains(spec.next_node) {
-            queue.push(spec.next_node.clone())
+    if cfg.nodes.is_empty() {
+        fail ValidationError { message: "step '$step_id': state_graph requires non-empty nodes" }
+    }
+    for n in cfg.nodes {
+        if !n.task.is_empty() && !dagblood.subject.is_valid_task_name(n.task) {
+            fail ValidationError { message: "step '$step_id': state_graph node '${n.id}' has invalid task '${n.task}'" }
         }
     }
-    if !found_terminal {
-        fail ValidationError { message: "step '$step_id': state_graph has no terminal node reachable from '${cfg.entry_node}'" }
+    try {
+        let _ = cfg.to_compiled_graph()?
+    } catch {
+        stategraph.GraphError { message, .. } => {
+            fail ValidationError { message: "step '$step_id': state_graph $message" }
+        }
     }
 }
 

@@ -340,15 +340,19 @@ pub struct StateGraphNodeSpec {
     pub next_node: str = "",
     pub pause_before: bool = false,
     pub terminal: bool = false,
+    pub branches: Vec<(str, str)> = [],
 }
 
 pub fn StateGraphNodeSpec.dup(n: StateGraphNodeSpec) -> StateGraphNodeSpec {
+    let brs: Vec<(str, str)> = []
+    for pair in n.branches { brs.push((pair.0.clone(), pair.1.clone())) }
     StateGraphNodeSpec {
         id: n.id.clone(),
         task: n.task.clone(),
         next_node: n.next_node.clone(),
         pause_before: n.pause_before,
         terminal: n.terminal,
+        branches: move brs,
     }
 }
 
@@ -380,6 +384,31 @@ pub fn StateGraphStepConfig.find_node(c: StateGraphStepConfig, node_id: str) -> 
     .None
 }
 
+/// Compile this DAG step configuration into a validated `stategraph.CompiledGraph`.
+/// Enables validated dynamic jumps so worker `next_node` overrides continue to work.
+pub fn StateGraphStepConfig.to_compiled_graph(c: StateGraphStepConfig) -> stategraph.CompiledGraph fails { stategraph.GraphError } {
+    let g = stategraph.Graph.new(c.graph_name).dynamic_jumps(true)
+    for n in c.nodes {
+        let br_names: Vec<str> = []
+        for pair in n.branches { br_names.push(pair.0.clone()) }
+        g = g.node(n.id, "", br_names, n.pause_before)
+    }
+    g = g.edge(stategraph.START, c.entry_node)
+    for n in c.nodes {
+        if !n.branches.is_empty() {
+            for pair in n.branches {
+                let target = if pair.1.trim().is_empty() { stategraph.END } else { pair.1.clone() }
+                g = g.branch(n.id, pair.0, target)
+            }
+        } else if n.terminal || n.next_node.trim().is_empty() {
+            g = g.edge(n.id, stategraph.END)
+        } else {
+            g = g.edge(n.id, n.next_node)
+        }
+    }
+    g.compile()?
+}
+
 pub fn StateGraphStepConfig.to_json(c: StateGraphStepConfig) -> str {
     let out = std.text.Builder.new()
     out.push_str("{\"graph_name\":")
@@ -405,6 +434,16 @@ pub fn StateGraphStepConfig.to_json(c: StateGraphStepConfig) -> str {
         }
         if n.terminal {
             out.push_str(",\"terminal\":true")
+        }
+        if !n.branches.is_empty() {
+            out.push_str(",\"branches\":{")
+            for j in 0..n.branches.len() {
+                if j > 0 { out.push_byte(',') }
+                out.push_str(dagblood.json.quote(n.branches[j].0))
+                out.push_byte(':')
+                out.push_str(dagblood.json.quote(n.branches[j].1))
+            }
+            out.push_byte('}')
         }
         out.push_byte('}')
     }
@@ -1097,13 +1136,27 @@ pub fn parse_respond_config(config_json: str) -> RespondConfig fails { dagblood.
 
 priv fn parse_state_graph_node(item: dagblood.json.JsonVal) -> StateGraphNodeSpec fails { dagblood.json.JsonError } {
     let ctx = "state_graph.nodes[]"
-    reject_unknown_keys(item, ["id", "task", "next_node", "pause_before", "terminal"], ctx)?
+    reject_unknown_keys(item, ["id", "task", "next_node", "pause_before", "terminal", "branches"], ctx)?
+    let branches: Vec<(str, str)> = []
+    match item.get("branches") {
+        .Some(.Obj(entries)) => {
+            for pair in entries {
+                match pair.1 {
+                    .Str(target) => branches.push((pair.0.clone(), target.clone()))
+                    _ => fail dagblood.json.JsonError { message: "state_graph.nodes[].branches values must be strings" }
+                }
+            }
+        }
+        .None | .Some(.Null) => ()
+        _ => fail dagblood.json.JsonError { message: "state_graph.nodes[].branches must be an object" }
+    }
     StateGraphNodeSpec {
         id: opt_str(item, "id", "", ctx)?,
         task: opt_str(item, "task", "", ctx)?,
         next_node: opt_str(item, "next_node", "", ctx)?,
         pause_before: opt_bool(item, "pause_before", false, ctx)?,
         terminal: opt_bool(item, "terminal", false, ctx)?,
+        branches: move branches,
     }
 }
 

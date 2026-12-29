@@ -1,0 +1,592 @@
+namespace stategraph
+
+/// Sentinel node representing graph entry.
+pub const START: str = "__start__"
+
+/// Sentinel node representing graph termination.
+pub const END: str = "__end__"
+
+/// Branch marker recorded on checkpoints created by non-destructive revert operations.
+pub const REVERT_BRANCH: str = "revert"
+
+/// Upper bound on cross-run ancestry depth when walking fork/revert lineage.
+pub const MAX_LINEAGE_DEPTH: i64 = 64
+
+/// Upper bound on causal checkpoint chain length returned by `build_revision_chain`.
+pub const MAX_CHAIN_LENGTH: i64 = 1024
+
+/// Single DDL source of truth for the two StateGraph SQLite tables and lookup index.
+pub const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS sg_runs (
+    id TEXT PRIMARY KEY,
+    graph_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_revision INTEGER NOT NULL,
+    current_node TEXT NOT NULL,
+    parent_run_id TEXT NOT NULL,
+    parent_revision INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sg_checkpoints (
+    run_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    parent_run_id TEXT NOT NULL,
+    parent_revision INTEGER NOT NULL,
+    node_id TEXT NOT NULL,
+    next_node_id TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    status TEXT NOT NULL,
+    step_key TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    pause_token TEXT NOT NULL,
+    pause_reason TEXT NOT NULL,
+    pause_prompt_json TEXT NOT NULL,
+    resume_answer_json TEXT NOT NULL,
+    error_text TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (run_id, revision)
+);"
+
+/// Lifecycle status of a durable StateGraph run or checkpoint.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RunStatus {
+    Running,
+    Paused,
+    Completed,
+    Failed,
+}
+
+/// Convert a `RunStatus` to its canonical lowercase persistence token.
+pub fn RunStatus.as_str(s: RunStatus) -> str {
+    match s {
+        .Running => "running"
+        .Paused => "paused"
+        .Completed => "completed"
+        .Failed => "failed"
+    }
+}
+
+/// Parse a canonical persistence token into a `RunStatus`.
+pub fn RunStatus.parse(raw: str) -> Option<RunStatus> {
+    match raw {
+        "running" => .Some(.Running)
+        "paused" => .Some(.Paused)
+        "completed" => .Some(.Completed)
+        "failed" => .Some(.Failed)
+        _ => .None
+    }
+}
+
+/// Parse a persistence token into a `RunStatus`, returning `fallback` when unrecognized.
+pub fn RunStatus.parse_or(raw: str, fallback: RunStatus) -> RunStatus {
+    RunStatus.parse(raw) ?? fallback
+}
+
+/// Error kinds raised by StateGraph compilation, stepping, time-travel, and storage layers.
+@derive(Copy, Eq, Show)
+pub enum GraphErrorKind {
+    Topology,
+    UnknownNode,
+    UnknownBranch,
+    MaxStepsExceeded,
+    NotPaused,
+    AlreadyPaused,
+    InvalidBoundary,
+    PauseTokenMismatch,
+    RunNotFound,
+    RevisionNotFound,
+    AlreadyCompleted,
+    RunExists,
+    CodecError,
+    StorageError,
+}
+
+/// Typed error carrying a `GraphErrorKind` and descriptive message.
+@derive(Eq, Show)
+pub struct GraphError {
+    pub kind: GraphErrorKind,
+    pub message: str,
+}
+
+/// Persistent run head for typed or raw cyclic StateGraph execution.
+@derive(Eq, Show)
+pub struct RunRecord {
+    pub id: str,
+    pub graph_name: str,
+    pub status: RunStatus,
+    pub current_revision: i64,
+    pub current_node: str,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Duplicate a `RunRecord`.
+pub fn RunRecord.dup(r: RunRecord) -> RunRecord {
+    r.clone()
+}
+
+/// Immutable checkpoint revision row supporting HITL pause, crash recovery, time-travel, and fork.
+@derive(Eq, Show)
+pub struct CheckpointRecord {
+    pub run_id: str,
+    pub revision: i64,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub node_id: str,
+    pub next_node_id: str,
+    pub branch: str,
+    pub status: RunStatus,
+    pub step_key: str,
+    pub state_json: str,
+    pub pause_token: str,
+    pub pause_reason: str,
+    pub pause_prompt_json: str,
+    pub resume_answer_json: str,
+    pub error_text: str,
+    pub created_at_ms: i64,
+}
+
+/// Duplicate a `CheckpointRecord`.
+pub fn CheckpointRecord.dup(c: CheckpointRecord) -> CheckpointRecord {
+    c.clone()
+}
+
+/// Deterministic idempotency key for a specific `(run_id, revision, node_id)`.
+pub fn step_key(run_id: str, revision: i64, node_id: str) -> str {
+    "${run_id}:rev${revision}:${node_id}"
+}
+
+/// Deterministic idempotency key for a revert checkpoint revision.
+pub fn revert_step_key(run_id: str, revision: i64, reverted_from_revision: i64) -> str {
+    "${run_id}:rev${revision}:revert_from:${reverted_from_revision}"
+}
+
+/// Specification of a single node inside a cyclic `Graph`.
+@derive(Eq, Show)
+pub struct NodeSpec {
+    pub id: str,
+    pub label: str = "",
+    pub branches: Vec<str> = [],
+    pub pause_before: bool = false,
+}
+
+/// Duplicate a `NodeSpec`.
+pub fn NodeSpec.dup(n: NodeSpec) -> NodeSpec {
+    let copied: Vec<str> = []
+    for b in n.branches { copied.push(b.clone()) }
+    NodeSpec {
+        id: n.id.clone(),
+        label: n.label.clone(),
+        branches: move copied,
+        pause_before: n.pause_before,
+    }
+}
+
+/// Directed edge connecting `source` (optionally via `branch`) to `target`.
+@derive(Eq, Show)
+pub struct EdgeSpec {
+    pub source: str,
+    pub branch: str = "",
+    pub target: str,
+}
+
+/// Duplicate an `EdgeSpec`.
+pub fn EdgeSpec.dup(e: EdgeSpec) -> EdgeSpec {
+    EdgeSpec {
+        source: e.source.clone(),
+        branch: e.branch.clone(),
+        target: e.target.clone(),
+    }
+}
+
+/// Fluent builder for cyclic state graphs with declared branches and optional dynamic jumps.
+pub struct Graph {
+    pub name: str,
+    pub nodes: Vec<NodeSpec>,
+    pub edges: Vec<EdgeSpec>,
+    pub allow_dynamic_jumps: bool = false,
+}
+
+/// Validated, immutable compiled state graph used by both Sans-I/O callers and the standalone runner.
+pub struct CompiledGraph {
+    pub name: str,
+    pub allow_dynamic_jumps: bool,
+    priv nodes: Vec<NodeSpec>,
+    priv edges: Vec<EdgeSpec>,
+}
+
+/// Create a new `Graph` builder with the given name.
+pub fn Graph.new(name: str) -> Graph {
+    Graph { name: name.clone(), nodes: [], edges: [], allow_dynamic_jumps: false }
+}
+
+/// Enable or disable validated dynamic node jumps (targets checked against declared nodes at runtime).
+pub fn Graph.dynamic_jumps(move g: Graph, allow: bool = true) -> Graph {
+    g.allow_dynamic_jumps = allow
+    move g
+}
+
+/// Add a node with optional human label, declared conditional branches, and `pause_before` gate.
+pub fn Graph.node(
+    move g: Graph,
+    id: str,
+    label: str = "",
+    branches: Vec<str> = [],
+    pause_before: bool = false,
+) -> Graph {
+    let copied: Vec<str> = []
+    for b in branches { copied.push(b.clone()) }
+    g.nodes.push(NodeSpec {
+        id: id.clone(),
+        label: label.clone(),
+        branches: move copied,
+        pause_before,
+    })
+    move g
+}
+
+/// Add an unconditional directed edge from `source` to `target`.
+pub fn Graph.edge(move g: Graph, source: str, target: str) -> Graph {
+    g.edges.push(EdgeSpec { source: source.clone(), branch: "", target: target.clone() })
+    move g
+}
+
+/// Add a conditional branch edge from `source` on `branch` to `target`.
+pub fn Graph.branch(move g: Graph, source: str, branch: str, target: str) -> Graph {
+    g.edges.push(EdgeSpec { source: source.clone(), branch: branch.clone(), target: target.clone() })
+    move g
+}
+
+priv fn str_contains(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn find_edge_target(edges: Vec<EdgeSpec>, source: str, branch: str) -> Option<str> {
+    for e in edges {
+        if e.source == source && e.branch == branch {
+            return .Some(e.target.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_node(nodes: Vec<NodeSpec>, id: str) -> Option<NodeSpec> {
+    for n in nodes {
+        if n.id == id {
+            return .Some(n.dup())
+        }
+    }
+    .None
+}
+
+priv fn reachable_nodes(edges: Vec<EdgeSpec>, reverse: bool) -> Vec<str> {
+    let seen: Vec<str> = [if reverse { END.clone() } else { START.clone() }]
+    let i: u64 = 0
+    while i < seen.len() {
+        let cur = seen[i].clone()
+        for e in edges {
+            let a = if reverse { e.target.clone() } else { e.source.clone() }
+            let b = if reverse { e.source.clone() } else { e.target.clone() }
+            if a == cur && !str_contains(seen, b) {
+                seen.push(b)
+            }
+        }
+        i += 1u64
+    }
+    seen
+}
+
+priv fn validate_node_branches(n: NodeSpec, edges: Vec<EdgeSpec>) fails { GraphError } {
+    let seen_b: Vec<str> = []
+    for b in n.branches {
+        if b.trim().is_empty() || str_contains(seen_b, b) {
+            fail GraphError { kind: .Topology, message: "invalid or duplicate branch '$b' on node '${n.id}'" }
+        }
+        seen_b.push(b.clone())
+        if find_edge_target(edges, n.id, b) is .None {
+            fail GraphError { kind: .Topology, message: "missing edge for branch '$b' on node '${n.id}'" }
+        }
+    }
+    if seen_b.is_empty() && find_edge_target(edges, n.id, "") is .None {
+        fail GraphError { kind: .Topology, message: "missing outgoing edge from node '${n.id}'" }
+    }
+}
+
+priv fn validate_nodes(nodes: Vec<NodeSpec>, edges: Vec<EdgeSpec>) -> Vec<str> fails { GraphError } {
+    if nodes.is_empty() {
+        fail GraphError { kind: .Topology, message: "graph requires at least one node" }
+    }
+    let all_ids: Vec<str> = [START.clone(), END.clone()]
+    for n in nodes {
+        if n.id.trim().is_empty() || str_contains(all_ids, n.id) {
+            fail GraphError { kind: .Topology, message: "invalid or duplicate node id '${n.id}'" }
+        }
+        all_ids.push(n.id.clone())
+        validate_node_branches(n, edges)?
+    }
+    all_ids
+}
+
+priv fn validate_edge_branch(nodes: Vec<NodeSpec>, e: EdgeSpec) fails { GraphError } {
+    if e.source == START && !e.branch.is_empty() {
+        fail GraphError { kind: .Topology, message: "START must have a single unconditional edge" }
+    }
+    if find_node(nodes, e.source) is .Some(ns) {
+        let ok = if ns.branches.is_empty() {
+            e.branch.is_empty()
+        } else {
+            str_contains(ns.branches, e.branch)
+        }
+        if !ok {
+            fail GraphError { kind: .Topology, message: "unexpected branch '${e.branch}' on node '${e.source}'" }
+        }
+    }
+}
+
+priv fn validate_edges(nodes: Vec<NodeSpec>, edges: Vec<EdgeSpec>, all_ids: Vec<str>) fails { GraphError } {
+    if find_edge_target(edges, START, "") is .None {
+        fail GraphError { kind: .Topology, message: "missing outgoing edge from START" }
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !str_contains(all_ids, e.source) || !str_contains(all_ids, e.target) {
+            fail GraphError { kind: .Topology, message: "edge references unknown node '${e.source}' -> '${e.target}'" }
+        }
+        if e.source == END || e.target == START {
+            fail GraphError { kind: .Topology, message: "illegal edge '${e.source}' -> '${e.target}'" }
+        }
+        validate_edge_branch(nodes, e)?
+        for j in 0..i {
+            let prev = edges[j]
+            if prev.source == e.source && prev.branch == e.branch {
+                fail GraphError { kind: .Topology, message: "ambiguous duplicate edge from '${e.source}' on branch '${e.branch}'" }
+            }
+        }
+    }
+}
+
+priv fn validate_reachability(edges: Vec<EdgeSpec>, all_ids: Vec<str>, allow_dynamic_jumps: bool) fails { GraphError } {
+    let fwd = reachable_nodes(edges, false)
+    if allow_dynamic_jumps {
+        if !str_contains(fwd, END) {
+            fail GraphError { kind: .Topology, message: "graph has no terminal path from START to END" }
+        }
+        return
+    }
+    let bwd = reachable_nodes(edges, true)
+    for id in all_ids {
+        if !str_contains(fwd, id) {
+            fail GraphError { kind: .Topology, message: "unreachable node '$id' from START" }
+        }
+        if !str_contains(bwd, id) {
+            fail GraphError { kind: .Topology, message: "dead-end node or cycle '$id' cannot reach END" }
+        }
+    }
+}
+
+/// Validate topology and compile the graph.
+/// Cycles are allowed; strict mode rejects unreachable or dead-end nodes, while dynamic-jump mode
+/// requires at least one terminal path from `START` to `END`.
+pub fn Graph.compile(g: Graph) -> CompiledGraph fails { GraphError } {
+    if g.name.trim().is_empty() {
+        fail GraphError { kind: .Topology, message: "graph name must not be empty" }
+    }
+    let all_ids = validate_nodes(g.nodes, g.edges)?
+    validate_edges(g.nodes, g.edges, all_ids)?
+    validate_reachability(g.edges, all_ids, g.allow_dynamic_jumps)?
+    let out_nodes: Vec<NodeSpec> = []
+    for n in g.nodes { out_nodes.push(n.dup()) }
+    let out_edges: Vec<EdgeSpec> = []
+    for e in g.edges { out_edges.push(e.dup()) }
+    CompiledGraph {
+        name: g.name.clone(),
+        allow_dynamic_jumps: g.allow_dynamic_jumps,
+        nodes: move out_nodes,
+        edges: move out_edges,
+    }
+}
+
+/// Return the entry node ID targeted by `START`.
+pub fn CompiledGraph.entry_node(g: CompiledGraph) -> str {
+    find_edge_target(g.edges, START, "") ?? ""
+}
+
+/// Return true if `id` is a declared non-sentinel node in `g`.
+pub fn CompiledGraph.has_node(g: CompiledGraph, id: str) -> bool {
+    find_node(g.nodes, id) is .Some(_)
+}
+
+/// Look up a copy of `NodeSpec` by node ID.
+pub fn CompiledGraph.node(g: CompiledGraph, id: str) -> Option<NodeSpec> {
+    find_node(g.nodes, id)
+}
+
+/// Return the unconditional outgoing target for `node_id`, or `""` if the node uses branches.
+pub fn CompiledGraph.default_next(g: CompiledGraph, node_id: str) -> str {
+    find_edge_target(g.edges, node_id, "") ?? ""
+}
+
+/// Resolve the next node from `node_id` using an optional validated dynamic target or branch edge.
+pub fn CompiledGraph.resolve_next(
+    g: CompiledGraph,
+    node_id: str,
+    branch: str = "",
+    dynamic_target: str = "",
+) -> str fails { GraphError } {
+    let dt = dynamic_target.trim()
+    if !dt.is_empty() {
+        if !g.allow_dynamic_jumps {
+            fail GraphError { kind: .UnknownBranch, message: "dynamic jump to '$dt' is disabled on graph '${g.name}'" }
+        }
+        if dt == END {
+            return END.clone()
+        }
+        if !g.has_node(dt) {
+            fail GraphError { kind: .UnknownNode, message: "dynamic jump references unknown node '$dt' in graph '${g.name}'" }
+        }
+        return dt.clone()
+    }
+    match find_edge_target(g.edges, node_id, branch) {
+        .Some(target) => target
+        .None => fail GraphError { kind: .UnknownBranch, message: "no edge from '$node_id' for branch '$branch'" }
+    }
+}
+
+/// Pure execution cursor passed to `step()`.
+@derive(Eq, Show)
+pub struct StepCursor {
+    pub node_id: str,
+    pub steps_taken: u64,
+    pub state_json: str,
+    pub skip_pause_once: bool = false,
+}
+
+/// Pure event fed into `step()` to compute the next state-machine decision.
+@derive(Eq, Show)
+pub enum StepEvent {
+    Enter,
+    Completed { state_json: str, branch: str = "", next_node_override: str = "" },
+    Paused { state_json: str, reason: str, prompt_json: str = "{}" },
+    Done { state_json: str },
+}
+
+/// Pure decision returned by `step()`, leaving persistence and dispatch to the host runtime.
+@derive(Eq, Show)
+pub enum StepDecision {
+    RunNode { node_id: str, steps_taken: u64, state_json: str },
+    Pause {
+        node_id: str,
+        next_node_id: str,
+        steps_taken: u64,
+        reason: str,
+        prompt_json: str,
+        state_json: str,
+    },
+    Advance {
+        from_node: str,
+        next_node: str,
+        branch: str,
+        steps_taken: u64,
+        state_json: str,
+    },
+    Complete { from_node: str, steps_taken: u64, state_json: str },
+}
+
+priv fn step_enter(g: CompiledGraph, cursor: StepCursor, max_steps: u64) -> StepDecision fails { GraphError } {
+    if cursor.node_id == END || cursor.node_id.is_empty() {
+        return .Complete {
+            from_node: cursor.node_id.clone(),
+            steps_taken: cursor.steps_taken,
+            state_json: cursor.state_json.clone(),
+        }
+    }
+    let .Some(spec) = g.node(cursor.node_id) else {
+        fail GraphError { kind: .UnknownNode, message: "unknown node '${cursor.node_id}' in graph '${g.name}'" }
+    }
+    if cursor.steps_taken >= max_steps {
+        fail GraphError { kind: .MaxStepsExceeded, message: "graph '${g.name}' exceeded max_steps ($max_steps) at node '${cursor.node_id}'" }
+    }
+    if spec.pause_before && !cursor.skip_pause_once {
+        return .Pause {
+            node_id: spec.id.clone(),
+            next_node_id: g.default_next(spec.id),
+            steps_taken: cursor.steps_taken,
+            reason: "pause_before",
+            prompt_json: "{}",
+            state_json: cursor.state_json.clone(),
+        }
+    }
+    .RunNode {
+        node_id: spec.id,
+        steps_taken: cursor.steps_taken,
+        state_json: cursor.state_json.clone(),
+    }
+}
+
+priv fn step_completed(
+    g: CompiledGraph,
+    cursor: StepCursor,
+    state_json: str,
+    branch: str,
+    next_node_override: str,
+) -> StepDecision fails { GraphError } {
+    if !g.has_node(cursor.node_id) {
+        fail GraphError { kind: .UnknownNode, message: "unknown node '${cursor.node_id}' in graph '${g.name}'" }
+    }
+    let next_node = g.resolve_next(cursor.node_id, branch, next_node_override)?
+    let next_steps = cursor.steps_taken + 1u64
+    if next_node == END || next_node.is_empty() {
+        return .Complete {
+            from_node: cursor.node_id.clone(),
+            steps_taken: next_steps,
+            state_json: state_json.clone(),
+        }
+    }
+    .Advance {
+        from_node: cursor.node_id.clone(),
+        next_node,
+        branch: branch.clone(),
+        steps_taken: next_steps,
+        state_json: state_json.clone(),
+    }
+}
+
+/// Pure Sans-I/O single-step state-machine transition.
+/// Both the standalone synchronous runner and external async queue engines (such as `dag.blood`)
+/// drive execution through this function without reimplementing graph semantics.
+pub fn step(
+    g: CompiledGraph,
+    cursor: StepCursor,
+    event: StepEvent,
+    max_steps: u64,
+) -> StepDecision fails { GraphError } {
+    match event {
+        .Enter => step_enter(g, cursor, max_steps)?
+        .Completed { state_json, branch, next_node_override } => {
+            step_completed(g, cursor, state_json, branch, next_node_override)?
+        }
+        .Paused { state_json, reason, prompt_json } => {
+            .Pause {
+                node_id: cursor.node_id.clone(),
+                next_node_id: cursor.node_id.clone(),
+                steps_taken: cursor.steps_taken,
+                reason: reason.clone(),
+                prompt_json: prompt_json.clone(),
+                state_json: state_json.clone(),
+            }
+        }
+        .Done { state_json } => {
+            .Complete {
+                from_node: cursor.node_id.clone(),
+                steps_taken: cursor.steps_taken + 1u64,
+                state_json: state_json.clone(),
+            }
+        }
+    }
+}

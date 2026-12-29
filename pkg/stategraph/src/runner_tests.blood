@@ -1,0 +1,138 @@
+namespace stategraph.tests
+
+@derive(std.Json, Eq, Show)
+priv struct TurnState {
+    count: i64,
+    approved: bool,
+    note: str,
+}
+
+priv fn build_review_graph() -> stategraph.CompiledGraph fails { stategraph.GraphError } {
+    stategraph.Graph.new("review_turn")
+        .node("draft", "Draft")
+        .node("gate", "Gate", ["refine", "ship"])
+        .node("publish", "Publish", [], true)
+        .edge(stategraph.START, "draft")
+        .edge("draft", "gate")
+        .branch("gate", "refine", "draft")
+        .branch("gate", "ship", "publish")
+        .edge("publish", stategraph.END)
+        .compile()?
+}
+
+priv fn review_handler(ctx: stategraph.StepCtx, s: TurnState) -> stategraph.StepOutcome<TurnState> {
+    if ctx.node_id == "draft" {
+        let next = TurnState { count: s.count + 1, approved: s.approved, note: "drafted" }
+        return .Next { state: next }
+    }
+    if ctx.node_id == "gate" {
+        if s.count < 2 {
+            return .Next { state: s.clone(), branch: "refine" }
+        }
+        if !s.approved && ctx.resume_answer is .None {
+            return .Pause { state: s.clone(), reason: "human_review", prompt_json: "{\"ask\":\"approve?\"}" }
+        }
+        let ok = TurnState { count: s.count, approved: true, note: "approved" }
+        return .Next { state: ok, branch: "ship" }
+    }
+    if ctx.node_id == "publish" {
+        return .Next { state: TurnState { count: s.count, approved: s.approved, note: "published" } }
+    }
+    .Done { state: s.clone() }
+}
+
+test "sqlite runner executes cycles, handler pause, pause_before, single-use CAS resume, revert, fork, and lineage" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("stategraph-runner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "sg.db")?
+        let g = build_review_graph()?
+        let init = TurnState { count: 0, approved: false, note: "" }
+
+        provide { stategraph.SqliteStore(db_path) } {
+        // 1. Start with explicit now_ms loops draft->gate->draft->gate then pauses via handler.
+        let r1 = stategraph.start<TurnState>(g, "run-1", init, review_handler, stategraph.RunOptions { max_steps: 20, now_ms: .Some(1_000) })?
+        let tok1 = match r1 {
+            .Paused { node_id, pause_token, .. } => {
+                assert node_id == "gate"
+                assert pause_token.len() == 64
+                pause_token
+            }
+            .Completed { .. } => fail stategraph.GraphError { kind: .Topology, message: "expected handler pause" }
+        }
+
+        // 2. Wrong token fails with PauseTokenMismatch; valid token advances to publish pause_before.
+        let bad_tok: Option<stategraph.GraphErrorKind> = try {
+            let _ = stategraph.resume<TurnState>(g, "run-1", "deadbeef", "{\"ok\":true}", review_handler, stategraph.RunOptions { now_ms: .Some(1_050) })?
+            .None
+        } catch {
+            stategraph.GraphError { kind, .. } => .Some(kind)
+        }
+        assert bad_tok is .Some(.PauseTokenMismatch)
+
+        // continue_run on paused run fails with AlreadyPaused (fixed error kind).
+        let cont_paused: Option<stategraph.GraphErrorKind> = try {
+            let _ = stategraph.continue_run<TurnState>(g, "run-1", review_handler)?
+            .None
+        } catch {
+            stategraph.GraphError { kind, .. } => .Some(kind)
+        }
+        assert cont_paused is .Some(.AlreadyPaused)
+
+        let r2 = stategraph.resume<TurnState>(g, "run-1", tok1.clone(), "{\"ok\":true}", review_handler, stategraph.RunOptions { now_ms: .Some(1_100) })?
+        let tok2 = match r2 {
+            .Paused { node_id, pause_token, reason, .. } => {
+                assert node_id == "publish" && reason == "pause_before"
+                assert pause_token != tok1
+                pause_token
+            }
+            .Completed { .. } => fail stategraph.GraphError { kind: .Topology, message: "expected pause_before pause" }
+        }
+
+        // Replay of tok1 fails.
+        let replay: Option<stategraph.GraphErrorKind> = try {
+            let _ = stategraph.resume<TurnState>(g, "run-1", tok1, "{}", review_handler)?
+            .None
+        } catch {
+            stategraph.GraphError { kind, .. } => .Some(kind)
+        }
+        assert replay is .Some(.PauseTokenMismatch)
+
+        // 3. Resume with default Clock (now_ms: .None) skips pause_before once and completes.
+        let r3 = stategraph.resume<TurnState>(g, "run-1", tok2, "{\"go\":true}", review_handler)?
+        assert r3 is .Completed { state, .. } && state.approved && state.note == "published"
+
+        // 4. History & snapshot inspection.
+        let hist = stategraph.history<TurnState>("run-1")?
+        assert hist.len() >= 7
+        let snap0 = stategraph.snapshot_at<TurnState>("run-1", 0)?
+        assert snap0.state.count == 0
+
+        // 5. Non-destructive fork from rev 1 creates run-2 without touching run-1.
+        let fk = stategraph.fork<TurnState>("run-1", 1, "run-2", stategraph.TypedTimeTravelOptions {
+            policy: stategraph.BoundaryPolicy.migration(),
+            override_state: .Some(TurnState { count: 2, approved: true, note: "forked" }),
+            now_ms: .Some(2_000),
+        })?
+        assert fk.forked && fk.active_run_id == "run-2" && fk.checkpoint.state.approved
+        let lin = stategraph.inspect_lineage("run-2")?
+        assert lin.root_run_id == "run-1" && lin.fork_depth == 1
+        let encoded = std.json.encode<stategraph.RunLineage>(lin)
+        let decoded = std.json.decode<stategraph.RunLineage>(encoded)?
+        assert decoded.run_id == "run-2" && decoded.status is .Running
+
+        let chain = stategraph.trace_revision_chain("run-2", 0)?
+        assert chain.len() == 3
+
+        // 6. Revert in place appends new head revision while keeping all history intact.
+        let before = stategraph.history<TurnState>("run-1")?.len()
+        let rv = stategraph.revert<TurnState>("run-1", 0, stategraph.TypedTimeTravelOptions {
+            policy: stategraph.BoundaryPolicy.strict(),
+            now_ms: .Some(3_000),
+        })?
+        assert !rv.forked && rv.target_revision == 0
+        assert stategraph.history<TurnState>("run-1")?.len() == before + 1
+        assert stategraph.is_valid_boundary("run-1", 0, stategraph.BoundaryPolicy.strict())?
+        }
+    }
+}

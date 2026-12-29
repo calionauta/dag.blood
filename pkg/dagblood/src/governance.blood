@@ -95,40 +95,6 @@ priv struct GovQuotaRow {
     quota_bytes: i64,
 }
 
-@derive(sql.Row)
-priv struct GovSgRunRow {
-    id: str,
-    graph_name: str,
-    status: str,
-    current_revision: i64,
-    current_node: str,
-    parent_run_id: str,
-    parent_revision: i64,
-    created_at_ms: i64,
-    updated_at_ms: i64,
-}
-
-@derive(sql.Row)
-priv struct GovSgCkRow {
-    // bandage-ignore-next-line code-duplication -- SQL row schema mirrors stategraph.CheckpointRecord without touching sg_bridge
-    run_id: str,
-    revision: i64,
-    parent_run_id: str,
-    parent_revision: i64,
-    node_id: str,
-    next_node_id: str,
-    branch: str,
-    status: str,
-    step_key: str,
-    state_json: str,
-    pause_token: str,
-    pause_reason: str,
-    pause_prompt_json: str,
-    resume_answer_json: str,
-    error_text: str,
-    created_at_ms: i64,
-}
-
 priv fn load_run_row(run_id: str) -> Option<dagblood.store.RunRow> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, workflow_name, workflow_version, def_hash, status, input_json, output_json, error_text, labels_json, parent_run_id, parent_step_id, trigger_id, trigger_depth, priority, idempotency_key, run_at_ms, timeout_ms, deadline_ms, created_at_ms, started_at_ms, completed_at_ms FROM runs WHERE id = $run_id".query_opt<dagblood.store.RunRow>()?
 }
@@ -549,13 +515,13 @@ pub fn revert_run(
         }
     }
     let applied_def = apply_reverted_snapshot(run_id, sg_res.checkpoint.state_json, run.def_hash, now_ms)?
-    let details = "{\"previous_head_revision\":${sg_res.previous_head_revision},\"reverted_from_revision\":${sg_res.reverted_from_revision},\"new_revision\":${sg_res.active_revision},\"def_hash\":${dagblood.json.quote(applied_def)}}"
+    let details = "{\"previous_head_revision\":${sg_res.previous_head_revision},\"reverted_from_revision\":${sg_res.target_revision},\"new_revision\":${sg_res.active_revision},\"def_hash\":${dagblood.json.quote(applied_def)}}"
     dagblood.store.append_event(run_id, "", "run.reverted", 0, 0, details, now_ms)?
     dagblood.store.record_audit(actor, "governance.revert", "run", run_id, details, now_ms)?
     .Ok(RevertRunResult {
         run_id: run_id.clone(),
         previous_head_revision: sg_res.previous_head_revision,
-        reverted_from_revision: sg_res.reverted_from_revision,
+        reverted_from_revision: sg_res.target_revision,
         new_revision: sg_res.active_revision,
         def_hash: applied_def,
     })
@@ -581,161 +547,6 @@ pub fn revert_run_with_workspace(
         }
     }
     .Ok(res)
-}
-
-priv struct ForkSgState {
-    runs: Vec<stategraph.RunRecord>,
-    checkpoints: Vec<stategraph.CheckpointRecord>,
-    inserted_runs: Vec<stategraph.RunRecord>,
-    inserted_checkpoints: Vec<stategraph.CheckpointRecord>,
-}
-
-priv fn fork_build_run(r: GovSgRunRow) -> stategraph.RunRecord {
-    dagblood.sg_bridge.build_run_record(r.id, r.graph_name, r.status, r.current_revision, r.current_node, r.parent_run_id, r.parent_revision, r.created_at_ms, r.updated_at_ms)
-}
-
-priv fn fork_build_ck(c: GovSgCkRow) -> stategraph.CheckpointRecord {
-    dagblood.sg_bridge.build_checkpoint_record(c.run_id, c.revision, c.parent_run_id, c.parent_revision, c.node_id, c.next_node_id, c.branch, c.status, c.step_key, c.state_json, c.pause_token, c.pause_reason, c.pause_prompt_json, c.resume_answer_json, c.error_text, c.created_at_ms)
-}
-
-priv fn fork_dup_run(r: stategraph.RunRecord) -> stategraph.RunRecord {
-    dagblood.sg_bridge.build_run_record(r.id, r.graph_name, r.status, r.current_revision, r.current_node, r.parent_run_id, r.parent_revision, r.created_at_ms, r.updated_at_ms)
-}
-
-priv fn fork_dup_ck(c: stategraph.CheckpointRecord) -> stategraph.CheckpointRecord {
-    dagblood.sg_bridge.build_checkpoint_record(c.run_id, c.revision, c.parent_run_id, c.parent_revision, c.node_id, c.next_node_id, c.branch, c.status, c.step_key, c.state_json, c.pause_token, c.pause_reason, c.pause_prompt_json, c.resume_answer_json, c.error_text, c.created_at_ms)
-}
-
-priv layer ForkSgStore(
-    handle: std.sync.Shared<std.sync.Mutex<ForkSgState>>,
-): stategraph.Store {
-    fn insert_run(rec: stategraph.RunRecord) fails { stategraph.GraphError } {
-        std.sync.Shared.with_mutex(handle, { mut st =>
-            st.runs.push(fork_dup_run(rec))
-            st.inserted_runs.push(fork_dup_run(rec))
-        })
-    }
-
-    fn load_run(run_id: str) -> Option<stategraph.RunRecord> fails { stategraph.GraphError } {
-        std.sync.Shared.with_mutex(handle, { st =>
-            for r in st.runs {
-                if r.id == run_id { return .Some(fork_dup_run(r)) }
-            }
-            .None
-        })
-    }
-
-    fn update_run_head(_run_id: str, _status: str, _rev: i64, _node: str, _now_ms: i64) fails { stategraph.GraphError } {
-        ()
-    }
-
-    fn append_checkpoint(rec: stategraph.CheckpointRecord) fails { stategraph.GraphError } {
-        std.sync.Shared.with_mutex(handle, { mut st =>
-            st.checkpoints.push(fork_dup_ck(rec))
-            st.inserted_checkpoints.push(fork_dup_ck(rec))
-        })
-    }
-
-    fn load_checkpoint(run_id: str, revision: i64) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } {
-        std.sync.Shared.with_mutex(handle, { st =>
-            for ck in st.checkpoints {
-                if ck.run_id == run_id && ck.revision == revision { return .Some(fork_dup_ck(ck)) }
-            }
-            .None
-        })
-    }
-
-    fn load_latest_checkpoint(run_id: str) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } {
-        std.sync.Shared.with_mutex(handle, { st =>
-            let best: Option<stategraph.CheckpointRecord> = .None
-            for ck in st.checkpoints {
-                if ck.run_id == run_id {
-                    let take = match best {
-                        .None => true
-                        .Some(prev) => ck.revision > prev.revision
-                    }
-                    if take { best = .Some(fork_dup_ck(ck)) }
-                }
-            }
-            best
-        })
-    }
-
-    fn list_checkpoints(run_id: str) -> Vec<stategraph.CheckpointRecord> fails { stategraph.GraphError } {
-        std.sync.Shared.with_mutex(handle, { st =>
-            let out: Vec<stategraph.CheckpointRecord> = []
-            for ck in st.checkpoints {
-                if ck.run_id == run_id { out.push(fork_dup_ck(ck)) }
-            }
-            move out
-        })
-    }
-
-    fn claim_pause_resume(
-        _run_id: str, _pause_token: str, _expected_rev: i64, _next_rev: i64,
-        _node: str, _state_json: str, _answer_json: str, _step_key: str, _now_ms: i64,
-    ) -> bool fails { stategraph.GraphError } {
-        false
-    }
-}
-
-priv fn fork_via_stategraph(
-    source_run_id: str,
-    target_revision: i64,
-    new_run_id: str,
-    now_ms: i64,
-) -> Result<stategraph.RevertResult, stategraph.GraphError> needs { sql.Db } fails { sql.Error } {
-    let runs: Vec<stategraph.RunRecord> = []
-    let checkpoints: Vec<stategraph.CheckpointRecord> = []
-    let r_opt = sql"SELECT id, graph_name, status, current_revision, current_node, parent_run_id, parent_revision, created_at_ms, updated_at_ms FROM sg_runs WHERE id = $source_run_id".query_opt<GovSgRunRow>()?
-    if r_opt is .Some(rr) {
-        runs.push(fork_build_run(rr))
-        let cks = sql"SELECT run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms FROM sg_checkpoints WHERE run_id = $source_run_id ORDER BY revision ASC".query_as<GovSgCkRow>()?
-        for c in cks {
-            checkpoints.push(fork_build_ck(c))
-        }
-    }
-    let handle = std.sync.Shared.new_mutex<ForkSgState>(ForkSgState {
-        runs: move runs,
-        checkpoints: move checkpoints,
-        inserted_runs: [],
-        inserted_checkpoints: [],
-    })
-    defer {
-        std.sync.Shared.release_mutex_with(move handle, { move st => let _ = st })
-    }
-    let res: Result<stategraph.RevertResult, stategraph.GraphError> = provide { ForkSgStore(handle) } {
-        try {
-            let rv = stategraph.revert_run_raw(
-                source_run_id,
-                target_revision,
-                .Some(new_run_id.clone()),
-                .None,
-                "",
-                stategraph.BoundaryPolicy.allow_paused(),
-                now_ms,
-            )?
-            Result.Ok(rv)
-        } catch {
-            e => Result.Err(e)
-        }
-    }
-    if res is .Ok(_) {
-        let (ins_runs, ins_cks) = std.sync.Shared.with_mutex(handle, { st =>
-            let ir: Vec<stategraph.RunRecord> = []
-            for r in st.inserted_runs { ir.push(fork_dup_run(r)) }
-            let ic: Vec<stategraph.CheckpointRecord> = []
-            for c in st.inserted_checkpoints { ic.push(fork_dup_ck(c)) }
-            (move ir, move ic)
-        })
-        for rec in ins_runs {
-            let _ = sql"INSERT INTO sg_runs (id, graph_name, status, current_revision, current_node, parent_run_id, parent_revision, created_at_ms, updated_at_ms) VALUES (${rec.id}, ${rec.graph_name}, ${rec.status}, ${rec.current_revision}, ${rec.current_node}, ${rec.parent_run_id}, ${rec.parent_revision}, ${rec.created_at_ms}, ${rec.updated_at_ms})".exec()?
-        }
-        for rec in ins_cks {
-            let _ = sql"INSERT INTO sg_checkpoints (run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms) VALUES (${rec.run_id}, ${rec.revision}, ${rec.parent_run_id}, ${rec.parent_revision}, ${rec.node_id}, ${rec.next_node_id}, ${rec.branch}, ${rec.status}, ${rec.step_key}, ${rec.state_json}, ${rec.pause_token}, ${rec.pause_reason}, ${rec.pause_prompt_json}, ${rec.resume_answer_json}, ${rec.error_text}, ${rec.created_at_ms})".exec()?
-        }
-    }
-    res
 }
 
 priv fn step_retry_and_group(
@@ -869,7 +680,7 @@ pub fn fork_run(
     }
 
     let new_run_id = dagblood.store.gen_id("run")
-    let sg_res = match fork_via_stategraph(run_id, target_revision, new_run_id, now_ms)? {
+    let sg_res = match dagblood.sg_bridge.fork_via_stategraph(run_id, target_revision, new_run_id, now_ms)? {
         .Ok(r) => r
         .Err(e) => {
             return match e.kind {
