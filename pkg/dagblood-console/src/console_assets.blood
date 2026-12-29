@@ -333,7 +333,7 @@ pub fn asset_manifest() -> web.assets.AssetManifest {
     let m = web.assets.AssetManifest.new()
     let _ = m.register_str("/console/assets/console.css", assets_css())
     let _ = m.register_str("/console/assets/console.js", assets_js())
-    let _ = m.register_str("/console/assets/datastar.js", datastar.datastar_js())
+    let _ = m.register_str("/console/assets/datastar.js", datastar.DATASTAR_JS)
     move m
 }
 

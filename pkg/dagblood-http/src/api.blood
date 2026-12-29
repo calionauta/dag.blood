@@ -291,7 +291,7 @@ priv fn serve_console_asset(req: http.Request, file: str, cfg: dagblood.console.
     let (ct, body, default_cc) = match res.logical_path {
         "/console/assets/console.css" => ("text/css; charset=utf-8", dagblood.console.assets_css(), "no-cache")
         "/console/assets/console.js" => ("application/javascript; charset=utf-8", dagblood.console.assets_js(), "no-cache")
-        "/console/assets/datastar.js" => ("application/javascript; charset=utf-8", datastar.datastar_js(), "public, max-age=3600")
+        "/console/assets/datastar.js" => ("application/javascript; charset=utf-8", datastar.DATASTAR_JS, "public, max-age=3600")
         _ => return http.Response.text(404, "not found")
     }
     let cc = if res.is_immutable { web.assets.CACHE_CONTROL_IMMUTABLE } else { default_cc }

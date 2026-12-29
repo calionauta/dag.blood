@@ -1,6 +1,6 @@
 Package {
     name: "durable_ai_agent"
-    version: "0.6.1"
+    version: "0.6.2"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

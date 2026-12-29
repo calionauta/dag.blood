@@ -58,13 +58,6 @@ pub fn is_loopback_bind(addr: str) -> bool {
     addr.starts_with("127.0.0.1") || addr.starts_with("localhost") || addr.starts_with("[::1]")
 }
 
-/// Constant-time string comparison for Basic Auth password verification.
-priv fn ct_eq_str(a: str, b: str) -> bool {
-    let ab = std.bytes.of_str(a)
-    let bb = std.bytes.of_str(b)
-    std.crypto.ct_eq(ab.view_of(), bb.view_of())
-}
-
 /// Single-source-of-truth derivation of the active console authentication mode.
 /// Returns `"loopback"`, `"basic"`, `"forward"`, or `"disabled"`.
 pub fn effective_auth_mode(cfg: ConsoleConfig) -> str {
@@ -113,7 +106,8 @@ pub fn check_auth(cfg: ConsoleConfig, auth_header: Option<str>, fwd_user: Option
     }
     let user = decoded[0..idx].clone()
     let pass = decoded[idx + 1..decoded.len()].clone()
-    if !ct_eq_str(pass, cfg.password) {
+    let expected = std.Redacted.new(cfg.password.clone())
+    if !expected.eq_str(pass) {
         return .Err((401, "{\"error\":\"unauthorized\",\"message\":\"invalid password\"}"))
     }
     .Ok(if user.is_empty() { "operator" } else { user })

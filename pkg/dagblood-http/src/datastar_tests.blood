@@ -19,8 +19,10 @@ priv fn ds_probe_body(r: http.Response) -> str {
 }
 
 test "datastar v0.10 integration with http request header and embedded bundle" {
-    let js = datastar.datastar_js()
+    let js = datastar.DATASTAR_JS
     assert !js.is_empty()
+    assert !datastar.DATASTAR_JS_HASH.is_empty()
+    assert datastar.DATASTAR_JS_ETAG.contains(datastar.DATASTAR_JS_HASH)
     assert js.contains("datastar-patch-elements")
     assert js.contains("datastar-patch-signals")
 

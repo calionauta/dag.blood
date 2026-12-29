@@ -317,17 +317,15 @@ pub fn handle_ds_action(
                 return redacted_sse_resp(200, w.finish())?
             }
             .Err(msg) => {
-                let w = datastar.SseWriter.new()
-                w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote("Cron error: $msg")},\"_toastErr\":true}", ds_patch_opts())
-                return redacted_sse_resp(200, w.finish())?
+                let body_sse = datastar.patch_signals_event("{\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote("Cron error: $msg")},\"_toastErr\":true}", ds_patch_opts())
+                return redacted_sse_resp(200, body_sse)?
             }
         }
     }
 
     if cfg.readonly {
-        let w = datastar.SseWriter.new()
-        w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":\"Read-only mode: mutations are disabled\",\"_toastErr\":true}", ds_patch_opts())
-        return redacted_sse_resp(403, w.finish())?
+        let body_sse = datastar.patch_signals_event("{\"_toastSeq\":$now_ms,\"_toastMsg\":\"Read-only mode: mutations are disabled\",\"_toastErr\":true}", ds_patch_opts())
+        return redacted_sse_resp(403, body_sse)?
     }
 
     let toast_msg = ""

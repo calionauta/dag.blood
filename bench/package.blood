@@ -1,6 +1,6 @@
 Package {
     name: "dagblood_bench"
-    version: "0.6.1"
+    version: "0.6.2"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "dagblood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
