@@ -147,10 +147,10 @@ Lock {
     LockedDep {
       name: "web"
       url: "https://github.com/calionauta/web.blood.git"
-      version: "0.2.0"
-      ref: "refs/tags/v0.2.0"
-      commit: "eeed193bc70ee1b649c6ae55c10fcf2f555099ba"
-      hash: "blake3:c801e49ac82b8329cdbd7d7230f95780d535d8bdcd94a168cb7f0d112a325ce7"
+      version: "0.3.0"
+      ref: "refs/tags/v0.3.0"
+      commit: "7ea415f3a5d85aa27783f38150629b785994c8c8"
+      hash: "blake3:58dc8bcffe56f583286b88ad2bdbb791830ffda088558c3d19d7d412aac2e3e6"
     }
   ]
 }

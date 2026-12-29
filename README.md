@@ -23,7 +23,7 @@
 
 ## Mission Control Dashboard
 
-`dag.blood` embeds a realtime **Datastar v1.0.5** hypermedia console directly inside the compiled binary (zero external CDNs, per-response `Content-Security-Policy` nonce with zero `'unsafe-eval'`), powered by [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.10.1` (`path: "pkg/datastar"`), Blood's official `html` package, [`calionauta/web.blood`](https://github.com/calionauta/web.blood) `v0.2.0`, and [`calionauta/live.blood`](https://github.com/calionauta/live.blood) `v0.1.2` over a push-first `http.Exchange` + `http.SseHub` runtime (zero browser polling intervals).
+`dag.blood` embeds a realtime **Datastar v1.0.5** hypermedia console directly inside the compiled binary (zero external CDNs, per-response `Content-Security-Policy` nonce with zero `'unsafe-eval'`), powered by [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.10.1` (`path: "pkg/datastar"`), Blood's official `html` package, [`calionauta/web.blood`](https://github.com/calionauta/web.blood) `v0.3.0`, and [`calionauta/live.blood`](https://github.com/calionauta/live.blood) `v0.1.2` over a push-first `http.Exchange` + `http.SseHub` runtime (zero browser polling intervals).
 
 ![dag.blood Mission Control Dashboard](assets/console-dashboard.png)
 
@@ -120,7 +120,7 @@ flowchart LR
 | Persistence | **`sql` + `sql.sqlite` / `bsqlite`** | Pure-Blood ACID SQLite (WAL, 38 tables, 20 hot-path indexes, savepoint-safe tx) |
 | HTTP & Core Libraries | **`http`, `html`, `schedule`, `graph`, `metrics`** | Built-in pure-Blood packages (`BoundServer`, `Exchange`, `SseHub`, SIMD escaping, `html.Url.parse_local`, cron/tz, `DiGraph.toposort()`, Prometheus) |
 | Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.10.1`** | Zero-dep (`path: "pkg/datastar"`, `deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle (`pkg/lint` in `test_deps`) |
-| Asset Fingerprinting | **[`calionauta/web.blood`](https://github.com/calionauta/web.blood) `v0.2.0`** | Zero-dep (`deps: []`, `caps: []`) in-memory BLAKE3 `AssetManifest`, ETag matching, and `web.Secret<T>` |
+| Asset Fingerprinting | **[`calionauta/web.blood`](https://github.com/calionauta/web.blood) `v0.3.0`** | Zero-dep (`deps: []`, `caps: []`) in-memory BLAKE3 `AssetManifest` and ETag matching |
 | Typed Live Streams | **[`calionauta/live.blood`](https://github.com/calionauta/live.blood) `v0.1.2`** | Zero-dep (`deps: []`, `caps: []`) typed SSE wire codecs (`.Datastar` & `.Native`) for `/console/live` |
 | Cyclic Graphs | **[`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) `v0.2.0`** | Zero-cap Sans-I/O core (`path: "pkg/stategraph"`, `deps: []`, `caps: []`) + optional `pkg/stategraph-sqlite` |
 | AI Agent Example | **[`calionauta/aiconnect.blood`](https://github.com/calionauta/aiconnect.blood) `v0.7.4`** | Offline-tested `examples/durable-ai-agent` bridging `AiObserver`, `ToolOutcome.Pause`, `stategraph`, and `live.blood` |
@@ -304,7 +304,7 @@ provide { stategraph.sqlite.SqliteStore("./state.db") } {
 
 You can run the full DAG engine, SQLite store, and embedded workers inside your own Blood binary — with **no HTTP server, no Datastar console, and no separate process** — by composing `dagblood.store`, `dagblood.engine`, `dagblood.testing`, and a custom `dagblood.worker.TaskHandler` layer (the same pattern used in [`cmd/dagblood/src/demo.blood`](cmd/dagblood/src/demo.blood) and [`examples/durable-ai-agent`](examples/durable-ai-agent/)).
 
-`dag.blood` is structured as a 6-member workspace (`pkg/dagblood`, `pkg/dagblood-console`, `pkg/dagblood-http`, `cmd/dagblood`, `bench`, `examples/durable-ai-agent`) consuming standalone [`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) `v0.2.0` (`path: "pkg/stategraph"`, `caps: []`), [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.10.1` (`path: "pkg/datastar"`, `pkg/lint` in `test_deps`), [`calionauta/web.blood`](https://github.com/calionauta/web.blood) `v0.2.0`, [`calionauta/live.blood`](https://github.com/calionauta/live.blood) `v0.1.2`, and [`calionauta/aiconnect.blood`](https://github.com/calionauta/aiconnect.blood) `v0.7.4` via `.Git`. Add `dagblood` (plus `sql` / `sql.sqlite`) and the minimal transitive `grants` to your `package.blood` (or root `workspace.blood`):
+`dag.blood` is structured as a 6-member workspace (`pkg/dagblood`, `pkg/dagblood-console`, `pkg/dagblood-http`, `cmd/dagblood`, `bench`, `examples/durable-ai-agent`) consuming standalone [`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) `v0.2.0` (`path: "pkg/stategraph"`, `caps: []`), [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.10.1` (`path: "pkg/datastar"`, `pkg/lint` in `test_deps`), [`calionauta/web.blood`](https://github.com/calionauta/web.blood) `v0.3.0`, [`calionauta/live.blood`](https://github.com/calionauta/live.blood) `v0.1.2`, and [`calionauta/aiconnect.blood`](https://github.com/calionauta/aiconnect.blood) `v0.7.4` via `.Git`. Add `dagblood` (plus `sql` / `sql.sqlite`) and the minimal transitive `grants` to your `package.blood` (or root `workspace.blood`):
 
 ```blood
 Package {
