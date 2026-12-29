@@ -272,18 +272,18 @@ grants: [
 ```
 
 ```blood
-let g = stategraph.StateGraph.new("review_turn")
-g.add_node("draft", "Draft", [])
-g.add_node("gate", "Review Gate", ["refine", "ship"])
-g.add_edge(stategraph.START, "draft")
-g.add_edge("draft", "gate")
-g.add_branch("gate", "refine", "draft")
-g.add_branch("gate", "ship", stategraph.END)
-let compiled = g.compile()?
+let g = stategraph.Graph.new("review_turn")
+    .node("draft", "Draft")
+    .node("gate", "Review Gate", ["refine", "ship"])
+    .edge(stategraph.START, "draft")
+    .edge("draft", "gate")
+    .branch("gate", "refine", "draft")
+    .branch("gate", "ship", stategraph.END)
+    .compile()?
 
 provide { stategraph.SqliteStore("./state.db") } {
-    let outcome = stategraph.start<MyState>(compiled, "run-1", initial_state, 20, 1_000, handler)?
-    // Supports .Pause / resume (256-bit CAS token), continue_run, history, snapshot_at, fork_from
+    let outcome = stategraph.start<MyState>(g, "run-1", initial_state, handler, stategraph.RunOptions { max_steps: 20 })?
+    // Supports pause_before + handler .Pause / resume (256-bit CAS token), continue_run, history, snapshot_at, revert, fork, inspect_lineage
 }
 ```
 

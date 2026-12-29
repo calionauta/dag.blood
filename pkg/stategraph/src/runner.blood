@@ -1,0 +1,688 @@
+namespace stategraph
+
+/// Execution context passed to each standalone typed node handler.
+@derive(Eq, Show)
+pub struct StepCtx {
+    pub run_id: str,
+    pub revision: i64,
+    pub node_id: str,
+    pub step_key: str,
+    pub resume_answer: Option<str>,
+}
+
+/// Outcome returned by a typed node handler.
+@derive(Eq, Show)
+pub enum StepOutcome<S> {
+    Next { state: S, branch: str = "", next_node: str = "" },
+    Pause { state: S, reason: str, prompt_json: str = "{}" },
+    Done { state: S },
+}
+
+/// Typed immutable checkpoint snapshot returned by `history`, `snapshot_at`, `revert`, and `fork`.
+@derive(Eq, Show)
+pub struct Checkpoint<S> {
+    pub run_id: str,
+    pub revision: i64,
+    pub parent_run_id: str,
+    pub parent_revision: i64,
+    pub node_id: str,
+    pub next_node_id: str,
+    pub branch: str,
+    pub status: RunStatus,
+    pub step_key: str,
+    pub state: S,
+    pub pause_token: str,
+    pub pause_reason: str,
+    pub pause_prompt_json: str,
+    pub resume_answer_json: str,
+    pub created_at_ms: i64,
+}
+
+/// Terminal or parked result returned by `start`, `resume`, and `continue_run`.
+@derive(Eq, Show)
+pub enum RunResult<S> {
+    Completed { run_id: str, revision: i64, state: S },
+    Paused {
+        run_id: str,
+        revision: i64,
+        node_id: str,
+        pause_token: str,
+        reason: str,
+        prompt_json: str,
+        state: S,
+    },
+}
+
+/// Options for standalone execution (`start`, `resume`, `continue_run`).
+/// When `now_ms` is `.None`, timestamps are read from `std.sys.Clock`.
+@derive(Copy, Eq, Show)
+pub struct RunOptions {
+    pub max_steps: u64 = 64,
+    pub now_ms: Option<i64> = .None,
+}
+
+/// Options for raw JSON time-travel operations (`revert_raw`, `fork_raw`).
+@derive(Eq, Show)
+pub struct RawTimeTravelOptions {
+    pub policy: BoundaryPolicy = BoundaryPolicy.strict(),
+    pub override_state_json: Option<str> = .None,
+    pub override_next_node: str = "",
+    pub branch: str = REVERT_BRANCH,
+    pub now_ms: Option<i64> = .None,
+}
+
+/// Options for typed time-travel operations (`revert`, `fork`).
+@derive(Eq, Show)
+pub struct TypedTimeTravelOptions<S> {
+    pub policy: BoundaryPolicy = BoundaryPolicy.strict(),
+    pub override_state: Option<S> = .None,
+    pub override_next_node: str = "",
+    pub branch: str = REVERT_BRANCH,
+    pub now_ms: Option<i64> = .None,
+}
+
+/// Typed result of a store-backed revert or fork carrying the decoded `Checkpoint<S>`.
+@derive(Eq, Show)
+pub struct TypedTimeTravelResult<S> {
+    pub active_run_id: str,
+    pub active_revision: i64,
+    pub source_run_id: str,
+    pub previous_head_revision: i64,
+    pub target_revision: i64,
+    pub forked: bool,
+    pub checkpoint: Checkpoint<S>,
+}
+
+priv fn resolve_now_ms(opt: Option<i64>) -> i64 needs { std.sys.Clock } {
+    match opt {
+        .Some(ms) => ms
+        .None => std.sys.Clock.wall().ns / 1_000_000
+    }
+}
+
+priv fn gen_pause_token() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    std.text.to_hex(raw)
+}
+
+priv fn decode_state<S: std.Json>(raw: str) -> S fails { GraphError } {
+    try { std.json.decode<S>(raw)? } catch {
+        _ => fail GraphError { kind: .CodecError, message: "failed to decode state JSON" }
+    }
+}
+
+priv fn row_to_typed<S: std.Json>(row: CheckpointRecord) -> Checkpoint<S> fails { GraphError } {
+    let st = decode_state<S>(row.state_json)?
+    Checkpoint {
+        run_id: row.run_id.clone(),
+        revision: row.revision,
+        parent_run_id: row.parent_run_id.clone(),
+        parent_revision: row.parent_revision,
+        node_id: row.node_id.clone(),
+        next_node_id: row.next_node_id.clone(),
+        branch: row.branch.clone(),
+        status: row.status,
+        step_key: row.step_key.clone(),
+        state: st,
+        pause_token: row.pause_token.clone(),
+        pause_reason: row.pause_reason.clone(),
+        pause_prompt_json: row.pause_prompt_json.clone(),
+        resume_answer_json: row.resume_answer_json.clone(),
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+priv struct PauseSpec {
+    run_id: str,
+    latest_rev: i64,
+    next_rev: i64,
+    node_id: str,
+    next_node_id: str,
+    reason: str,
+    prompt_json: str,
+    state_json: str,
+    now_ms: i64,
+}
+
+priv fn persist_pause<S: std.Json>(
+    spec: PauseSpec,
+) -> RunResult<S> needs { Store, std.sys.Random } fails { GraphError } {
+    let tok = gen_pause_token()
+    let key = step_key(spec.run_id, spec.next_rev, spec.node_id)
+    Store.append_checkpoint(CheckpointRecord {
+        run_id: spec.run_id.clone(),
+        revision: spec.next_rev,
+        parent_run_id: spec.run_id.clone(),
+        parent_revision: spec.latest_rev,
+        node_id: spec.node_id.clone(),
+        next_node_id: spec.next_node_id.clone(),
+        branch: "",
+        status: .Paused,
+        step_key: key,
+        state_json: spec.state_json.clone(),
+        pause_token: tok.clone(),
+        pause_reason: spec.reason.clone(),
+        pause_prompt_json: spec.prompt_json.clone(),
+        resume_answer_json: "",
+        error_text: "",
+        created_at_ms: spec.now_ms,
+    })?
+    Store.update_run_head(spec.run_id, .Paused, spec.next_rev, spec.node_id, spec.now_ms)?
+    let st = decode_state<S>(spec.state_json)?
+    .Paused {
+        run_id: spec.run_id.clone(),
+        revision: spec.next_rev,
+        node_id: spec.node_id.clone(),
+        pause_token: tok,
+        reason: spec.reason.clone(),
+        prompt_json: spec.prompt_json.clone(),
+        state: st,
+    }
+}
+
+priv fn outcome_to_event<S: std.Json>(outcome: StepOutcome<S>) -> StepEvent {
+    match outcome {
+        .Next { state, branch, next_node } => {
+            .Completed {
+                state_json: std.json.encode<S>(state),
+                branch: branch.clone(),
+                next_node_override: next_node.clone(),
+            }
+        }
+        .Pause { state, reason, prompt_json } => {
+            .Paused {
+                state_json: std.json.encode<S>(state),
+                reason: reason.clone(),
+                prompt_json: prompt_json.clone(),
+            }
+        }
+        .Done { state } => {
+            .Done { state_json: std.json.encode<S>(state) }
+        }
+    }
+}
+
+priv fn apply_decision<S: std.Json>(
+    run_id: str,
+    latest_rev: i64,
+    next_rev: i64,
+    key: str,
+    decision: StepDecision,
+    now_ms: i64,
+) -> Option<RunResult<S>> needs { Store, std.sys.Random } fails { GraphError } {
+    match decision {
+        .Advance { from_node, next_node, branch, state_json, .. } => {
+            Store.append_checkpoint(CheckpointRecord {
+                run_id: run_id.clone(),
+                revision: next_rev,
+                parent_run_id: run_id.clone(),
+                parent_revision: latest_rev,
+                node_id: from_node.clone(),
+                next_node_id: next_node.clone(),
+                branch: branch.clone(),
+                status: .Running,
+                step_key: key.clone(),
+                state_json: state_json.clone(),
+                pause_token: "",
+                pause_reason: "",
+                pause_prompt_json: "",
+                resume_answer_json: "",
+                error_text: "",
+                created_at_ms: now_ms,
+            })?
+            Store.update_run_head(run_id, .Running, next_rev, next_node, now_ms)?
+            .None
+        }
+        .Complete { from_node, state_json, .. } => {
+            Store.append_checkpoint(CheckpointRecord {
+                run_id: run_id.clone(),
+                revision: next_rev,
+                parent_run_id: run_id.clone(),
+                parent_revision: latest_rev,
+                node_id: from_node.clone(),
+                next_node_id: END,
+                branch: "",
+                status: .Completed,
+                step_key: key.clone(),
+                state_json: state_json.clone(),
+                pause_token: "",
+                pause_reason: "",
+                pause_prompt_json: "",
+                resume_answer_json: "",
+                error_text: "",
+                created_at_ms: now_ms,
+            })?
+            Store.update_run_head(run_id, .Completed, next_rev, END, now_ms)?
+            let st = decode_state<S>(state_json)?
+            .Some(.Completed { run_id: run_id.clone(), revision: next_rev, state: st })
+        }
+        .Pause { node_id, next_node_id, reason, prompt_json, state_json, .. } => {
+            .Some(persist_pause<S>(PauseSpec {
+                run_id: run_id.clone(),
+                latest_rev,
+                next_rev,
+                node_id: node_id.clone(),
+                next_node_id: next_node_id.clone(),
+                reason: reason.clone(),
+                prompt_json: prompt_json.clone(),
+                state_json: state_json.clone(),
+                now_ms,
+            })?)
+        }
+        .RunNode { .. } => .None
+    }
+}
+
+priv fn check_terminal_latest<S: std.Json>(run_id: str, latest: CheckpointRecord) -> Option<RunResult<S>> fails { GraphError } {
+    if latest.status is .Completed {
+        let st = decode_state<S>(latest.state_json)?
+        return .Some(.Completed { run_id: run_id.clone(), revision: latest.revision, state: st })
+    }
+    if latest.status is .Paused {
+        let st = decode_state<S>(latest.state_json)?
+        return .Some(.Paused {
+            run_id: run_id.clone(),
+            revision: latest.revision,
+            node_id: latest.node_id.clone(),
+            pause_token: latest.pause_token.clone(),
+            reason: latest.pause_reason.clone(),
+            prompt_json: latest.pause_prompt_json.clone(),
+            state: st,
+        })
+    }
+    .None
+}
+
+priv fn drive_run<S: std.Json>(
+    g: CompiledGraph,
+    run_id: str,
+    max_steps: u64,
+    now_ms: i64,
+    handler: fn(StepCtx, S) -> StepOutcome<S>,
+) -> RunResult<S> needs { Store, std.sys.Random } fails { GraphError } {
+    let steps_taken: u64 = 0
+    loop {
+        let .Some(latest) = Store.load_latest_checkpoint(run_id)? else {
+            fail GraphError { kind: .RunNotFound, message: "run '$run_id' has no checkpoints" }
+        }
+        if check_terminal_latest<S>(run_id, latest)? is .Some(done) {
+            return done
+        }
+        let skip_pause = !latest.resume_answer_json.is_empty() && latest.node_id == latest.next_node_id
+        let cursor = StepCursor {
+            node_id: latest.next_node_id.clone(),
+            steps_taken,
+            state_json: latest.state_json.clone(),
+            skip_pause_once: skip_pause,
+        }
+        let enter_dec = step(g, cursor, .Enter, max_steps)?
+        match enter_dec {
+            .Complete { state_json, .. } => {
+                Store.update_run_head(run_id, .Completed, latest.revision, END, now_ms)?
+                let st = decode_state<S>(state_json)?
+                return .Completed { run_id: run_id.clone(), revision: latest.revision, state: st }
+            }
+            .Pause { node_id, reason, prompt_json, state_json, .. } => {
+                return persist_pause<S>(PauseSpec {
+                    run_id: run_id.clone(),
+                    latest_rev: latest.revision,
+                    next_rev: latest.revision + 1,
+                    node_id: node_id.clone(),
+                    next_node_id: node_id.clone(),
+                    reason: reason.clone(),
+                    prompt_json: prompt_json.clone(),
+                    state_json: state_json.clone(),
+                    now_ms,
+                })?
+            }
+            .RunNode { node_id, .. } => {
+                let current_state = decode_state<S>(latest.state_json)?
+                let next_rev = latest.revision + 1
+                let key = step_key(run_id, next_rev, node_id)
+                let resume_ans: Option<str> = if latest.resume_answer_json.is_empty() {
+                    .None
+                } else {
+                    .Some(latest.resume_answer_json.clone())
+                }
+                let ctx = StepCtx {
+                    run_id: run_id.clone(),
+                    revision: next_rev,
+                    node_id: node_id.clone(),
+                    step_key: key.clone(),
+                    resume_answer: resume_ans,
+                }
+                let event = outcome_to_event<S>(handler(ctx, current_state))
+                let dec = step(g, cursor, event, max_steps)?
+                steps_taken += 1u64
+                if apply_decision<S>(run_id, latest.revision, next_rev, key, dec, now_ms)? is .Some(res) {
+                    return res
+                }
+            }
+            .Advance { .. } => ()
+        }
+    }
+}
+
+/// Start a new durable cyclic StateGraph run from `START`, persisting revision 0 and every step.
+pub fn start<S: std.Json>(
+    g: CompiledGraph,
+    run_id: str,
+    initial: S,
+    handler: fn(StepCtx, S) -> StepOutcome<S>,
+    options: RunOptions = RunOptions {},
+) -> RunResult<S> needs { Store, std.sys.Random, std.sys.Clock } fails { GraphError } {
+    if Store.load_run(run_id)? is .Some(_) {
+        fail GraphError { kind: .RunExists, message: "run '$run_id' already exists" }
+    }
+    let first_node = g.resolve_next(START)?
+    let now_ms = resolve_now_ms(options.now_ms)
+    let init_json = std.json.encode<S>(initial)
+    Store.insert_run(RunRecord {
+        id: run_id.clone(),
+        graph_name: g.name.clone(),
+        status: .Running,
+        current_revision: 0,
+        current_node: first_node.clone(),
+        parent_run_id: "",
+        parent_revision: -1,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    })?
+    Store.append_checkpoint(CheckpointRecord {
+        run_id: run_id.clone(),
+        revision: 0,
+        parent_run_id: "",
+        parent_revision: -1,
+        node_id: START,
+        next_node_id: first_node.clone(),
+        branch: "",
+        status: .Running,
+        step_key: step_key(run_id, 0, START),
+        state_json: init_json,
+        pause_token: "",
+        pause_reason: "",
+        pause_prompt_json: "",
+        resume_answer_json: "",
+        error_text: "",
+        created_at_ms: now_ms,
+    })?
+    drive_run<S>(g, run_id, options.max_steps, now_ms, handler)?
+}
+
+/// Resume a paused HITL run using its single-use 256-bit `pause_token` via atomic CAS.
+pub fn resume<S: std.Json>(
+    g: CompiledGraph,
+    run_id: str,
+    pause_token: str,
+    answer_json: str,
+    handler: fn(StepCtx, S) -> StepOutcome<S>,
+    options: RunOptions = RunOptions {},
+) -> RunResult<S> needs { Store, std.sys.Random, std.sys.Clock } fails { GraphError } {
+    let .Some(run) = Store.load_run(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
+    }
+    if !(run.status is .Paused) {
+        fail GraphError { kind: .NotPaused, message: "run '$run_id' is '${run.status.as_str()}', not paused" }
+    }
+    let .Some(ck) = Store.load_checkpoint(run_id, run.current_revision)? else {
+        fail GraphError { kind: .RevisionNotFound, message: "missing checkpoint rev ${run.current_revision} for '$run_id'" }
+    }
+    if ck.pause_token != pause_token {
+        fail GraphError { kind: .PauseTokenMismatch, message: "invalid or already consumed pause token for '$run_id'" }
+    }
+    let now_ms = resolve_now_ms(options.now_ms)
+    let next_rev = ck.revision + 1
+    let key = step_key(run_id, next_rev, ck.node_id)
+    let won = Store.claim_pause_resume(
+        run_id,
+        pause_token,
+        ck.revision,
+        next_rev,
+        ck.node_id,
+        ck.state_json,
+        answer_json,
+        key,
+        now_ms,
+    )?
+    if !won {
+        fail GraphError { kind: .PauseTokenMismatch, message: "pause token for '$run_id' was already consumed concurrently" }
+    }
+    drive_run<S>(g, run_id, options.max_steps, now_ms, handler)?
+}
+
+/// Continue a run from its last persisted `Running` checkpoint (crash recovery or after `fork`).
+pub fn continue_run<S: std.Json>(
+    g: CompiledGraph,
+    run_id: str,
+    handler: fn(StepCtx, S) -> StepOutcome<S>,
+    options: RunOptions = RunOptions {},
+) -> RunResult<S> needs { Store, std.sys.Random, std.sys.Clock } fails { GraphError } {
+    let .Some(run) = Store.load_run(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
+    }
+    if run.status is .Paused {
+        fail GraphError { kind: .AlreadyPaused, message: "run '$run_id' is paused; call resume() with pause_token" }
+    }
+    let now_ms = resolve_now_ms(options.now_ms)
+    drive_run<S>(g, run_id, options.max_steps, now_ms, handler)?
+}
+
+/// Return all immutable checkpoint revisions for `run_id` in ascending order.
+pub fn history<S: std.Json>(run_id: str) -> Vec<Checkpoint<S>> needs { Store } fails { GraphError } {
+    let rows = Store.list_checkpoints(run_id)?
+    let out: Vec<Checkpoint<S>> = []
+    for r in rows { out.push(row_to_typed<S>(r)?) }
+    out
+}
+
+/// Return a single immutable checkpoint snapshot at `(run_id, revision)`.
+pub fn snapshot_at<S: std.Json>(run_id: str, revision: i64) -> Checkpoint<S> needs { Store } fails { GraphError } {
+    let .Some(r) = Store.load_checkpoint(run_id, revision)? else {
+        fail GraphError { kind: .RevisionNotFound, message: "run '$run_id' has no revision $revision" }
+    }
+    row_to_typed<S>(r)?
+}
+
+/// Validate that `(run_id, target_revision)` exists in `Store` and satisfies `policy`.
+pub fn validate_boundary(
+    run_id: str,
+    target_revision: i64,
+    policy: BoundaryPolicy = BoundaryPolicy.strict(),
+) -> BoundaryCheck needs { Store } fails { GraphError } {
+    if run_id.trim().is_empty() {
+        fail GraphError { kind: .RunNotFound, message: "run id must not be empty" }
+    }
+    let .Some(run) = Store.load_run(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
+    }
+    let .Some(latest) = Store.load_latest_checkpoint(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' has no checkpoints" }
+    }
+    if target_revision < 0 {
+        fail GraphError { kind: .RevisionNotFound, message: "invalid revision $target_revision for run '$run_id'" }
+    }
+    let .Some(target) = Store.load_checkpoint(run_id, target_revision)? else {
+        fail GraphError { kind: .RevisionNotFound, message: "run '$run_id' has no revision $target_revision" }
+    }
+    validate_boundary_records(run, latest, target, policy)?
+}
+
+/// Non-failing boundary predicate returning `false` on domain failures while propagating `StorageError`.
+pub fn is_valid_boundary(
+    run_id: str,
+    target_revision: i64,
+    policy: BoundaryPolicy = BoundaryPolicy.strict(),
+) -> bool needs { Store } fails { GraphError } {
+    try {
+        let _ = validate_boundary(run_id, target_revision, policy)?
+        true
+    } catch {
+        e => {
+            if e.kind is .StorageError { fail e }
+            false
+        }
+    }
+}
+
+priv fn apply_time_travel(
+    run_id: str,
+    target_revision: i64,
+    mode: TimeTravelMode,
+    opts: RawTimeTravelOptions,
+) -> TimeTravelPlan needs { Store, std.sys.Clock } fails { GraphError } {
+    let checked = validate_boundary(run_id, target_revision, opts.policy)?
+    let target_exists = match mode {
+        .Fork { new_run_id } => Store.load_run(new_run_id.trim())? is .Some(_)
+        .RevertInPlace => false
+    }
+    let now_ms = resolve_now_ms(opts.now_ms)
+    let plan = plan_time_travel(
+        checked.run,
+        checked.latest,
+        checked.target,
+        mode,
+        target_exists,
+        TimeTravelOptions {
+            policy: opts.policy,
+            override_state_json: opts.override_state_json.clone(),
+            override_next_node: opts.override_next_node.clone(),
+            branch: opts.branch.clone(),
+        },
+        now_ms,
+    )?
+    if plan.new_run is .Some(nr) {
+        Store.insert_run(nr)?
+    }
+    Store.append_checkpoint(plan.checkpoint.dup())?
+    if plan.head_update is .Some(upd) {
+        Store.update_run_head(upd.run_id, upd.status, upd.current_revision, upd.current_node, upd.updated_at_ms)?
+    }
+    plan
+}
+
+/// Non-destructively revert `run_id` to `target_revision` using raw JSON state.
+pub fn revert_raw(
+    run_id: str,
+    target_revision: i64,
+    options: RawTimeTravelOptions = RawTimeTravelOptions {},
+) -> TimeTravelPlan needs { Store, std.sys.Clock } fails { GraphError } {
+    apply_time_travel(run_id, target_revision, .RevertInPlace, options)?
+}
+
+/// Fork a new independent run from `(source_run_id, target_revision)` using raw JSON state.
+pub fn fork_raw(
+    source_run_id: str,
+    target_revision: i64,
+    new_run_id: str,
+    options: RawTimeTravelOptions = RawTimeTravelOptions {},
+) -> TimeTravelPlan needs { Store, std.sys.Clock } fails { GraphError } {
+    apply_time_travel(source_run_id, target_revision, .Fork { new_run_id: new_run_id.clone() }, options)?
+}
+
+priv fn to_typed_time_travel<S: std.Json>(plan: TimeTravelPlan) -> TypedTimeTravelResult<S> fails { GraphError } {
+    TypedTimeTravelResult {
+        active_run_id: plan.active_run_id.clone(),
+        active_revision: plan.active_revision,
+        source_run_id: plan.source_run_id.clone(),
+        previous_head_revision: plan.previous_head_revision,
+        target_revision: plan.target_revision,
+        forked: plan.forked,
+        checkpoint: row_to_typed<S>(plan.checkpoint)?,
+    }
+}
+
+/// Non-destructively revert `run_id` to `target_revision`, validating state decodes as `S`.
+pub fn revert<S: std.Json>(
+    run_id: str,
+    target_revision: i64,
+    options: TypedTimeTravelOptions<S>,
+) -> TypedTimeTravelResult<S> needs { Store, std.sys.Clock } fails { GraphError } {
+    let raw_override: Option<str> = match options.override_state {
+        .Some(st) => .Some(std.json.encode<S>(st))
+        .None => .None
+    }
+    let plan = revert_raw(run_id, target_revision, RawTimeTravelOptions {
+        policy: options.policy,
+        override_state_json: raw_override,
+        override_next_node: options.override_next_node.clone(),
+        branch: options.branch.clone(),
+        now_ms: options.now_ms,
+    })?
+    to_typed_time_travel<S>(plan)?
+}
+
+/// Fork a new independent run from `(source_run_id, target_revision)`, validating state decodes as `S`.
+pub fn fork<S: std.Json>(
+    source_run_id: str,
+    target_revision: i64,
+    new_run_id: str,
+    options: TypedTimeTravelOptions<S>,
+) -> TypedTimeTravelResult<S> needs { Store, std.sys.Clock } fails { GraphError } {
+    let raw_override: Option<str> = match options.override_state {
+        .Some(st) => .Some(std.json.encode<S>(st))
+        .None => .None
+    }
+    let plan = fork_raw(source_run_id, target_revision, new_run_id, RawTimeTravelOptions {
+        policy: options.policy,
+        override_state_json: raw_override,
+        override_next_node: options.override_next_node.clone(),
+        branch: options.branch.clone(),
+        now_ms: options.now_ms,
+    })?
+    to_typed_time_travel<S>(plan)?
+}
+
+priv fn str_seen(xs: Vec<str>, target: str) -> bool {
+    for s in xs {
+        if s == target { return true }
+    }
+    false
+}
+
+priv fn load_ancestry(run_id: str, include_checkpoints: bool) -> (Vec<RunRecord>, Vec<i64>, Vec<CheckpointRecord>) needs { Store } fails { GraphError } {
+    let ancestry_runs: Vec<RunRecord> = []
+    let ancestry_counts: Vec<i64> = []
+    let all_cks: Vec<CheckpointRecord> = []
+    let seen: Vec<str> = []
+    let cur_id = run_id.clone()
+    let depth: i64 = 0
+    while !cur_id.is_empty() && depth <= MAX_LINEAGE_DEPTH {
+        if str_seen(seen, cur_id) { break }
+        seen.push(cur_id.clone())
+        let .Some(cur) = Store.load_run(cur_id)? else { break }
+        let cks = Store.list_checkpoints(cur.id)?
+        ancestry_counts.push(cks.len().to_i64())
+        if include_checkpoints {
+            for ck in cks { all_cks.push(ck.dup()) }
+        }
+        cur_id = if cur.parent_run_id != cur.id { cur.parent_run_id.clone() } else { "" }
+        ancestry_runs.push(cur)
+        depth += 1
+    }
+    (ancestry_runs, ancestry_counts, all_cks)
+}
+
+/// Inspect full revision lineage and fork ancestry for `run_id`.
+pub fn inspect_lineage(run_id: str) -> RunLineage needs { Store } fails { GraphError } {
+    if run_id.trim().is_empty() {
+        fail GraphError { kind: .RunNotFound, message: "run id must not be empty" }
+    }
+    let .Some(root) = Store.load_run(run_id)? else {
+        fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
+    }
+    let checkpoints = Store.list_checkpoints(run_id)?
+    let (ancestry_runs, ancestry_counts, _) = load_ancestry(run_id, false)?
+    build_lineage(root, checkpoints, ancestry_runs, ancestry_counts)
+}
+
+/// Trace the causal revision chain ending at `(run_id, from_revision)` from `Store`.
+pub fn trace_revision_chain(
+    run_id: str,
+    from_revision: i64,
+) -> Vec<RevisionNode> needs { Store } fails { GraphError } {
+    if run_id.trim().is_empty() {
+        fail GraphError { kind: .RunNotFound, message: "run id must not be empty" }
+    }
+    let (_, _, all_cks) = load_ancestry(run_id, true)?
+    build_revision_chain(all_cks, run_id, from_revision)?
+}

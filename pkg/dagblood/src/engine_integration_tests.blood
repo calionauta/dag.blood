@@ -131,6 +131,21 @@ test "wave2a_state_graph_step_and_reactive_event_trigger" {
         let p_wait = sql"SELECT waiting_for_input FROM step_states WHERE run_id = ${prun.id} AND step_id = ${"g"}".scalar<i64>()?
         assert p_st == "waiting" && p_wait == 1
 
+        // 4b. Declared branches route via stategraph.step() and unknown dynamic next_node fails fast.
+        let br_sg = "{\"name\":\"sg_branch\",\"steps\":[{\"id\":\"g\",\"type\":\"state_graph\",\"config\":{\"graph_name\":\"br_g\",\"entry_node\":\"decide\",\"max_steps\":5,\"nodes\":[{\"id\":\"decide\",\"task\":\"sg.decide\",\"branches\":{\"retry\":\"decide\",\"done\":\"finish\"}},{\"id\":\"finish\",\"terminal\":true}]}}]}"
+        assert dagblood.engine.register_workflow(br_sg, "test", 3_100)? is .Ok(_)
+        let .Ok(brun) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "sg_branch" }, 3_100)? else { assert false; return }
+        let .Some(bt1) = dagblood.store.claim_next_task("w1", ["sg.decide"], [], 5_000, 3_100)? else { assert false; return }
+        assert dagblood.engine.complete_step(brun.id, "g", bt1.dispatch_nonce, "{\"branch\":\"done\"}", 3_110, bt1.claim_epoch)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${brun.id}".scalar<str>()? == "completed"
+        assert sql"SELECT count(*) FROM sg_checkpoints WHERE run_id = ${brun.id} AND branch = ${"done"}".scalar<i64>()? == 1
+
+        let .Ok(brun2) = dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "sg_branch" }, 3_200)? else { assert false; return }
+        let .Some(bt2) = dagblood.store.claim_next_task("w1", ["sg.decide"], [], 5_000, 3_200)? else { assert false; return }
+        assert dagblood.engine.complete_step(brun2.id, "g", bt2.dispatch_nonce, "{\"next_node\":\"ghost\"}", 3_210, bt2.claim_epoch)? is .Ok(())
+        assert sql"SELECT status FROM runs WHERE id = ${brun2.id}".scalar<str>()? == "failed"
+        assert sql"SELECT error_text FROM runs WHERE id = ${brun2.id}".scalar<str>()?.contains("ghost")
+
         // 5. Reactive event trigger validation, wildcard firing, and recursion guards
         let heal_wf = "{\"name\":\"healer\",\"steps\":[{\"id\":\"r\",\"type\":\"respond\",\"config\":{\"status\":200,\"body\":{\"healed\":true}}}]}"
         assert dagblood.engine.register_workflow(heal_wf, "test", 4_000)? is .Ok(_)

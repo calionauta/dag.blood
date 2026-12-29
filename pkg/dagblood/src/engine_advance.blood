@@ -895,6 +895,48 @@ priv fn enqueue_sg_node_task(
     enqueue_task_step_with_catalog(run, task_sdef, attempt, steps_taken, cursor_json, step_in, catalog_json, now_ms)?
 }
 
+priv fn compile_sg_or_fail(
+    run_id: str,
+    step_id: str,
+    cfg: dagblood.dag.StateGraphStepConfig,
+    now_ms: i64,
+) -> Option<stategraph.CompiledGraph> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    try {
+        .Some(cfg.to_compiled_graph()?)
+    } catch {
+        stategraph.GraphError { message, .. } => {
+            handle_permanent_step_failure(run_id, step_id, "invalid state_graph: $message", now_ms)?
+            .None
+        }
+    }
+}
+
+priv fn finalize_sg_step(
+    run_id: str,
+    step_id: str,
+    steps_taken: i64,
+    graph_name: str,
+    from_node: str,
+    attempt: i64,
+    state_json: str,
+    now_ms: i64,
+    require_running: bool,
+) -> Result<(), dagblood.errors.EngineError> needs { sql.Db } fails { sql.Error } {
+    let cursor = make_sg_cursor_json(graph_name, from_node, steps_taken, state_json)
+    let _ = dagblood.sg_bridge.record_checkpoint(run_id, graph_name, from_node, stategraph.END, "state_graph", .Completed, cursor, now_ms)?
+    if require_running {
+        let changed = sql"UPDATE step_states SET status = ${"completed"}, checkpoint_data = $cursor, output_json = $state_json, iteration = $steps_taken, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id AND status = ${"running"}".exec()?
+        if changed == 0 {
+            return .Err(dagblood.errors.EngineError.conflict("state_graph step '$step_id' already completed"))
+        }
+        dagblood.store.append_event(run_id, step_id, "step.completed", attempt, steps_taken, state_json, now_ms)?
+    } else {
+        let _ = sql"UPDATE step_states SET status = ${"completed"}, checkpoint_data = $cursor, output_json = $cursor, iteration = $steps_taken, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id".exec()?
+        dagblood.store.append_event(run_id, step_id, "step.completed", attempt, steps_taken, cursor, now_ms)?
+    }
+    .Ok(())
+}
+
 priv fn run_state_graph_loop(
     run: dagblood.store.RunRow,
     sdef: dagblood.dag.StepDef,
@@ -907,47 +949,84 @@ priv fn run_state_graph_loop(
     now_ms: i64,
     skip_initial_pause: bool = false,
 ) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(compiled) = compile_sg_or_fail(run.id, sdef.id, cfg, now_ms)? else { return false }
     let cur_node = start_node.clone()
     let steps_taken = start_steps
     let state_json = start_state.clone()
     let skip_pause = skip_initial_pause
     loop {
-        let .Some(spec) = cfg.find_node(cur_node) else {
-            handle_permanent_step_failure(run.id, sdef.id, "state_graph unknown node '$cur_node'", now_ms)?
-            return false
+        let cur = stategraph.StepCursor {
+            node_id: cur_node.clone(),
+            steps_taken: steps_taken.to_u64(),
+            state_json: state_json.clone(),
+            skip_pause_once: skip_pause,
         }
-        if steps_taken >= cfg.max_steps {
-            let err = "state_graph exceeded max_steps (${cfg.max_steps})"
-            let _ = dagblood.sg_bridge.record_checkpoint(run.id, cfg.graph_name, cur_node, "", "state_graph", "failed", state_json, now_ms)?
-            handle_permanent_step_failure(run.id, sdef.id, err, now_ms)?
-            return false
+        let enter_res: Result<stategraph.StepDecision, stategraph.GraphError> = try {
+            .Ok(stategraph.step(compiled, cur, .Enter, cfg.max_steps.to_u64())?)
+        } catch {
+            e => .Err(e)
         }
-        let cursor = make_sg_cursor_json(cfg.graph_name, cur_node, steps_taken, state_json)
-        if spec.pause_before && !skip_pause {
-            let _ = dagblood.sg_bridge.record_checkpoint(run.id, cfg.graph_name, cur_node, spec.next_node, "state_graph", "paused", cursor, now_ms)?
-            let _ = sql"UPDATE step_states SET status = ${"waiting"}, checkpoint_data = $cursor, waiting_for_input = 1, iteration = $steps_taken, started_at_ms = $now_ms WHERE run_id = ${run.id} AND step_id = ${sdef.id}".exec()?
-            dagblood.store.append_event(run.id, sdef.id, "state_graph.paused", attempt, steps_taken, cursor, now_ms)?
-            return false
+        let enter_dec = match enter_res {
+            .Ok(d) => d
+            .Err(e) => {
+                if e.kind is .MaxStepsExceeded {
+                    let _ = dagblood.sg_bridge.record_checkpoint(run.id, cfg.graph_name, cur_node, "", "state_graph", .Failed, state_json, now_ms)?
+                }
+                handle_permanent_step_failure(run.id, sdef.id, e.message, now_ms)?
+                return false
+            }
         }
-        skip_pause = false
-        if !spec.task.is_empty() {
-            let _ = dagblood.sg_bridge.record_checkpoint(run.id, cfg.graph_name, cur_node, spec.next_node, "state_graph", "running", cursor, now_ms)?
-            enqueue_sg_node_task(run, sdef, spec, cursor, state_json, attempt, steps_taken, catalog_json, now_ms)?
-            return false
+        match enter_dec {
+            .Pause { node_id, next_node_id, .. } => {
+                let cursor = make_sg_cursor_json(cfg.graph_name, node_id, steps_taken, state_json)
+                let _ = dagblood.sg_bridge.record_checkpoint(run.id, cfg.graph_name, node_id, next_node_id, "state_graph", .Paused, cursor, now_ms)?
+                let _ = sql"UPDATE step_states SET status = ${"waiting"}, checkpoint_data = $cursor, waiting_for_input = 1, iteration = $steps_taken, started_at_ms = $now_ms WHERE run_id = ${run.id} AND step_id = ${sdef.id}".exec()?
+                dagblood.store.append_event(run.id, sdef.id, "state_graph.paused", attempt, steps_taken, cursor, now_ms)?
+                return false
+            }
+            .Complete { from_node, steps_taken: done_steps, .. } => {
+                let _ = finalize_sg_step(run.id, sdef.id, done_steps.to_i64(), cfg.graph_name, from_node, attempt, state_json, now_ms, false)?
+                return true
+            }
+            .RunNode { node_id, .. } => {
+                skip_pause = false
+                let .Some(spec) = cfg.find_node(node_id) else {
+                    handle_permanent_step_failure(run.id, sdef.id, "state_graph unknown node '$node_id'", now_ms)?
+                    return false
+                }
+                let cursor = make_sg_cursor_json(cfg.graph_name, node_id, steps_taken, state_json)
+                if !spec.task.is_empty() {
+                    let next_hint = compiled.default_next(node_id)
+                    let _ = dagblood.sg_bridge.record_checkpoint(run.id, cfg.graph_name, node_id, next_hint, "state_graph", .Running, cursor, now_ms)?
+                    enqueue_sg_node_task(run, sdef, spec, cursor, state_json, attempt, steps_taken, catalog_json, now_ms)?
+                    return false
+                }
+                let adv_res: Result<stategraph.StepDecision, stategraph.GraphError> = try {
+                    .Ok(stategraph.step(compiled, cur, .Completed { state_json: state_json.clone() }, cfg.max_steps.to_u64())?)
+                } catch {
+                    e => .Err(e)
+                }
+                match adv_res {
+                    .Err(e) => {
+                        handle_permanent_step_failure(run.id, sdef.id, e.message, now_ms)?
+                        return false
+                    }
+                    .Ok(.Complete { from_node, steps_taken: next_steps, .. }) => {
+                        let _ = finalize_sg_step(run.id, sdef.id, next_steps.to_i64(), cfg.graph_name, from_node, attempt, state_json, now_ms, false)?
+                        return true
+                    }
+                    .Ok(.Advance { from_node, next_node, steps_taken: next_steps, .. }) => {
+                        let ns = next_steps.to_i64()
+                        let next_cursor = make_sg_cursor_json(cfg.graph_name, from_node, ns, state_json)
+                        let _ = dagblood.sg_bridge.record_checkpoint(run.id, cfg.graph_name, from_node, next_node, "state_graph", .Running, next_cursor, now_ms)?
+                        cur_node = next_node
+                        steps_taken = ns
+                    }
+                    _ => return false
+                }
+            }
+            .Advance { .. } => return false
         }
-        // Inline deterministic node transition (task == "").
-        let next_steps = steps_taken + 1
-        let is_done = spec.terminal || spec.next_node.is_empty()
-        let next_cursor = make_sg_cursor_json(cfg.graph_name, cur_node, next_steps, state_json)
-        let cp_status = if is_done { "completed" } else { "running" }
-        let _ = dagblood.sg_bridge.record_checkpoint(run.id, cfg.graph_name, cur_node, spec.next_node, "state_graph", cp_status, next_cursor, now_ms)?
-        if is_done {
-            let _ = sql"UPDATE step_states SET status = ${"completed"}, checkpoint_data = $next_cursor, output_json = $next_cursor, iteration = $next_steps, completed_at_ms = $now_ms WHERE run_id = ${run.id} AND step_id = ${sdef.id}".exec()?
-            dagblood.store.append_event(run.id, sdef.id, "step.completed", attempt, next_steps, next_cursor, now_ms)?
-            return true
-        }
-        cur_node = spec.next_node.clone()
-        steps_taken = next_steps
     }
 }
 
@@ -1028,34 +1107,55 @@ pub fn complete_state_graph_task(
     let _ = sql"UPDATE task_queue SET status = ${"done"} WHERE run_id = $run_id AND step_id = $step_id AND status IN (${"pending"}, ${"claimed"})".exec()?
     let _ = sql"UPDATE timers SET fired = 1 WHERE run_id = $run_id AND step_id = $step_id AND fired = 0".exec()?
 
+    let .Some(compiled) = compile_sg_or_fail(run_id, step_id, cfg, now_ms)? else { return .Ok(()) }
     let (cur_node, steps_taken, _) = parse_sg_cursor(st.checkpoint_data, cfg.entry_node)
-    let .Some(spec) = cfg.find_node(cur_node) else {
-        handle_permanent_step_failure(run_id, step_id, "state_graph unknown node '$cur_node'", now_ms)?
-        return .Ok(())
+    let dyn_branch = match dagblood.json.dotpath_get(out_json, "branch") {
+        .Some(.Str(s)) => s.trim().clone()
+        _ => ""
     }
-    let next_steps = steps_taken + 1
     let dyn_next = match dagblood.json.dotpath_get(out_json, "next_node") {
         .Some(.Str(s)) => s.trim().clone()
         _ => ""
     }
-    let target_next = if !dyn_next.is_empty() { dyn_next } else { spec.next_node.clone() }
-    let is_done = (spec.terminal && dyn_next.is_empty()) || target_next.is_empty()
-    let cursor = make_sg_cursor_json(cfg.graph_name, cur_node, next_steps, out_json)
-    let cp_status = if is_done { "completed" } else { "running" }
-    let _ = dagblood.sg_bridge.record_checkpoint(run_id, cfg.graph_name, cur_node, target_next, "state_graph", cp_status, cursor, now_ms)?
-    if is_done {
-        let changed = sql"UPDATE step_states SET status = ${"completed"}, checkpoint_data = $cursor, output_json = $out_json, iteration = $next_steps, completed_at_ms = $now_ms WHERE run_id = $run_id AND step_id = $step_id AND status = ${"running"}".exec()?
-        if changed == 0 {
-            return .Err(dagblood.errors.EngineError.conflict("state_graph step '$step_id' already completed"))
+    let cur = stategraph.StepCursor {
+        node_id: cur_node.clone(),
+        steps_taken: steps_taken.to_u64(),
+        state_json: out_json.clone(),
+    }
+    let dec_res: Result<stategraph.StepDecision, stategraph.GraphError> = try {
+        .Ok(stategraph.step(
+            compiled,
+            cur,
+            .Completed { state_json: out_json.clone(), branch: dyn_branch, next_node_override: dyn_next },
+            cfg.max_steps.to_u64(),
+        )?)
+    } catch {
+        e => .Err(e)
+    }
+    match dec_res {
+        .Err(e) => {
+            handle_permanent_step_failure(run_id, step_id, e.message, now_ms)?
+            .Ok(())
         }
-        dagblood.store.append_event(run_id, step_id, "step.completed", st.attempt, next_steps, out_json, now_ms)?
-        advance_run(run_id, now_ms)?
-        return .Ok(())
+        .Ok(.Complete { from_node, steps_taken: next_steps, .. }) => {
+            if finalize_sg_step(run_id, step_id, next_steps.to_i64(), cfg.graph_name, from_node, st.attempt, out_json, now_ms, true)? is .Err(e) {
+                return .Err(e)
+            }
+            advance_run(run_id, now_ms)?
+            .Ok(())
+        }
+        .Ok(.Advance { from_node, next_node, branch, steps_taken: next_steps, .. }) => {
+            let ns = next_steps.to_i64()
+            let br_label = if branch.is_empty() { "state_graph" } else { branch }
+            let cursor = make_sg_cursor_json(cfg.graph_name, from_node, ns, out_json)
+            let _ = dagblood.sg_bridge.record_checkpoint(run_id, cfg.graph_name, from_node, next_node, br_label, .Running, cursor, now_ms)?
+            if run_state_graph_loop(run, sdef, cfg, next_node, ns, out_json, 1, "", now_ms)? {
+                advance_run(run_id, now_ms)?
+            }
+            .Ok(())
+        }
+        _ => .Ok(())
     }
-    if run_state_graph_loop(run, sdef, cfg, target_next, next_steps, out_json, 1, "", now_ms)? {
-        advance_run(run_id, now_ms)?
-    }
-    .Ok(())
 }
 
 priv fn make_map_child_def(parent: dagblood.dag.StepDef, child_id: str) -> dagblood.dag.StepDef {
