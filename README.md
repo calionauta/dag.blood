@@ -564,7 +564,7 @@ BLAKE3 content-addressed blobs, multipart checkpoints, side-effect-free restore,
 
 ## Per-Run Workspace & Artifacts
 
-Isolated per-run workspaces (`pkg/dagblood/src/workspace.blood`) under `<data_dir>/workspaces/<run_id>` with seed validation, quotas, OS-level symlink containment, and bounded artifact serving.
+Isolated per-run workspaces (`pkg/dagblood/src/run_workspace.blood`) under `<data_dir>/workspaces/<run_id>` with seed validation, quotas, OS-level symlink containment, and bounded artifact serving.
 
 - **Quotas & seeds**: Optional `WorkflowDef.workspace` (`quota_bytes`, `initial_files`), validated fail-fast (`dag_validate`). Precedence: `runs.workspace_quota_bytes` > workflow `workspace.quota_bytes` > `DAGBLOOD_WORKSPACE_QUOTA_BYTES` (`67108864`). Over-quota writes emit `workspace.quota_rejected` and return `413` with zero mutation.
 - **Containment & recovery**: Reuses `dagblood.policy.validate_path_containment` plus segment-by-segment `lstat` (rejects symlinks with `403`), `resolve` containment check, and `read_regular_bounded_nofollow`. Writes are atomic `0600` + BLAKE3 blobs + `workspace` multipart snapshot (`restore_run_workspace`).
