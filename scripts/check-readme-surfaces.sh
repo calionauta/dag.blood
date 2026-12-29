@@ -22,6 +22,15 @@ norm_route() {
         | sed -E 's#\{[^}]+\}#{}#g'
 }
 
+# 0. Verify README Blood version matches workspace.blood toolchain
+TOOLCHAIN="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]\+\)".*/\1/p' workspace.blood)"
+[ -n "$TOOLCHAIN" ] || fail "missing toolchain in workspace.blood"
+grep -Fq "\`Blood ${TOOLCHAIN}\`" "$README" || fail "README missing \`Blood ${TOOLCHAIN}\` badge"
+grep -Fq "**Blood \`${TOOLCHAIN}\`**" "$README" || fail "README missing **Blood \`${TOOLCHAIN}\`** tech stack entry"
+grep -Fq "Blood \`${TOOLCHAIN}\`" "$README" || fail "README missing Blood \`${TOOLCHAIN}\` reference"
+stale_versions="$(grep -oE 'Blood `?0\.0\.[0-9]+`?' "$README" | grep -Fv "$TOOLCHAIN" || true)"
+[ -z "$stale_versions" ] || fail "README contains stale Blood version(s) differing from workspace.blood ($TOOLCHAIN): $(printf '%s' "$stale_versions" | tr '\n' ' ')"
+
 # 1. Verify expected governance README headings
 expected_headings=(
     "## Environment Variables"

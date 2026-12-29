@@ -2,7 +2,7 @@
 
 **Durable DAG & cyclic-graph workflow engine and AI agent governance runtime in a single native Blood binary — backed by one ACID pure-Blood SQLite database and an embedded Datastar v1 Mission Control console.**
 
-`Blood 0.0.25` · `Single Native Binary (~14 MB)` · `Pure-Blood SQLite (WAL)` · `Zero External Brokers` · `11 Step Types` · `6 Trigger Kinds` · `18-View Mission Control` · `MCP + OpenAPI 3.1 + Prometheus`
+`Blood 0.0.26` · `Single Native Binary (~14 MB)` · `Pure-Blood SQLite (WAL)` · `Zero External Brokers` · `11 Step Types` · `6 Trigger Kinds` · `18-View Mission Control` · `MCP + OpenAPI 3.1 + Prometheus`
 
 ## Table of Contents
 
@@ -11,7 +11,7 @@
 - **[Architecture & Tech Stack](#architecture--tech-stack)**
 - **[Capabilities at a Glance](#capabilities-at-a-glance)** — [11 Step Types](#11-step-types) · [6 Trigger Kinds](#6-trigger-kinds) · [Core Engine](#core-engine--reliability-guarantees) · [18-View Console](#mission-control-console-18-views)
 - **[Quickstart](#quickstart)** — [Build & Run](#build--run) · [CLI Cheatsheet](#cli-cheatsheet) · [`WorkflowBuilder` DSL](#fluent-workflowbuilder-dsl-blood)
-- **[Embedding in Blood Applications](#embedding-in-blood-applications)** — [Standalone `pkg/stategraph`](#1-standalone-cyclic-stategraph-pkgstategraph--ready-via-git) · [Full `pkg/dagblood` Engine](#2-full-dagblood-engine-pkgdagblood--ready-via-git)
+- **[Embedding in Blood Applications](#embedding-in-blood-applications)** — [Standalone `pkg/stategraph`](#1-standalone-cyclic-stategraph-pkgstategraph--ready-via-git) · [Full `pkg/dagblood` Engine](#2-full-dagblood-engine-pkgdagblood--ready-via-git) · [Toolchain Upgrades](#upgrading-blood-toolchains--lockfiles)
 - **[For LLM Agents](#for-llm-agents)** — [Runtime Discovery Order](#recommended-runtime-discovery-order) · [Repository Map](#repository-map) · [HTTP Status & Error Contract](#http-status--error-contract)
 - **Technical & Governance Reference**
   - [Environment Variables](#environment-variables) · [Worker Protocol v2 & Claim Fence](#worker-protocol-v2-and-claim-fence) · [Authority Kernel](#authority-kernel) · [Opaque Secrets](#opaque-secrets) · [Tool Registry](#tool-registry)
@@ -116,7 +116,7 @@ flowchart LR
 
 | Layer | Technology | Role |
 | --- | --- | --- |
-| Language & Runtime | **Blood `0.0.25`** | Ownership-checked native binary, structured concurrency, typed capability services |
+| Language & Runtime | **Blood `0.0.26`** | Ownership-checked native binary, structured concurrency, typed capability services |
 | Persistence | **`sql` + `sql.sqlite` / `bsqlite`** | Pure-Blood ACID SQLite (WAL, 38 tables, 20 hot-path indexes, savepoint-safe tx) |
 | HTTP & Core Libraries | **`http`, `schedule`, `graph`, `metrics`** | Built-in pure-Blood packages (routing, cron/tz, `DiGraph.toposort()`, Prometheus) |
 | Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.8.1`** | Zero-dep (`deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle |
@@ -291,7 +291,7 @@ provide { stategraph.SqliteStore("./state.db") } {
 
 You can run the full DAG engine, SQLite store, and embedded workers inside your own Blood binary — with **no HTTP server and no separate process** — by composing `dagblood.store`, `dagblood.engine`, and a custom `dagblood.worker.TaskHandler` layer (the same pattern used in [`cmd/dagblood/src/demo.blood`](cmd/dagblood/src/demo.blood)).
 
-Because `dag.blood` is structured as a 3-member monorepo (`pkg/dagblood`, `pkg/stategraph`, `cmd/dagblood`), Blood `0.0.25` resolves `pkg/stategraph` automatically as a workspace sibling at the exact same commit. Add `dagblood` (plus `sql` / `sql.sqlite`) and the 6 minimal transitive `grants` to your `package.blood` (or root `workspace.blood`):
+Because `dag.blood` is structured as a 3-member monorepo (`pkg/dagblood`, `pkg/stategraph`, `cmd/dagblood`), Blood `0.0.26` resolves `pkg/stategraph` automatically as a workspace sibling at the exact same commit. Add `dagblood` (plus `sql` / `sql.sqlite`) and the 6 minimal transitive `grants` to your `package.blood` (or root `workspace.blood`):
 
 ```blood
 Package {
@@ -352,6 +352,38 @@ try {
 ```
 
 > **Note**: Both `pkg/stategraph` and `pkg/dagblood` also work as local workspace `.Path` members if you vendor the repository (`grants` live only in the root `workspace.blood`). No `stategraph` direct dependency is required when importing `pkg/dagblood` via `.Git`.
+
+### Upgrading Blood Toolchains & Lockfiles
+
+This repository keeps a single root `package.lock` shared by all three workspace members (`pkg/dagblood`, `pkg/stategraph`, `cmd/dagblood`). `pkg/stategraph` does not carry its own lockfile inside the monorepo, so every `source: .Blood` dependency (including `bsqlite`) is pinned to `refs/tags/v<toolchain>` in the root `package.lock`.
+
+If you change `toolchain` in `workspace.blood` and immediately run `blood --frozen check pkg/stategraph`, Blood rejects the stale `bsqlite` tag pin because `--frozen` refuses to update the lockfile.
+
+**Full workspace upgrade (inside a checkout of this repo):**
+
+```sh
+# 1. Update `toolchain` in workspace.blood to the target version
+# 2. Refresh the root package.lock for all `source: .Blood` deps (without --frozen)
+export BLOOD_TOOLCHAIN=local
+blood pkg update
+
+# 3. Preview and apply Blood's migration rewriter if needed
+blood rewrite --to <new> --from <old>
+blood rewrite --to <new> --from <old> --apply
+
+# 4. Verify all 3 members under --frozen and lint
+blood --frozen check
+blood --frozen check pkg/stategraph
+blood test
+(cd pkg/stategraph && blood --frozen check && blood test)
+bandage --fail-on warn
+./scripts/check-readme-surfaces.sh
+```
+
+**External `.Git` consumers vs. isolated `pkg/stategraph`:**
+
+- External projects importing `pkg/stategraph` via `.Git` (`path: "pkg/stategraph"`) do not inherit `dag.blood`'s root `package.lock`; their own lockfile resolves `bsqlite` (`source: .Blood`) against their active Blood toolchain.
+- When checking an isolated copy of `pkg/stategraph` outside this workspace, run `blood pkg lock` before `blood --frozen check`.
 
 ---
 
