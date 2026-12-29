@@ -87,6 +87,16 @@ Lock {
       caps: [.Clock, .Fs, .Stdio]
     }
     LockedDep {
+      name: "stategraph"
+      url: "https://github.com/calionauta/stategraph.blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "cef6ff7019ea614c423dbd8328f930bea9a3834d"
+      hash: "blake3:a845b40df8c7a19402cb5a4b38b8e7545beabbb92c671469fba7f74fd5c84d53"
+      deps: ["bsqlite"]
+      caps: [.Clock, .Fs, .Random, .Stdio]
+    }
+    LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
