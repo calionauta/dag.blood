@@ -329,8 +329,8 @@ pub fn assets_js() -> str {
 }
 
 /// Deterministic BLAKE3 manifest for the embedded Mission Control console assets.
-pub fn asset_manifest() -> datastar.assets.AssetManifest {
-    let m = datastar.assets.AssetManifest.new()
+pub fn asset_manifest() -> web.assets.AssetManifest {
+    let m = web.assets.AssetManifest.new()
     let _ = m.register_str("/console/assets/console.css", assets_css())
     let _ = m.register_str("/console/assets/console.js", assets_js())
     let _ = m.register_str("/console/assets/datastar.js", datastar.datastar_js())

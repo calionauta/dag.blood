@@ -67,7 +67,7 @@ pub fn render_dashboard(cfg: ConsoleConfig) -> (str, str, str) needs { sql.Db } 
 /// and Command Palette actions work globally with zero orphan HTML targets.
 pub fn render_studio_drawer() -> str {
     let b = std.text.Builder.new()
-    b.push_str("<dialog id=\"studio-card\" class=\"studio-drawer\" ${datastar.html.dialog_closedby_attr(.Any)} aria-labelledby=\"studio-title\">")
+    b.push_str("<dialog id=\"studio-card\" class=\"studio-drawer\" closedby=\"any\" aria-labelledby=\"studio-title\">")
     b.push_str("<div class=\"studio-drawer-hdr\"><div><div id=\"studio-title\" class=\"card-title\">Trigger &amp; Schedule Studio</div><div class=\"card-meta\">Datastar SSE hypermedia · zero-reload dispatch</div></div><button id=\"btn-close-studio\" type=\"button\" class=\"btn-sm\" commandfor=\"studio-card\" command=\"close\" aria-label=\"Close studio drawer\">Close (Esc)</button></div>")
     b.push_str("<div class=\"studio-drawer-body\">")
     b.push_str("<div class=\"tabs\">")

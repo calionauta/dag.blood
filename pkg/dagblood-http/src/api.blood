@@ -294,8 +294,8 @@ priv fn serve_console_asset(req: http.Request, file: str, cfg: dagblood.console.
         "/console/assets/datastar.js" => ("application/javascript; charset=utf-8", datastar.datastar_js(), "public, max-age=3600")
         _ => return http.Response.text(404, "not found")
     }
-    let cc = if res.is_immutable { datastar.assets.CACHE_CONTROL_IMMUTABLE } else { default_cc }
-    if datastar.assets.matches_etag(req.header("If-None-Match"), res.etag) {
+    let cc = if res.is_immutable { web.assets.CACHE_CONTROL_IMMUTABLE } else { default_cc }
+    if web.assets.matches_etag(req.header("If-None-Match"), res.etag) {
         return http.Response.empty(304)
             .with_header("ETag", res.etag)
             .with_header("Cache-Control", cc)

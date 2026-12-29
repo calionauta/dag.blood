@@ -1,11 +1,11 @@
 Package {
     name: "dagblood_bench"
-    version: "0.6.0"
+    version: "0.6.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "dagblood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "dagblood.console", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "datastar", source: .Git { url: "https://github.com/calionauta/datastar.blood.git", tag: "v0.9.1" }, caps: [] }
+        Dep { name: "datastar", source: .Git { url: "https://github.com/calionauta/datastar.blood.git", tag: "v0.10.1", path: "pkg/datastar" }, caps: [] }
         Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.2" }, caps: [] }
     ]
 }

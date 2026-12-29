@@ -1,6 +1,6 @@
 Package {
     name: "dagblood.http"
-    version: "0.6.0"
+    version: "0.6.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
@@ -8,10 +8,12 @@ Package {
         Dep { name: "dagblood.console", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "datastar", source: .Git { url: "https://github.com/calionauta/datastar.blood.git", tag: "v0.9.1" }, caps: [] }
+        Dep { name: "web", source: .Git { url: "https://github.com/calionauta/web.blood.git", tag: "v0.2.0" }, caps: [] }
+        Dep { name: "datastar", source: .Git { url: "https://github.com/calionauta/datastar.blood.git", tag: "v0.10.1", path: "pkg/datastar" }, caps: [] }
         Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.2" }, caps: [] }
     ]
     test_deps: [
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "datastar.lint", source: .Git { url: "https://github.com/calionauta/datastar.blood.git", tag: "v0.10.1", path: "pkg/lint" }, caps: [] }
     ]
 }

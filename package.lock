@@ -22,10 +22,22 @@ Lock {
     LockedDep {
       name: "datastar"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.9.1"
-      ref: "refs/tags/v0.9.1"
-      commit: "49c686c60d52e59040fe7cb6f7b0769f65285e65"
-      hash: "blake3:ee2b8ee119e0b12e1fff7c0a55a9ca348dff07beee2461830197dfd9e4d52d2c"
+      version: "0.10.1"
+      ref: "refs/tags/v0.10.1"
+      commit: "377c80be8d4930af840f660ed51d25e0615136d6"
+      hash: "blake3:4db1002de2bedff9a357a73f0bd029ea5770bc99c703c5c3d340376da26501e7"
+      path: "pkg/datastar"
+    }
+    LockedDep {
+      name: "datastar.lint"
+      url: "https://github.com/calionauta/datastar.blood.git"
+      version: "0.10.1"
+      ref: "refs/tags/v0.10.1"
+      commit: "377c80be8d4930af840f660ed51d25e0615136d6"
+      hash: "blake3:5583c89a8b14bbe75682e2185899ab1a1af96168ce1f050df61727062a02497f"
+      path: "pkg/lint"
+      deps: ["datastar"]
+      test_only: true
     }
     LockedDep {
       name: "graph"
@@ -40,6 +52,7 @@ Lock {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
       commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:164602169fc9b3b85f1164b3439c19ad9514f593584e7ec2a5356a5707702b20"
       path: "pkg/html"
@@ -130,6 +143,14 @@ Lock {
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
+    }
+    LockedDep {
+      name: "web"
+      url: "https://github.com/calionauta/web.blood.git"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "eeed193bc70ee1b649c6ae55c10fcf2f555099ba"
+      hash: "blake3:c801e49ac82b8329cdbd7d7230f95780d535d8bdcd94a168cb7f0d112a325ce7"
     }
   ]
 }

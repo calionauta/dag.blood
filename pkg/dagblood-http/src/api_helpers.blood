@@ -268,7 +268,7 @@ pub fn require_worker_bearer_auth(
 
 /// Match an `If-None-Match` header (quoted, unquoted, weak `W/`, comma list, or `*`) against an ETag token.
 pub fn etag_matches(if_none_match: Option<str>, tag: str) -> bool {
-    datastar.assets.matches_etag(if_none_match, tag)
+    web.assets.matches_etag(if_none_match, tag)
 }
 
 /// Return a `304 Not Modified` response with a quoted `ETag` header.

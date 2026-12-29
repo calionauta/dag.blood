@@ -1,12 +1,16 @@
 namespace dagblood.console
 
-/// Render an internal console link using Datastar partial navigation (no full reload).
-pub fn ds_link(href: str, label_html: str) -> str {
-    let safe_url = match (try datastar.html.SafeUrl.local(href)) {
-        .Ok(u) => u.as_str()
+/// Validate a same-origin console href via Blood's `html.Url.parse_local`, falling back to `/console/`.
+priv fn safe_local_href(href: str) -> str {
+    match (try html.Url.parse_local(href)) {
+        .Ok(u) => u.into_str()
         .Err(_) => "/console/"
     }
-    let e_href = dagblood.html.esc(safe_url)
+}
+
+/// Render an internal console link using Datastar partial navigation (no full reload).
+pub fn ds_link(href: str, label_html: str) -> str {
+    let e_href = dagblood.html.esc(safe_local_href(href))
     "<a href=\"$e_href\" data-on:click=\"evt.preventDefault(); window.__dbPush('$e_href'); @get('$e_href', {filterSignals:{include:/^$$/}})\">$label_html</a>"
 }
 
@@ -183,26 +187,28 @@ priv fn ds_patch_opts() -> datastar.PatchSignalsOptions {
     datastar.PatchSignalsOptions { only_if_missing: false }
 }
 
-priv fn populate_live_ds_writer(
-    mut w: datastar.SseWriter,
+priv struct LiveDsSnapshot {
+    approvals_html: str,
+    tasks_html: str,
+    runs_html: str,
+    triggers_html: str,
+    events_html: str,
+    signals_json: str,
+}
+
+priv fn build_live_ds_snapshot(
     prev_seq: i64,
     now_ms: i64,
     toast_msg: str,
     toast_err: bool,
     extra_signals_raw: str,
-) needs { sql.Db } fails { sql.Error } {
+) -> LiveDsSnapshot needs { sql.Db } fails { sql.Error } {
     let kpis = load_live_kpis()?
     let tele_json = build_live_telemetry_json(now_ms)?
     let (ev_html, new_seq) = render_events_html(prev_seq)?
     let sig = build_dash_signals_dto(kpis, new_seq, now_ms)
     let sig_json = std.json.encode<DashSignalsDto>(sig)
     let base_obj = if sig_json.len() >= 2 { sig_json[0..sig_json.len() - 1].clone() } else { "{" }
-
-    w.patch_elements_outer(render_approvals_tbody_html()?)
-    w.patch_elements_outer(render_tasks_tbody_html()?)
-    w.patch_elements_outer(render_runs_tbody_html(now_ms)?)
-    w.patch_elements_outer(render_triggers_tbody_html()?)
-    w.patch_elements_outer(ev_html)
 
     let sb = std.text.Builder.new()
     sb.push_str(base_obj)
@@ -213,7 +219,15 @@ priv fn populate_live_ds_writer(
         sb.push_str(",$extra_signals_raw")
     }
     sb.push_str(",\"_telemetry\":$tele_json}")
-    w.patch_signals(sb.finish(), ds_patch_opts())
+
+    LiveDsSnapshot {
+        approvals_html: render_approvals_tbody_html()?,
+        tasks_html: render_tasks_tbody_html()?,
+        runs_html: render_runs_tbody_html(now_ms)?,
+        triggers_html: render_triggers_tbody_html()?,
+        events_html: ev_html,
+        signals_json: sb.finish(),
+    }
 }
 
 /// Build a Datastar SSE writer containing morphed dashboard HTML fragments and live signals.
@@ -224,8 +238,14 @@ pub fn build_live_ds_writer(
     toast_err: bool,
     extra_signals_raw: str,
 ) -> datastar.SseWriter needs { sql.Db } fails { sql.Error } {
-    let w = datastar.SseWriter.new_text()
-    populate_live_ds_writer(mut w, prev_seq, now_ms, toast_msg, toast_err, extra_signals_raw)?
+    let snap = build_live_ds_snapshot(prev_seq, now_ms, toast_msg, toast_err, extra_signals_raw)?
+    let w = datastar.SseWriter.new()
+    w.patch_elements_outer(snap.approvals_html)
+    w.patch_elements_outer(snap.tasks_html)
+    w.patch_elements_outer(snap.runs_html)
+    w.patch_elements_outer(snap.triggers_html)
+    w.patch_elements_outer(snap.events_html)
+    w.patch_signals(snap.signals_json, ds_patch_opts())
     move w
 }
 
@@ -234,9 +254,16 @@ pub fn build_live_ds_events(
     prev_seq: i64,
     now_ms: i64,
 ) -> Vec<datastar.SseEvent> needs { sql.Db } fails { sql.Error } {
-    let w = datastar.SseWriter.new_events_only()
-    populate_live_ds_writer(mut w, prev_seq, now_ms, "", false, "")?
-    w.into_events()
+    let snap = build_live_ds_snapshot(prev_seq, now_ms, "", false, "")?
+    let events: Vec<datastar.SseEvent> = []
+    let opts = datastar.PatchElementsOptions {}
+    datastar.push_patch_elements_sse_event(mut events, snap.approvals_html, opts)
+    datastar.push_patch_elements_sse_event(mut events, snap.tasks_html, opts)
+    datastar.push_patch_elements_sse_event(mut events, snap.runs_html, opts)
+    datastar.push_patch_elements_sse_event(mut events, snap.triggers_html, opts)
+    datastar.push_patch_elements_sse_event(mut events, snap.events_html, opts)
+    datastar.push_patch_signals_sse_event(mut events, snap.signals_json, ds_patch_opts())
+    events
 }
 
 priv fn redacted_sse_resp(status: u16, raw: str) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -288,13 +315,13 @@ pub fn handle_ds_action(
                     pb.push_str("• ${dagblood.cron.format_iso_utc(ts)}<br>")
                 }
                 pb.push_str("</div>")
-                let w = datastar.SseWriter.new_text()
+                let w = datastar.SseWriter.new()
                 w.patch_elements_outer(pb.finish())
                 w.patch_signals("{\"cronPreview\":\"ok\"}", ds_patch_opts())
                 return redacted_sse_resp(200, w.finish())?
             }
             .Err(msg) => {
-                let w = datastar.SseWriter.new_text()
+                let w = datastar.SseWriter.new()
                 w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote("Cron error: $msg")},\"_toastErr\":true}", ds_patch_opts())
                 return redacted_sse_resp(200, w.finish())?
             }
@@ -302,7 +329,7 @@ pub fn handle_ds_action(
     }
 
     if cfg.readonly {
-        let w = datastar.SseWriter.new_text()
+        let w = datastar.SseWriter.new()
         w.patch_signals("{\"_toastSeq\":$now_ms,\"_toastMsg\":\"Read-only mode: mutations are disabled\",\"_toastErr\":true}", ds_patch_opts())
         return redacted_sse_resp(403, w.finish())?
     }

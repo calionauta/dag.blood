@@ -15,11 +15,11 @@ pub struct ConsoleConfig {
     pub workspace_quota_bytes: i64 = 67_108_864,
     pub artifact_wait_ms: i64 = 5_000,
     pub allow_simulate_crash: bool = false,
-    pub asset_manifest: datastar.assets.AssetManifest = datastar.assets.AssetManifest.new(),
+    pub asset_manifest: web.assets.AssetManifest = web.assets.AssetManifest.new(),
 }
 
 /// Return the precomputed console `AssetManifest` when populated, or compute it on demand.
-pub fn resolve_asset_manifest(config: ConsoleConfig) -> datastar.assets.AssetManifest {
+pub fn resolve_asset_manifest(config: ConsoleConfig) -> web.assets.AssetManifest {
     if config.asset_manifest.len() > 0 {
         config.asset_manifest.clone_manifest()
     } else {
@@ -171,11 +171,7 @@ pub fn fmt_ts_cell(epoch_ms: i64, now_ms: i64) -> str {
 
 priv fn fn_nav(active: str, href: str, label: str, key: str) -> str {
     let cls = if active == key { " class=\"act\"" } else { "" }
-    let safe_url = match (try datastar.html.SafeUrl.local(href)) {
-        .Ok(u) => u.as_str()
-        .Err(_) => "/console/"
-    }
-    let e_href = dagblood.html.esc(safe_url)
+    let e_href = dagblood.html.esc(safe_local_href(href))
     "<a href=\"$e_href\"$cls data-class:act=\"$$page === '$key'\" data-on:click=\"evt.preventDefault(); window.__dbPush('$e_href'); @get('$e_href', {filterSignals:{include:/^$$/}})\">$label</a>"
 }
 
@@ -235,10 +231,10 @@ priv fn render_sidebar_nav(active: str) -> str {
 }
 
 priv fn render_cmdk_dialog() -> str {
-    "<dialog id=\"cmdk-dialog\" class=\"cmdk-modal\" ${datastar.html.dialog_closedby_attr(.Any)} aria-labelledby=\"cmdk-label\"><div class=\"cmdk-hdr\"><label id=\"cmdk-label\" for=\"cmdk-input\">Jump to view, action, or ID</label><button id=\"cmdk-close\" type=\"button\" class=\"btn-sm\" commandfor=\"cmdk-dialog\" command=\"close\" aria-label=\"Close command palette\">Esc</button></div><input id=\"cmdk-input\" type=\"text\" autocomplete=\"off\" placeholder=\"Filter 18 views, actions, or visible IDs…\"><ul id=\"cmdk-list\" role=\"listbox\" aria-label=\"Command palette results\"></ul></dialog>"
+    "<dialog id=\"cmdk-dialog\" class=\"cmdk-modal\" closedby=\"any\" aria-labelledby=\"cmdk-label\"><div class=\"cmdk-hdr\"><label id=\"cmdk-label\" for=\"cmdk-input\">Jump to view, action, or ID</label><button id=\"cmdk-close\" type=\"button\" class=\"btn-sm\" commandfor=\"cmdk-dialog\" command=\"close\" aria-label=\"Close command palette\">Esc</button></div><input id=\"cmdk-input\" type=\"text\" autocomplete=\"off\" placeholder=\"Filter 18 views, actions, or visible IDs…\"><ul id=\"cmdk-list\" role=\"listbox\" aria-label=\"Command palette results\"></ul></dialog>"
 }
 
-priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, nonce: str, origin: str, now_ms: i64, manifest: datastar.assets.AssetManifest) -> str {
+priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, nonce: str, origin: str, now_ms: i64, manifest: web.assets.AssetManifest) -> str {
     let ro_banner = if readonly { "<div class=\"ro-banner\">READ-ONLY MODE — mutations are disabled</div>" } else { "" }
     let init_sync = "${fmt_hms_utc(now_ms)} UTC"
     let sig_attr = dagblood.html.esc(initial_signals_json(active, title, route, init_sync))
@@ -303,7 +299,7 @@ pub fn ds_page_response(
             .with_content_type("text/html; charset=utf-8")
             .with_header("Content-Security-Policy", csp)
     }
-    let w = datastar.SseWriter.new_text()
+    let w = datastar.SseWriter.new()
     let sync_str = "${fmt_hms_utc(now_ms)} UTC"
     w.patch_elements_outer("<title id=\"doc-title\">${dagblood.html.esc(title)} · dagblood</title>")
     w.patch_elements_outer("<h1 id=\"page-title\" data-effect=\"if($$title) document.title = $$title + ' · dagblood'\">${dagblood.html.esc(title)}</h1>")
