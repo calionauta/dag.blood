@@ -2,8 +2,8 @@ namespace dagblood.console
 
 /// Render an internal console link using Datastar partial navigation (no full reload).
 pub fn ds_link(href: str, label_html: str) -> str {
-    let safe_url = match (try web.safe.SafeUrl.local(href)) {
-        .Ok(u) => u.as_str()
+    let safe_url = match (try html.Url.parse_local(href)) {
+        .Ok(u) => u.into_str()
         .Err(_) => "/console/"
     }
     let e_href = dagblood.html.esc(safe_url)

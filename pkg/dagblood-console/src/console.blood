@@ -171,8 +171,8 @@ pub fn fmt_ts_cell(epoch_ms: i64, now_ms: i64) -> str {
 
 priv fn fn_nav(active: str, href: str, label: str, key: str) -> str {
     let cls = if active == key { " class=\"act\"" } else { "" }
-    let safe_url = match (try web.safe.SafeUrl.local(href)) {
-        .Ok(u) => u.as_str()
+    let safe_url = match (try html.Url.parse_local(href)) {
+        .Ok(u) => u.into_str()
         .Err(_) => "/console/"
     }
     let e_href = dagblood.html.esc(safe_url)
@@ -235,7 +235,7 @@ priv fn render_sidebar_nav(active: str) -> str {
 }
 
 priv fn render_cmdk_dialog() -> str {
-    "<dialog id=\"cmdk-dialog\" class=\"cmdk-modal\" ${web.native.dialog_closedby_attr(.Any)} aria-labelledby=\"cmdk-label\"><div class=\"cmdk-hdr\"><label id=\"cmdk-label\" for=\"cmdk-input\">Jump to view, action, or ID</label><button id=\"cmdk-close\" type=\"button\" class=\"btn-sm\" commandfor=\"cmdk-dialog\" command=\"close\" aria-label=\"Close command palette\">Esc</button></div><input id=\"cmdk-input\" type=\"text\" autocomplete=\"off\" placeholder=\"Filter 18 views, actions, or visible IDs…\"><ul id=\"cmdk-list\" role=\"listbox\" aria-label=\"Command palette results\"></ul></dialog>"
+    "<dialog id=\"cmdk-dialog\" class=\"cmdk-modal\" closedby=\"any\" aria-labelledby=\"cmdk-label\"><div class=\"cmdk-hdr\"><label id=\"cmdk-label\" for=\"cmdk-input\">Jump to view, action, or ID</label><button id=\"cmdk-close\" type=\"button\" class=\"btn-sm\" commandfor=\"cmdk-dialog\" command=\"close\" aria-label=\"Close command palette\">Esc</button></div><input id=\"cmdk-input\" type=\"text\" autocomplete=\"off\" placeholder=\"Filter 18 views, actions, or visible IDs…\"><ul id=\"cmdk-list\" role=\"listbox\" aria-label=\"Command palette results\"></ul></dialog>"
 }
 
 priv fn layout(title: str, active: str, route: str, body: str, readonly: bool, nonce: str, origin: str, now_ms: i64, manifest: web.assets.AssetManifest) -> str {

@@ -52,6 +52,7 @@ Lock {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
       commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:164602169fc9b3b85f1164b3439c19ad9514f593584e7ec2a5356a5707702b20"
       path: "pkg/html"
@@ -146,10 +147,10 @@ Lock {
     LockedDep {
       name: "web"
       url: "https://github.com/calionauta/web.blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "457ad4adbfb041964f07c317fa37dda41a6d0a4b"
-      hash: "blake3:dab50779b4dd73d9daaf5c281bd6dd7be1e9885455c5c2ee5db870ebde1d2c96"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "eeed193bc70ee1b649c6ae55c10fcf2f555099ba"
+      hash: "blake3:c801e49ac82b8329cdbd7d7230f95780d535d8bdcd94a168cb7f0d112a325ce7"
     }
   ]
 }

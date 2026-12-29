@@ -5,6 +5,7 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "graph", source: .Blood }
+        Dep { name: "html", source: .Blood, caps: [] }
         Dep { name: "metrics", source: .Blood }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

@@ -1,80 +1,21 @@
 namespace dagblood.html
 
 /// Escape untrusted text for safe inclusion inside HTML element content and quoted attributes.
+/// Delegates to Blood's SIMD-accelerated `html.escape_text`.
 pub fn esc(s: str) -> str {
-    let raw = std.bytes.of_str(s)
-    let bytes = raw.view_of()
-    let n = bytes.len()
-    let out = std.text.Builder.new()
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let rep = match bytes[i] {
-            '&' => "&amp;"
-            '<' => "&lt;"
-            '>' => "&gt;"
-            '"' => "&quot;"
-            '\'' => "&#39;"
-            _ => ""
-        }
-        if !rep.is_empty() {
-            if i > start {
-                out.push_str(s[start..i].clone())
-            }
-            out.push_str(rep)
-            start = i + 1u64
-        }
-        i += 1u64
-    }
-    if start == 0u64 {
-        return s.clone()
-    }
-    if n > start {
-        out.push_str(s[start..n].clone())
-    }
-    out.finish()
+    html.escape_text(s)
 }
 
 /// Escape a value for URL query parameters (RFC 3986 unreserved kept literal).
 pub fn url_encode(s: str) -> str {
-    let out = std.text.Builder.new()
-    let raw = std.bytes.of_str(s)
-    let bytes = raw.view_of()
-    for b in bytes {
-        let safe = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '-'
-            || b == '_'
-            || b == '.'
-            || b == '~'
-        if safe {
-            out.push_byte(b)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex_upper(b >> 4))
-            out.push_byte(hex_upper(b & 0x0f))
-        }
-    }
-    out.finish()
-}
-
-priv fn hex_upper(v: u8) -> u8 {
-    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
 }
 
 /// Format a byte slice as lowercase hex.
 pub fn to_hex(bytes: [u8]) -> str {
-    let out = std.text.Builder.new()
-    for b in bytes {
-        out.push_byte(hex_lower(b >> 4))
-        out.push_byte(hex_lower(b & 0x0f))
-    }
-    out.finish()
-}
-
-priv fn hex_lower(v: u8) -> u8 {
-    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+    std.enc.hex_str(bytes)
 }
 
 /// Decode a simple `application/x-www-form-urlencoded` body into key-value pairs.
@@ -108,72 +49,23 @@ pub fn form_get(pairs: Vec<(str, str)>, key: str) -> Option<str> {
 }
 
 pub fn form_decode(s: str) -> str {
-    let raw = std.bytes.of_str(s)
-    let bytes = raw.view_of()
-    let n = bytes.len()
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < n {
-        let b = bytes[i]
-        if b == '+' {
-            out.push_byte(' ')
-            i += 1
-        } else if b == '%' && i + 2 < n {
-            let h1 = dagblood.text.from_hex_digit(bytes[i + 1])
-            let h2 = dagblood.text.from_hex_digit(bytes[i + 2])
-            match (h1, h2) {
-                (.Some(hi), .Some(lo)) => {
-                    out.push_byte((hi << 4) | lo)
-                    i += 3
-                }
-                _ => {
-                    out.push_byte(b)
-                    i += 1
-                }
-            }
-        } else {
-            out.push_byte(b)
-            i += 1
-        }
-    }
-    let bld = std.text.Builder.new()
-    bld.push_utf8_lossy(out.view_of())
-    bld.finish()
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
 }
 
-/// Extract a query parameter value from a raw query string (without leading `?`).
+/// Extract a query parameter value from a raw query string (optional leading `?`).
 pub fn query_param(query: str, key: str) -> Option<str> {
     let q = if query.starts_with("?") { query[1..query.len()] } else { query }
-    let pairs = parse_form(q)
-    form_get(pairs, key)
+    try std.url.query_param(q, key)
 }
 
-/// Simple Base64 decoder for HTTP Basic Auth verification (no external deps).
+/// Base64 decoder for HTTP Basic Auth verification.
 pub fn base64_decode_str(input: str) -> Option<str> {
     let s = input.trim()
     let raw = std.bytes.of_str(s)
-    let bytes = raw.view_of()
-    let out = std.bytes.Bytes.new()
-    let buf: u32 = 0
-    let bits: u32 = 0
-    for b in bytes {
-        if b == '=' { break }
-        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue }
-        let val: u32 = if b >= 'A' && b <= 'Z' { (b - 'A').to_u32() }
-            else if b >= 'a' && b <= 'z' { (b - 'a' + 26).to_u32() }
-            else if b >= '0' && b <= '9' { (b - '0' + 52).to_u32() }
-            else if b == '+' { 62u32 }
-            else if b == '/' { 63u32 }
-            else { return .None }
-        buf = (buf << 6) | val
-        bits += 6
-        if bits >= 8 {
-            bits -= 8
-            let ch = ((buf >> bits) & 0xffu32).to_u8()
-            out.push_byte(ch)
-        }
+    match (try std.enc.base64_decode_vec_with(raw.view_of(), .Standard, .Lenient)) {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes[0..bytes.len()]))
+        .Err(_) => .None
     }
-    let bld = std.text.Builder.new()
-    bld.push_utf8_lossy(out.view_of())
-    .Some(bld.finish())
 }
