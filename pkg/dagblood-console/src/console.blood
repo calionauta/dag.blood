@@ -4,7 +4,7 @@ namespace dagblood.console
 pub struct ConsoleConfig {
     pub bind_addr: str = "127.0.0.1:8080",
     pub db_path: str = ":memory:",
-    pub password: str = "",
+    pub password: std.Redacted<str> = std.Redacted.new(""),
     pub trust_forwarded_auth: bool = false,
     pub readonly: bool = false,
     pub env: str = "",
@@ -16,6 +16,11 @@ pub struct ConsoleConfig {
     pub artifact_wait_ms: i64 = 5_000,
     pub allow_simulate_crash: bool = false,
     pub asset_manifest: web.assets.AssetManifest = web.assets.AssetManifest.new(),
+}
+
+/// True when a non-empty HTTP Basic operator password is configured.
+pub fn ConsoleConfig.has_password(cfg: ConsoleConfig) -> bool {
+    !cfg.password.expose().is_empty()
 }
 
 /// Return the precomputed console `AssetManifest` when populated, or compute it on demand.
@@ -38,7 +43,7 @@ pub layer LiveConfig(cfg: ConsoleConfig): RuntimeConfig {
         ConsoleConfig {
             bind_addr: cfg.bind_addr.clone(),
             db_path: cfg.db_path.clone(),
-            password: cfg.password.clone(),
+            password: std.Redacted.new(cfg.password.expose().to_owned()),
             trust_forwarded_auth: cfg.trust_forwarded_auth,
             readonly: cfg.readonly,
             env: cfg.env.clone(),
@@ -63,9 +68,9 @@ pub fn is_loopback_bind(addr: str) -> bool {
 pub fn effective_auth_mode(cfg: ConsoleConfig) -> str {
     if is_loopback_bind(cfg.bind_addr) {
         "loopback"
-    } else if !cfg.password.is_empty() && !cfg.trust_forwarded_auth {
+    } else if cfg.has_password() && !cfg.trust_forwarded_auth {
         "basic"
-    } else if cfg.trust_forwarded_auth && cfg.password.is_empty() {
+    } else if cfg.trust_forwarded_auth && !cfg.has_password() {
         "forward"
     } else {
         "disabled"
@@ -79,7 +84,7 @@ pub fn check_auth(cfg: ConsoleConfig, auth_header: Option<str>, fwd_user: Option
         return .Ok("loopback-operator")
     }
     if mode == "disabled" {
-        if !cfg.password.is_empty() && cfg.trust_forwarded_auth {
+        if cfg.has_password() && cfg.trust_forwarded_auth {
             return .Err((503, "{\"error\":\"console_misconfigured\",\"message\":\"cannot enable both basic password and forwarded auth\"}"))
         }
         return .Err((503, "{\"error\":\"console_disabled\",\"message\":\"non-loopback bind requires DAGBLOOD_CONSOLE_PASSWORD or DAGBLOOD_CONSOLE_TRUST_FORWARDED_AUTH=true\"}"))
@@ -106,8 +111,7 @@ pub fn check_auth(cfg: ConsoleConfig, auth_header: Option<str>, fwd_user: Option
     }
     let user = decoded[0..idx].clone()
     let pass = decoded[idx + 1..decoded.len()].clone()
-    let expected = std.Redacted.new(cfg.password.clone())
-    if !expected.eq_str(pass) {
+    if !cfg.password.eq_str(pass) {
         return .Err((401, "{\"error\":\"unauthorized\",\"message\":\"invalid password\"}"))
     }
     .Ok(if user.is_empty() { "operator" } else { user })
@@ -696,7 +700,7 @@ priv fn handle_console_tool_invoke(
     cfg: ConsoleConfig,
     actor: str,
     now_ms: i64,
-) -> http.Response needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
     let tname = dagblood.html.form_get(form, "name") ?? ""
     let tver = dagblood.html.form_get(form, "version") ?? ""
     let targs = dagblood.html.form_get(form, "args") ?? "{}"

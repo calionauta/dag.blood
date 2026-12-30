@@ -315,7 +315,7 @@ Package {
     deps: [
         Dep {
             name: "dagblood"
-            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.6.4", path: "pkg/dagblood" }
+            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.7.0", path: "pkg/dagblood" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -618,10 +618,10 @@ Shared `usage_ledger` accounting (`pkg/dagblood/src/metering.blood`) with attrib
 
 SQLite-backed runtime discovery (`pkg/dagblood/src/catalog.blood`) and env-only HTTP MCP import/export (`pkg/dagblood/src/mcp.blood`).
 
-- **Env-only MCP import (`DAGBLOOD_MCP_SERVERS`)**: Validated fail-fast in `cmd/dagblood/main.blood` before listen (HTTP/HTTPS only; rejects `command`/`cmd`/`args`/`stdio`/invalid middleware). Projects tools as immutable `<server>.<tool>` (`transport_kind = "mcp"`) routed strictly through `dagblood.tools.invoke_tool`.
+- **Env-only MCP import (`DAGBLOOD_MCP_SERVERS`)**: Validated fail-fast in `cmd/dagblood/main.blood` via `std.url.parse` before listen (HTTP/HTTPS only; rejects `command`/`cmd`/`args`/`stdio`/invalid middleware). Projects tools as immutable `<server>.<tool>` (`transport_kind = "mcp"`) executed through official `mcp.http.Client` inside `dagblood.tools.invoke_tool` (optional `commands.protocol_mode`: `auto` / `modern` / `legacy`).
 - **Catalog & task injection**: `GET /v1/catalog` (`ETag` / `304`) lists tools, workflows, and sub-workflows; `enqueue_task_step` injects compact redacted catalog JSON into `TaskContext.catalog_json`. `POST /v1/catalog/invoke` dispatches tools via `invoke_tool` and workflows via `authority.enforce` + `engine.start_run`.
-- **MCP export (`POST /mcp`)**: Thin **JSON-RPC 2.0** adapter enforcing console auth and `authority.enforce` (denied = `-32003` + `policy.deny`). Supports `initialize`, `tools/list`, and `tools/call` for `workflows.list`, `workflows.start`, `runs.list`, `runs.get`, `approvals.resolve`, and catalog tools. Emits redacted `mcp.call` events and operator `audit_log` rows on mutations.
-- **CLI & Console**: `dagblood catalog --json` · `/console/catalog`.
+- **MCP export (`POST /mcp`)**: Dual-era **JSON-RPC 2.0** adapter built on official `pkg/mcp` and `pkg/mcp/http` (`2026-07-28` stateless `server/discover` + `2025-11-25` handshake, plus primed stateless `mcp.Session` compatibility for bare callers). Enforces console auth (`std.Redacted<str>` Basic password) and `authority.enforce` (denied = `-32003` + `policy.deny`; unknown tool = `-32602`). Exposes `workflows.list`, `workflows.start`, `runs.list`, `runs.get`, `approvals.resolve`, and catalog tools with `readOnlyHint`/`destructiveHint` annotations and `structuredContent` results. Emits redacted `mcp.call` events and operator `audit_log` rows on mutations.
+- **CLI & Console**: `dagblood catalog --json` · `/console/catalog`. Human-readable CLI summaries and `eprintln` diagnostics escape terminal hazards with `std.text.escape_term_hazards`; `cmd/dagblood` links AWS-LC TLS (`tls.awslc.Sys` + `tls.awslc.Live`); `dagblood.store.export_db_bytes()` wraps `sql.sqlite.Sqlite.export_bytes()` for in-memory snapshot round-trips via `sql.sqlite.OpenBytes`.
 
 ## Durable Futures
 

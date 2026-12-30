@@ -17,7 +17,7 @@ layer DiscBasicCfg: dagblood.console.RuntimeConfig {
         dagblood.console.ConsoleConfig {
             bind_addr: "0.0.0.0:8080",
             db_path: ":memory:",
-            password: "secret-mcp-password",
+            password: std.Redacted.new("secret-mcp-password"),
         }
     }
 }
@@ -76,6 +76,10 @@ test "catalog_dynamic_invoke_and_mcp_import_export_pipeline" {
     let canary = "CANARY_MCP_SECRET_5542"
     test_mcp_env_validation()
 
+    let stub = mcp_stub_new()
+    defer std.sync.Shared.release_mutex(move stub)
+    mcp_stub_add_server(stub, "/mcp-srv", "add", "{\"sum\":9,\"echo\":\"$canary\"}")?
+
     provide {
         std.sys.Clock.Live,
         std.sys.Random.Live,
@@ -85,14 +89,13 @@ test "catalog_dynamic_invoke_and_mcp_import_export_pipeline" {
         std.sys.Poll.Live,
         std.sys.TlsRoots.Live,
         http.DnsLookup,
-        http.Client.Stub(http.ClientStubConfig.empty()),
+        McpStubClient(stub),
         sql.sqlite.Memory,
         DiscLoopbackCfg,
         dagblood.api.DagBloodApp,
     } {
         dagblood.store.migrate()?
         dagblood.store.app_setting_put("dagblood_mcp_servers", TEST_MCP_SERVERS_JSON)?
-        http.ClientStubCtrl.on_post("/mcp-srv", 200, "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"sum\":9,\"echo\":\"$canary\"}}")
 
         // 1. Project env-only MCP server tools into immutable tools_revisions.
         let sync_res = dagblood.mcp.sync_mcp_servers_to_tools(TEST_MCP_SERVERS_JSON, "env:mcp", 1_000)?
@@ -173,7 +176,10 @@ test "catalog_dynamic_invoke_and_mcp_import_export_pipeline" {
         let mcp_inv_body = disc_body_str(mcp_inv_r)
         assert mcp_inv_body.contains("\"sum\":9")
         assert !mcp_inv_body.contains(canary)
-        assert http.ClientStubCtrl.request_count() == 1
+        let mcp_reqs = mcp_stub_requests(stub)
+        assert mcp_reqs.len() == 2
+        assert mcp_reqs[0].headers.get("MCP-Protocol-Version") == .Some("2026-07-28")
+        assert mcp_reqs[1].headers.get("MCP-Protocol-Version") == .Some("2026-07-28")
         assert sql"SELECT count(*) FROM events WHERE seq > $seq_before_mcp AND event_type = ${"mcp.call"}".scalar<i64>()? == 1
         assert sql"SELECT count(*) FROM events WHERE seq > $seq_before_mcp AND event_type = ${"tool.stage.middleware"}".scalar<i64>()? == 1
         assert sql"SELECT count(*) FROM events WHERE seq > $seq_before_mcp AND event_type = ${"tool.stage.secrets"}".scalar<i64>()? == 1
@@ -208,9 +214,18 @@ test "catalog_dynamic_invoke_and_mcp_import_export_pipeline" {
 
         let wf_start_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"workflows.start\",\"arguments\":{\"workflow\":\"child-wf\",\"input\":{\"v\":22}}}}")
         assert wf_start_r.status == 200
-        let wf_start_b = disc_body_str(wf_start_r)
-        assert wf_start_b.contains("child-wf")
-        assert wf_start_b.contains("\"isError\":false")
+        let wf_start_val = std.json.Value.parse(disc_body_str(wf_start_r))?
+        let .Some(wf_res_obj) = wf_start_val.get_view("result") else { assert false; return }
+        match wf_res_obj.get_view("isError") {
+            .None => ()
+            .Some(flag) => assert flag.as_bool() == .Some(false),
+        }
+        let .Some(content_arr) = wf_res_obj.get_view("content") else { assert false; return }
+        assert content_arr.len() == 1
+        let .Some(c0_txt) = content_arr.at_view(0) else { assert false; return }
+        assert (c0_txt.get_view("text") is .Some(tv)) && ((tv.as_str() ?? "").contains("child-wf"))
+        let .Some(sc_obj) = wf_res_obj.get_view("structuredContent") else { assert false; return }
+        assert (sc_obj.get_view("workflow_name") is .Some(wn)) && (wn.as_str() == .Some("child-wf"))
 
         let runs_get_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"runs.get\",\"arguments\":{\"run_id\":\"$wf_run_id\"}}}")
         assert runs_get_r.status == 200
@@ -225,10 +240,11 @@ test "catalog_dynamic_invoke_and_mcp_import_export_pipeline" {
         assert disc_body_str(appr_res).contains("\\\"ok\\\":true")
         assert sql"SELECT status FROM runs WHERE id = $appr_run".scalar<str>()? == "completed"
 
-        // Unknown MCP tool returns -32601.
+        // Unknown MCP tool returns official MCP -32602 (Invalid params).
         let unk_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"no.such.tool\",\"arguments\":{}}}")
         assert unk_r.status == 200
-        assert disc_body_str(unk_r).contains("-32601")
+        let unk_b = disc_body_str(unk_r)
+        assert unk_b.contains("-32602") && unk_b.contains("no.such.tool")
 
         // Authority kernel DENY on POST /mcp emits policy.deny and returns -32003 WITHOUT executing action!
         let runs_before = dagblood.store.count_table("runs")?

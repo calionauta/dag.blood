@@ -754,7 +754,7 @@ priv fn dispatch_route(req: http.Request) -> http.Response needs { sql.Db, std.s
         R_V1_POLICY_APPROVAL_RESOLVE => handle_policy_approval_resolve(p0, body, auth_hdr, fwd_user, cfg, now)?
         R_V1_CATALOG => handle_catalog_get(req.header("If-None-Match"))?
         R_V1_CATALOG_INVOKE => handle_catalog_invoke(body, auth_hdr, fwd_user, cfg, now)?
-        R_MCP => handle_mcp_post(body, auth_hdr, fwd_user, cfg, now)?
+        R_MCP => handle_mcp_post(req, auth_hdr, fwd_user, cfg, now)?
 
         // Console
         R_CONSOLE_ROOT | R_CONSOLE_ASSET | R_CONSOLE_LIVE

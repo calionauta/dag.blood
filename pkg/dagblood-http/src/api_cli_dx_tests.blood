@@ -5,7 +5,7 @@ layer W3BasicAuthCfg: dagblood.console.RuntimeConfig {
         dagblood.console.ConsoleConfig {
             bind_addr: "0.0.0.0:8080",
             db_path: ":memory:",
-            password: "secret",
+            password: std.Redacted.new("secret"),
         }
     }
 }
@@ -291,7 +291,7 @@ test "wave3_auth_csp_worker_tokens_and_error_contracts" {
 test "wave3_auth_mode_and_http_echo_trigger" {
     // Single-source-of-truth effective_auth_mode.
     assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:8080" }) == "loopback"
-    assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: "pw" }) == "basic"
+    assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: std.Redacted.new("pw") }) == "basic"
     assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", trust_forwarded_auth: true }) == "forward"
     assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080" }) == "disabled"
 

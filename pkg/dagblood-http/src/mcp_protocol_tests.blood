@@ -1,0 +1,221 @@
+namespace dagblood.tests
+
+priv fn serve_dagblood_mcp_loopback(
+    move port_sink: std.sync.Sink<u16>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(), str> needs {
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} {
+    let bind_res: Result<(), str> = try {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let _ = port_sink.try_send(move port)
+        std.sync.Sink.close(port_sink)
+        let cfg = dagblood.console.ConsoleConfig { bind_addr: "127.0.0.1:$port", db_path: ":memory:" }
+        let serve_res: Result<(), str> = try {
+            provide {
+                tls.Disabled,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                sql.sqlite.Memory,
+                dagblood.console.LiveConfig(cfg),
+                dagblood.api.DagBloodApp,
+            } {
+                dagblood.store.migrate()?
+                let wf = "{\"name\":\"mcp-loop-wf\",\"steps\":[{\"id\":\"done\",\"task\":\"noop\"}]}"
+                let _ = dagblood.engine.register_workflow(wf, "test", 1_000)?
+                let opts = http.ServeOptions { addr: http.LOOPBACK, tick_ms: .Some(20) }
+                http.serve_on(listener, opts, { _ =>
+                    let done = std.sync.Shared.with(stop, { f => f.load(std.sync.Ordering.Acquire) })
+                    if done { http.TickAction.Stop } else { http.TickAction.Continue }
+                })?
+            }
+            .Ok(())
+        } catch {
+            _ => .Err("dagblood mcp loopback failed"),
+        }
+        serve_res
+    } catch {
+        io_err => .Err("dagblood mcp bind failed: $io_err"),
+    }
+    std.sync.Sink.close(port_sink)
+    std.sync.Sink.release(move port_sink)
+    std.sync.Shared.release_atomic(move stop)
+    bind_res
+}
+
+test "mcp_testing_pair_dual_era_catalog_and_annotations" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        dagblood.store.migrate()?
+        let catalog = dagblood.mcp.build_mcp_catalog()?
+        let sess_cfg = dagblood.mcp.build_mcp_session_config()
+
+        // 2026-07-28 modern stateless discovery + tool annotations.
+        let srv_modern = mcp.Session.new(sess_cfg.clone(), catalog.clone())?
+        let cli_modern = mcp.client.Client.new(mcp.client.Client.Config {
+            mode: .Modern,
+            ..mcp.client.Client.Config.new("pair-test", "1.0.0")
+        })?
+        let pair_m = mcp.testing.Pair.new(move cli_modern, move srv_modern)
+        let _ = pair_m.client.list_tools_page()?
+        let res_m = pair_m.pump()
+        let saw_tools_m = false
+        for ev in res_m.client_events {
+            if ev is .Response { response: .Tools { page }, .. } {
+                assert page.tools.len() >= 5
+                let found_list = false
+                let found_appr = false
+                for t in page.tools {
+                    if t.name == "workflows.list" {
+                        found_list = t.annotations is .Some(a) && a.read_only_hint == .Some(true)
+                    }
+                    if t.name == "approvals.resolve" {
+                        found_appr = t.annotations is .Some(a) && a.destructive_hint == .Some(true)
+                    }
+                }
+                assert found_list && found_appr
+                saw_tools_m = true
+            }
+        }
+        assert saw_tools_m
+
+        // 2025-11-25 legacy handshake era.
+        let srv_legacy = mcp.Session.new(sess_cfg, catalog)?
+        let cli_legacy = mcp.client.Client.new(mcp.client.Client.Config {
+            mode: .Legacy,
+            ..mcp.client.Client.Config.new("pair-legacy", "1.0.0")
+        })?
+        let pair_l = mcp.testing.Pair.new(move cli_legacy, move srv_legacy)
+        let _ = pair_l.client.start()?
+        let res_l = pair_l.pump()
+        let saw_ready = false
+        for ev in res_l.client_events {
+            if ev is .Ready { version, era, .. } {
+                assert version == "2025-11-25"
+                assert era is .Handshake
+                saw_ready = true
+            }
+        }
+        assert saw_ready
+    }
+}
+
+test "mcp_http_client_talks_to_dagblood_post_mcp_modern_and_legacy" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.Dns.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move port_ch)
+        let port_sink = port_ch.sink()
+        defer std.sync.Sink.release(move port_sink)
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        scope {
+            let srv = fork { serve_dagblood_mcp_loopback(std.sync.Sink.share(port_sink), std.sync.Shared.share(stop_flag)) }
+            defer {
+                std.sync.Shared.with(stop_flag, { f => f.store(true, std.sync.Ordering.Release) })
+                assert std.tasks.Task.join_ok(move srv) is .Ok(_)
+            }
+            let port = port_ch.recv()?
+            let endpoint = "http://127.0.0.1:$port/mcp"
+
+            // Modern Auto negotiation (2026-07-28 via server/discover).
+            let auto_cfg = mcp.http.Client.Config {
+                endpoint: endpoint.clone(),
+                client: mcp.client.Client.Config {
+                    mode: .Auto,
+                    ..mcp.client.Client.Config.new("e2e-auto", "1.0.0")
+                },
+                retry: mcp.client.RetryPolicy.disabled(),
+            }
+            let auto_cli = mcp.http.Client.connect(move auto_cfg)?
+            defer auto_cli.close()
+            assert auto_cli.protocol_version() == .Some("2026-07-28")
+            let auto_tools = auto_cli.list_tools()?
+            assert auto_tools.len() >= 5
+            let wf_list_out = auto_cli.call_tool("workflows.list", .None)?
+            match wf_list_out {
+                .Complete { result } => {
+                    assert !result.is_error
+                    assert result.structured is .Some(sv) && sv.as_str().contains("mcp-loop-wf")
+                }
+                _ => assert false,
+            }
+            let args_obj = mcp.JsonObject.parse("{\"workflow\":\"mcp-loop-wf\",\"input\":{\"x\":1}}")?
+            let start_out = auto_cli.call_tool("workflows.start", .Some(move args_obj))?
+            match start_out {
+                .Complete { result } => {
+                    assert !result.is_error
+                    assert result.structured is .Some(sv) && sv.as_str().contains("mcp-loop-wf")
+                }
+                _ => assert false,
+            }
+
+            // Legacy handshake negotiation (2025-11-25 with Mcp-Session-Id).
+            let leg_cfg = mcp.http.Client.Config {
+                endpoint,
+                client: mcp.client.Client.Config {
+                    mode: .Legacy,
+                    ..mcp.client.Client.Config.new("e2e-legacy", "1.0.0")
+                },
+                retry: mcp.client.RetryPolicy.disabled(),
+            }
+            let leg_cli = mcp.http.Client.connect(move leg_cfg)?
+            defer leg_cli.close()
+            assert leg_cli.protocol_version() == .Some("2025-11-25")
+            assert leg_cli.session_id() is .Some(_)
+            let leg_tools = leg_cli.list_tools()?
+            assert leg_tools.len() >= 5
+            let runs_out = leg_cli.call_tool("runs.list", .None)?
+            match runs_out {
+                .Complete { result } => {
+                    assert !result.is_error
+                    assert result.structured is .Some(sv) && sv.as_str().contains("mcp-loop-wf")
+                }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "sqlite_export_db_bytes_and_open_bytes_roundtrip" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let image: Vec<u8> = provide { sql.sqlite.Memory } {
+            dagblood.store.migrate()?
+            let wf = "{\"name\":\"snap-wf\",\"steps\":[{\"id\":\"s1\",\"task\":\"t1\"}]}"
+            assert dagblood.engine.register_workflow(wf, "test", 1_000)? is .Ok(_)
+            let run_res = dagblood.engine.start_run(dagblood.engine.StartRunRequest {
+                workflow_name: "snap-wf",
+                input_json: "{\"ok\":true}",
+                actor: "test",
+            }, 1_001)?
+            assert run_res is .Ok(_)
+            dagblood.store.export_db_bytes()?
+        }
+        assert !image.is_empty()
+        provide { sql.sqlite.OpenBytes(move image, sql.sqlite.MemoryOptions {}) } {
+            assert dagblood.store.count_table("workflow_defs")? == 1
+            assert dagblood.store.count_table("runs")? == 1
+            assert dagblood.store.count_table("events")? >= 1
+            let wf_name = sql"SELECT name FROM workflow_defs LIMIT 1".scalar<str>()?
+            assert wf_name == "snap-wf"
+        }
+    }
+}

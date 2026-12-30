@@ -15,7 +15,7 @@ layer AcmBasicCfg: dagblood.console.RuntimeConfig {
         dagblood.console.ConsoleConfig {
             bind_addr: "0.0.0.0:8080",
             db_path: ":memory:",
-            password: "secret",
+            password: std.Redacted.new("secret"),
         }
     }
 }
@@ -185,9 +185,9 @@ test "acm_core_rest_routes_mutations_and_auth_matrix" {
     }
 
     // Dual-mode misconfigured check_auth returns 503; invalid Basic auth returns 401.
-    let dual = dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: "secret", trust_forwarded_auth: true }
+    let dual = dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: std.Redacted.new("secret"), trust_forwarded_auth: true }
     assert dagblood.console.check_auth(dual, .None, .None) is .Err((503, _))
-    let basic_cfg = dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: "secret" }
+    let basic_cfg = dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: std.Redacted.new("secret") }
     assert dagblood.console.check_auth(basic_cfg, .Some("Bearer tok"), .None) is .Err((401, _))
     assert dagblood.console.check_auth(basic_cfg, .Some("Basic !!!"), .None) is .Err((401, _))
     assert dagblood.console.check_auth(basic_cfg, .Some("Basic b3A6d3Jvbmc="), .None) is .Err((401, _))

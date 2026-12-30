@@ -24,7 +24,7 @@ layer StreamsBasicCfg: dagblood.console.RuntimeConfig {
         dagblood.console.ConsoleConfig {
             bind_addr: "0.0.0.0:8080",
             db_path: ":memory:",
-            password: "secret",
+            password: std.Redacted.new("secret"),
         }
     }
 }

@@ -1,6 +1,6 @@
 Package {
     name: "dagblood_cli"
-    version: "0.6.4"
+    version: "0.7.0"
     entry: "dagblood_cli.main"
     deps: [
         Dep { name: "dagblood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
@@ -10,5 +10,6 @@ Package {
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
 }

@@ -32,50 +32,52 @@ pub fn main() -> u8 needs {
         }
     }
 
-    match pos[0] {
-        "demo" => {
-            try { dagblood_cli.demo.run_demo()?; 0u8 } catch {
-                std.sys.IoError { path, kind, .. } => {
-                    std.sys.Stdio.eprintln("demo io error on $path: $kind")
-                    1u8
-                }
-                e => {
-                    std.sys.Stdio.eprintln("demo error: $e")
-                    1u8
-                }
-            }
-        }
-        "init" => {
-            if pos.len() < 2 {
-                std.sys.Stdio.eprintln("usage: dagblood init <name>")
-                return 1u8
-            }
-            try { dagblood_cli.cli.init_project(pos[1])?; 0u8 } catch {
-                e => {
-                    std.sys.Stdio.eprintln("init error: $e")
-                    1u8
+    provide { tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        match pos[0] {
+            "demo" => {
+                try { dagblood_cli.demo.run_demo()?; 0u8 } catch {
+                    std.sys.IoError { path, kind, .. } => {
+                        std.sys.Stdio.eprintln("demo io error on ${std.text.escape_term_hazards(path)}: $kind")
+                        1u8
+                    }
+                    e => {
+                        std.sys.Stdio.eprintln("demo error: ${std.text.escape_term_hazards("$e")}")
+                        1u8
+                    }
                 }
             }
-        }
-        "doctor" => run_doctor_cli(args)
-        "serve" => {
-            match parse_serve_config(args) {
-                .Ok(scfg) => provide { std.tasks.PoolTasks } { run_serve(scfg) }
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln("config error: $msg")
-                    1u8
+            "init" => {
+                if pos.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: dagblood init <name>")
+                    return 1u8
+                }
+                try { dagblood_cli.cli.init_project(pos[1])?; 0u8 } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("init error: ${std.text.escape_term_hazards("$e")}")
+                        1u8
+                    }
                 }
             }
-        }
-        "tool" if pos.len() >= 2 && pos[1] == "invoke" => {
-            let env_server = (std.sys.Env.var("DAGBLOOD_SERVER") ?? "").trim().clone()
-            if dagblood_cli.cli.has_explicit_flag(args, "--server") || !env_server.is_empty() {
-                run_remote_cli(args, pos)
-            } else {
-                run_local_tool_invoke(args, pos)
+            "doctor" => run_doctor_cli(args)
+            "serve" => {
+                match parse_serve_config(args) {
+                    .Ok(scfg) => provide { std.tasks.PoolTasks } { run_serve(scfg) }
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("config error: ${std.text.escape_term_hazards(msg)}")
+                        1u8
+                    }
+                }
             }
+            "tool" if pos.len() >= 2 && pos[1] == "invoke" => {
+                let env_server = (std.sys.Env.var("DAGBLOOD_SERVER") ?? "").trim().clone()
+                if dagblood_cli.cli.has_explicit_flag(args, "--server") || !env_server.is_empty() {
+                    run_remote_cli(args, pos)
+                } else {
+                    run_local_tool_invoke(args, pos)
+                }
+            }
+            _ => run_remote_cli(args, pos)
         }
-        _ => run_remote_cli(args, pos)
     }
 }
 
@@ -89,13 +91,13 @@ priv fn exit_u8(code: i32) -> u8 {
     }
 }
 
-priv fn run_local_tool_invoke(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn run_local_tool_invoke(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let db_path = dagblood_cli.cli.flag_or_env(args, "--db", "DAGBLOOD_DB", "./dagblood.db")
     let env_val = (std.sys.Env.var("DAGBLOOD_ENV") ?? "").trim().clone()
     try {
         dagblood.store.ensure_db_file_mode(db_path)?
         let is_mem = db_path == ":memory:" || db_path.starts_with("file:")
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), std.sys.SystemFs, tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), std.sys.SystemFs } {
             dagblood.store.configure_connection_pragmas(is_mem)
             dagblood.store.migrate()?
             seed_app_settings()?
@@ -105,11 +107,11 @@ priv fn run_local_tool_invoke(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.s
         }
     } catch {
         std.sys.IoError { path, kind, .. } => {
-            std.sys.Stdio.eprintln("tool invoke io error on $path: $kind")
+            std.sys.Stdio.eprintln("tool invoke io error on ${std.text.escape_term_hazards(path)}: $kind")
             1u8
         }
         e => {
-            std.sys.Stdio.eprintln("tool invoke error: $e")
+            std.sys.Stdio.eprintln("tool invoke error: ${std.text.escape_term_hazards("$e")}")
             1u8
         }
     }
@@ -130,7 +132,7 @@ priv fn build_console_config_raw(args: Vec<str>) -> (dagblood.console.ConsoleCon
     let cfg = dagblood.console.ConsoleConfig {
         bind_addr,
         db_path,
-        password,
+        password: std.Redacted.new(password),
         trust_forwarded_auth: trust_fwd,
         readonly,
         env,
@@ -212,28 +214,26 @@ priv fn run_doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env,
     }
     let code = try { dagblood_cli.cli.run_doctor(cfg, db_ok, tbl_count, db_detail)? } catch {
         e => {
-            std.sys.Stdio.eprintln("doctor error: $e")
+            std.sys.Stdio.eprintln("doctor error: ${std.text.escape_term_hazards("$e")}")
             1
         }
     }
     exit_u8(code)
 }
 
-priv fn run_remote_cli(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn run_remote_cli(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client } {
     let server = dagblood_cli.cli.flag_or_env(args, "--server", "DAGBLOOD_SERVER", "http://127.0.0.1:8080")
-    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let code = try { dagblood_cli.cli.run_remote(args, pos, server)? } catch {
-            std.sys.IoError { path, kind, .. } => {
-                std.sys.Stdio.eprintln("io error on $path: $kind")
-                1
-            }
-            e => {
-                std.sys.Stdio.eprintln("cli error connecting to $server: $e")
-                1
-            }
+    let code = try { dagblood_cli.cli.run_remote(args, pos, server)? } catch {
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("io error on ${std.text.escape_term_hazards(path)}: $kind")
+            1
         }
-        exit_u8(code)
+        e => {
+            std.sys.Stdio.eprintln("cli error connecting to ${std.text.escape_term_hazards(server)}: ${std.text.escape_term_hazards("$e")}")
+            1
+        }
     }
+    exit_u8(code)
 }
 
 
@@ -320,15 +320,15 @@ priv fn server_tick_once(
 ) -> http.TickAction needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Random, http.Client, http.SseHub, dagblood.api.SseBus } {
     let t = dagblood.store.now_ms()
     if (try dagblood.engine.tick_once(t)) is .Err(err) {
-        std.sys.Stdio.eprintln("tick_once error: $err")
+        std.sys.Stdio.eprintln("tick_once error: ${std.text.escape_term_hazards("$err")}")
     }
     if is_mem {
         if (try dagblood.engine.drain_host_tool_tasks(t, 4)) is .Err(err) {
-            std.sys.Stdio.eprintln("drain_host_tool_tasks error: $err")
+            std.sys.Stdio.eprintln("drain_host_tool_tasks error: ${std.text.escape_term_hazards("$err")}")
         }
     }
     if (try dagblood.api.publish_live_updates(t, false)) is .Err(err) {
-        std.sys.Stdio.eprintln("publish_live_updates error: $err")
+        std.sys.Stdio.eprintln("publish_live_updates error: ${std.text.escape_term_hazards("$err")}")
     }
     http.TickAction.Continue
 }
@@ -351,9 +351,9 @@ priv fn wait_for_tool_wake(last_seq: u64, backoff_ms: i64) -> (u64, i64) needs {
 priv fn host_tool_drainer_loop(
     db_path: str,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, http.SseHub, dagblood.api.SseBus } {
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, http.SseHub, dagblood.api.SseBus } {
     try {
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             dagblood.store.configure_connection_pragmas(false)
             loop (backoff: i64 = dagblood.wakeup.BACKOFF_MIN_MS, seen_wake: u64 = dagblood.api.SseBus.tool_wake_seq()) {
                 let done = std.sync.Shared.with(stop, { flag => flag.load(std.sync.Ordering.Acquire) })
@@ -363,13 +363,13 @@ priv fn host_tool_drainer_loop(
                 let drained = match (try dagblood.engine.drain_host_tool_tasks(dagblood.store.now_ms(), 4)) {
                     .Ok(n) => n
                     .Err(err) => {
-                        std.sys.Stdio.eprintln("host tool drainer error: $err")
+                        std.sys.Stdio.eprintln("host tool drainer error: ${std.text.escape_term_hazards("$err")}")
                         0
                     }
                 }
                 if drained > 0 {
                     if (try dagblood.api.publish_live_updates(dagblood.store.now_ms(), false)) is .Err(err) {
-                        std.sys.Stdio.eprintln("host tool publish_live_updates error: $err")
+                        std.sys.Stdio.eprintln("host tool publish_live_updates error: ${std.text.escape_term_hazards("$err")}")
                     }
                     continue(dagblood.wakeup.BACKOFF_MIN_MS, dagblood.api.SseBus.tool_wake_seq())
                 }
@@ -378,12 +378,12 @@ priv fn host_tool_drainer_loop(
             }
         }
     } catch {
-        err => std.sys.Stdio.eprintln("host tool drainer failed to open db: $err")
+        err => std.sys.Stdio.eprintln("host tool drainer failed to open db: ${std.text.escape_term_hazards("$err")}")
     }
     std.sync.Shared.release_atomic(move stop)
 }
 
-priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, tls.Tls } {
     let cfg = scfg.console
     let is_mem = cfg.db_path == ":memory:" || cfg.db_path.starts_with("file:")
     let auth_label = if scfg.auth_mode == "disabled" {
@@ -398,7 +398,6 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
             sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }),
             dagblood.console.LiveConfig(cfg),
             std.sys.SystemFs,
-            tls.Unaudited,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             http.SseHub.Memory(http.SseHubConfig {}),
@@ -412,7 +411,7 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
             dagblood.store.migrate()?
             dagblood.console.seed_app_settings_from_config(cfg)?
             if dagblood.mcp.sync_mcp_servers_to_tools(cfg.mcp_servers_json, "env:mcp", dagblood.store.now_ms())? is .Err(e) {
-                std.sys.Stdio.eprintln("failed to project DAGBLOOD_MCP_SERVERS: ${e.message}")
+                std.sys.Stdio.eprintln("failed to project DAGBLOOD_MCP_SERVERS: ${std.text.escape_term_hazards(e.message)}")
                 return 1u8
             }
             let _ = dagblood.store.ensure_db_file_mode(cfg.db_path)?
@@ -464,9 +463,9 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
                     if serve_rc_dup {
                         std.sys.Stdio.eprintln("server route conflict: duplicate route")
                     } else if !serve_io_path.is_empty() {
-                        std.sys.Stdio.eprintln("server io error on $serve_io_path")
+                        std.sys.Stdio.eprintln("server io error on ${std.text.escape_term_hazards(serve_io_path)}")
                     } else {
-                        std.sys.Stdio.eprintln("server error: $serve_err_msg")
+                        std.sys.Stdio.eprintln("server error: ${std.text.escape_term_hazards(serve_err_msg)}")
                     }
                     return 1u8
                 }
@@ -475,7 +474,7 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
         }
     } catch {
         std.sys.IoError { path, kind, .. } => {
-            std.sys.Stdio.eprintln("server io error on $path: $kind")
+            std.sys.Stdio.eprintln("server io error on ${std.text.escape_term_hazards(path)}: $kind")
             1u8
         }
         http.RouteConflict.Duplicate => {

@@ -258,7 +258,7 @@ test "console readonly rejects mutations but allows preview" {
 }
 
 test "console basic and forward auth checks" {
-    let basic_cfg = dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: "secret" }
+    let basic_cfg = dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", password: std.Redacted.new("secret") }
     assert dagblood.console.check_auth(basic_cfg, .None, .None) is .Err(_)
     // "op:secret" base64 = "b3A6c2VjcmV0"
     assert dagblood.console.check_auth(basic_cfg, .Some("Basic b3A6c2VjcmV0"), .None) is .Ok("op")
@@ -630,7 +630,7 @@ layer GovBasicAuthCfg: dagblood.console.RuntimeConfig {
         dagblood.console.ConsoleConfig {
             bind_addr: "0.0.0.0:8080",
             db_path: ":memory:",
-            password: "secret",
+            password: std.Redacted.new("secret"),
         }
     }
 }

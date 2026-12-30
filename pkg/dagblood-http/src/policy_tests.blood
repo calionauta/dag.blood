@@ -145,7 +145,7 @@ priv fn collect_mw_stages(run_id: str) -> Vec<str> needs { sql.Db } fails { sql.
     move out
 }
 
-priv fn test_order_effects_and_replay() needs { sql.Db, std.sys.Random, http.Client, http.ClientStubCtrl } fails { sql.Error } {
+priv fn test_order_effects_and_replay() needs { sql.Db, std.sys.Random, http.Client, http.ClientStubCtrl, std.sys.Clock } fails { sql.Error } {
     // Seed secret for redaction + secret_scopes test
     let canary = "CANARY_POL_SECRET_4422"
     let _ = dagblood.secrets.create_secret("prod/pol-key", canary, "admin", 2000)?

@@ -84,9 +84,7 @@ pub struct ErrorDto {
 
 /// Convert a byte slice into a lossy UTF-8 string.
 pub fn bytes_to_str(xs: [u8]) -> str {
-    let b = std.text.Builder.new()
-    b.push_utf8_lossy(xs)
-    b.finish()
+    dagblood.text.bytes_to_str(xs)
 }
 
 /// Build a JSON HTTP response with UTF-8 content type.

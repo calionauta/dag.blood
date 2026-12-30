@@ -1,0 +1,276 @@
+namespace dagblood.tests
+
+priv struct StubHttpRoute {
+    path: str,
+    status: u16,
+    body: str,
+    content_type: str,
+}
+
+priv struct StubMcpRoute {
+    path: str,
+    reply_json: str,
+    server: mcp.http.Server,
+}
+
+/// Shared state for `McpStubClient` supporting both plain HTTP stub routes and real `mcp.http.Server` endpoints.
+pub struct McpStubState {
+    priv cap: http.BodyMintCap,
+    priv slots: Vec<Option<Vec<u8>>>,
+    priv requests: Vec<http.ClientRequest>,
+    priv http_routes: Vec<StubHttpRoute>,
+    priv mcp_routes: Vec<StubMcpRoute>,
+}
+
+/// Construct a real dual-era `mcp.http.Server` exposing a single tool with a fixed JSON reply.
+pub fn make_test_mcp_server(tool_name: str, description: str) -> mcp.http.Server fails { mcp.Error, mcp.http.Error } {
+    let tool = mcp.Tool.new(tool_name.clone(), description.clone(), mcp.Schema.empty_object())
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: [tool] })?
+    let cfg = mcp.http.Server.Config {
+        session: mcp.Session.Config.new("mock-mcp", "1.0.0"),
+        origin: .AllowAny,
+        require_standard_headers: .IfPresent,
+        era: .Dual,
+    }
+    mcp.http.Server.new(move cfg, move catalog)?
+}
+
+/// Create a fresh shared `McpStubState` backed by a unique `http.BodyMintCap`.
+pub fn mcp_stub_new() -> std.sync.Shared<std.sync.Mutex<McpStubState>> {
+    std.sync.Shared.new_mutex<McpStubState>(McpStubState {
+        cap: http.next_client_issuer(),
+        slots: [],
+        requests: [],
+        http_routes: [],
+        mcp_routes: [],
+    })
+}
+
+/// Register a plain HTTP stub route matched by exact URL path.
+pub fn mcp_stub_add_http(
+    state: std.sync.Shared<std.sync.Mutex<McpStubState>>,
+    path: str,
+    status: u16,
+    body: str,
+    content_type: str = "application/json",
+) {
+    std.sync.Shared.with_mutex<McpStubState, ()>(state) { mut st =>
+        st.http_routes.push(StubHttpRoute { path: path.clone(), status, body: body.clone(), content_type: content_type.clone() })
+    }
+}
+
+/// Register an MCP endpoint backed by a real dual-era `mcp.http.Server`.
+pub fn mcp_stub_add_server(
+    state: std.sync.Shared<std.sync.Mutex<McpStubState>>,
+    path: str,
+    tool_name: str,
+    reply_json: str,
+) fails { mcp.Error, mcp.http.Error } {
+    let server = make_test_mcp_server(tool_name, "mock test tool")?
+    std.sync.Shared.with_mutex<McpStubState, ()>(state) { mut st =>
+        st.mcp_routes.push(StubMcpRoute { path: path.clone(), reply_json: reply_json.clone(), server })
+    }
+}
+
+/// Return a snapshot of all recorded outbound `http.ClientRequest`s.
+pub fn mcp_stub_requests(state: std.sync.Shared<std.sync.Mutex<McpStubState>>) -> Vec<http.ClientRequest> {
+    std.sync.Shared.with_mutex<McpStubState, Vec<http.ClientRequest>>(state) { mut st =>
+        let out: Vec<http.ClientRequest> = []
+        for i in 0..st.requests.len() {
+            out.push(st.requests[i].clone())
+        }
+        move out
+    }
+}
+
+/// Return the number of outbound HTTP requests observed by `McpStubClient`.
+pub fn mcp_stub_req_count(state: std.sync.Shared<std.sync.Mutex<McpStubState>>) -> u64 {
+    std.sync.Shared.with_mutex<McpStubState, u64>(state) { mut st =>
+        st.requests.len()
+    }
+}
+
+priv fn mcp_stub_path_of(url: str) -> str {
+    try {
+        std.url.parse(url)?.path
+    } catch {
+        std.Malformed { .. } => "/",
+    }
+}
+
+priv fn mcp_stub_body_bytes(b: http.ClientBody) -> Vec<u8> {
+    match b {
+        .Json { data } => std.bytes.of_str(data)
+        .Text { data } => std.bytes.of_str(data)
+        .Bytes { data } => data.clone()
+        .Empty => []
+    }
+}
+
+priv fn mcp_stub_headers_from_req(req: http.ClientRequest) -> Vec<mcp.http.Header> {
+    let out: Vec<mcp.http.Header> = []
+    for entry in req.headers.entries() {
+        let val = std.text.from_utf8_slice(entry.value.view_of()) ?? ""
+        let hdr_opt: Option<mcp.http.Header> = try mcp.http.Header.new(entry.name.clone(), val)
+        if hdr_opt is .Some(h) {
+            out.push(move h)
+        }
+    }
+    move out
+}
+
+priv fn mcp_stub_copy_headers(src: [mcp.http.Header]) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    for i in 0..src.len() {
+        let _ = try out.append(src[i].name, src[i].value)
+    }
+    out
+}
+
+priv fn mcp_stub_dispatch_server(
+    mut route: StubMcpRoute,
+    req: http.ClientRequest,
+) -> (u16, http.ClientHeaders, Vec<u8>) {
+    let method = mcp.http.from_http_method(req.method)
+    let mcp_req = mcp.http.Request {
+        method,
+        headers: mcp_stub_headers_from_req(req),
+        body: mcp_stub_body_bytes(req.body),
+    }
+    let outcome = try { route.server.handle(mcp_req, 1_000_000u64, .Some("mcp-stub-session"))? } catch {
+        mcp.http.Error { message, .. } => {
+            let hdrs = http.ClientHeaders.new()
+            let _ = try hdrs.set("Content-Type", "application/json")
+            return (500u16, hdrs, std.bytes.of_str("{\"error\":\"mcp_stub_failed\",\"message\":${dagblood.json.quote(message)}}"))
+        }
+    }
+    let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+    if event is .Some(.CallTool { .. }) {
+        if stream_id is .Some(sid) {
+            let structured: Option<mcp.JsonValue> = try { .Some(mcp.JsonValue.parse(route.reply_json)?) } catch {
+                mcp.Error { .. } => .None
+            }
+            let res = mcp.Tool.Result {
+                content: [.Text { text: route.reply_json.clone() }],
+                structured,
+            }
+            let _ = route.server.reply_tool(sid, move res)
+        }
+    }
+    let mcp.http.Response { status, headers, body } = move response
+    match move body {
+        .Empty => (status, mcp_stub_copy_headers(headers.view_of()), [])
+        .Json { bytes } => {
+            let hdrs = mcp_stub_copy_headers(headers.view_of())
+            if !hdrs.contains("Content-Type") {
+                let _ = try hdrs.set("Content-Type", "application/json")
+            }
+            (status, hdrs, move bytes)
+        }
+        .Sse { stream_id, initial } => {
+            if route.server.take_json_reply(stream_id) is .Some(raw) {
+                let hdrs = http.ClientHeaders.new()
+                let _ = try hdrs.set("Content-Type", "application/json")
+                return (200u16, hdrs, move raw)
+            }
+            let frames = route.server.take_stream_frames(stream_id)
+            if !frames.finished {
+                let _ = route.server.finish_stream(stream_id)
+            }
+            let buf = move initial
+            buf.append_move(move frames.bytes)
+            (status, mcp_stub_copy_headers(headers.view_of()), move buf)
+        }
+    }
+}
+
+priv fn mcp_stub_handle_open(
+    mut st: McpStubState,
+    req: http.ClientRequest,
+) -> http.OpenedResponse {
+    st.requests.push(req.clone())
+    let path = mcp_stub_path_of(req.url)
+    for i in 0..st.mcp_routes.len() {
+        if st.mcp_routes[i].path == path {
+            let (status, hdrs, body) = mcp_stub_dispatch_server(mut st.mcp_routes[i], req)
+            let slot = st.slots.len().to_u32()
+            st.slots.push(.Some(move body))
+            let handle = http.BodyHandle.mint(st.cap, slot, 1u32)
+            return http.OpenedResponse.new(status, move hdrs, move handle)
+        }
+    }
+    for i in 0..st.http_routes.len() {
+        if st.http_routes[i].path == path {
+            let r = st.http_routes[i]
+            let hdrs = http.ClientHeaders.new()
+            let _ = try hdrs.set("Content-Type", r.content_type)
+            let slot = st.slots.len().to_u32()
+            st.slots.push(.Some(std.bytes.of_str(r.body)))
+            let handle = http.BodyHandle.mint(st.cap, slot, 1u32)
+            return http.OpenedResponse.new(r.status, move hdrs, move handle)
+        }
+    }
+    let slot = st.slots.len().to_u32()
+    st.slots.push(.Some(std.bytes.of_str("not found")))
+    let handle = http.BodyHandle.mint(st.cap, slot, 1u32)
+    http.OpenedResponse.new(404u16, http.ClientHeaders.new(), move handle)
+}
+
+/// Offline `http.Client` layer dispatching HTTP stub routes and real `mcp.http.Server` endpoints.
+pub layer McpStubClient(
+    state: std.sync.Shared<std.sync.Mutex<McpStubState>>,
+): http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sync.Shared.with_mutex<McpStubState, http.OpenedResponse>(state) { mut st =>
+            mcp_stub_handle_open(mut st, req)
+        }
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = max_bytes
+        std.sync.Shared.with_mutex<McpStubState, http.ClientBodyChunk>(state) { mut st =>
+            let .Some((slot, _gen)) = http.BodyHandle.parts(st.cap, handle) else {
+                return http.ClientBodyChunk { data: [], done: true }
+            }
+            let idx = slot.to_u64()
+            if idx >= st.slots.len() {
+                return http.ClientBodyChunk { data: [], done: true }
+            }
+            let data = std.mem.replace(mut st.slots[idx], .None) ?? []
+            http.ClientBodyChunk { data, done: true }
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        std.sync.Shared.with_mutex<McpStubState, ()>(state) { mut st =>
+            let _ = http.BodyHandle.unpack(st.cap, move handle)
+        }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for i in 0..reqs.len() {
+            let req = reqs[i]
+            let opened = std.sync.Shared.with_mutex<McpStubState, http.OpenedResponse>(state) { mut st =>
+                mcp_stub_handle_open(mut st, req.clone())
+            }
+            let (status, headers, handle) = opened.into_parts()
+            let body = std.sync.Shared.with_mutex<McpStubState, Vec<u8>>(state) { mut st =>
+                let parts = http.BodyHandle.unpack(st.cap, move handle)
+                let .Some((slot, _gen)) = parts else { return [] }
+                let idx = slot.to_u64()
+                if idx >= st.slots.len() { return [] }
+                std.mem.replace(mut st.slots[idx], .None) ?? []
+            }
+            out.push(.Ok(http.ClientResponse {
+                status,
+                headers,
+                body,
+                method: req.method,
+                url: req.url.clone(),
+            }))
+        }
+        move out
+    }
+}

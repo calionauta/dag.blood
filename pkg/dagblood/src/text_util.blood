@@ -48,3 +48,48 @@ pub fn to_lower_ascii(s: str) -> str {
     out.push_utf8_lossy(buf.view_of())
     out.finish()
 }
+
+/// Convert a byte slice into a lossy UTF-8 string.
+pub fn bytes_to_str(xs: [u8]) -> str {
+    let b = std.text.Builder.new()
+    b.push_utf8_lossy(xs)
+    b.finish()
+}
+
+/// Validate an HTTP(S) URL: reject empty/control/whitespace bytes, empty authority (`http:///path`),
+/// non-http(s) schemes, and malformed URLs via `std.url.parse`.
+pub fn check_http_url(url: str) -> Result<(), str> {
+    if url.is_empty() {
+        return .Err("url must not be empty")
+    }
+    for b in std.bytes.of_str(url).view_of() {
+        if b <= 32u8 || b == 127u8 {
+            return .Err("url must not contain whitespace or control characters")
+        }
+    }
+    let after_scheme = if url.starts_with("http://") {
+        url[7..url.len()]
+    } else if url.starts_with("https://") {
+        url[8..url.len()]
+    } else {
+        return .Err("url must start with http:// or https:// (shell/stdio/file URLs are forbidden)")
+    }
+    if after_scheme.is_empty()
+        || after_scheme.starts_with("/")
+        || after_scheme.starts_with("?")
+        || after_scheme.starts_with("#")
+        || after_scheme.starts_with(":") {
+        return .Err("url must include a non-empty host")
+    }
+    let parsed = try { std.url.parse(url)? } catch {
+        std.Malformed { .. } => return .Err("url must be a valid http:// or https:// URL"),
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return .Err("url must use http:// or https://")
+    }
+    if parsed.host.is_empty() {
+        return .Err("url must include a non-empty host")
+    }
+    .Ok(())
+}
+

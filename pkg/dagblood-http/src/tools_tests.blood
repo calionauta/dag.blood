@@ -80,6 +80,12 @@ priv fn assert_no_tool_canary_in_db(canary: str) needs { sql.Db } fails { sql.Er
 test "tools_pinned_version_isolation_and_unknown_fails_fast" {
     let canary = "CANARY_TOOL_SECRET_9911"
 
+    let stub = mcp_stub_new()
+    defer std.sync.Shared.release_mutex(move stub)
+    mcp_stub_add_http(stub, "/v1/greet", 200u16, "{\"version\":\"v1\",\"msg\":\"hello-from-v1\",\"echo\":\"$canary\"}")
+    mcp_stub_add_http(stub, "/v2/greet", 200u16, "{\"version\":\"v2\",\"msg\":\"hello-from-v2\"}")
+    mcp_stub_add_server(stub, "/mcp", "add", "{\"sum\":7}")?
+
     provide {
         std.sys.Clock.Live,
         std.sys.Random.Live,
@@ -90,17 +96,12 @@ test "tools_pinned_version_isolation_and_unknown_fails_fast" {
         std.sys.TlsRoots.Live,
         std.sys.Stdio.Capture,
         http.DnsLookup,
-        http.Client.Stub(http.ClientStubConfig.empty()),
+        McpStubClient(stub),
         sql.sqlite.Memory,
         ToolsLoopbackCfg,
         dagblood.api.DagBloodApp,
     } {
         dagblood.store.migrate()?
-
-        // Stub outbound HTTP and MCP endpoints so version isolation, headers, and JSON-RPC bodies are verified strictly.
-        http.ClientStubCtrl.on_post("/v1/greet", 200, "{\"version\":\"v1\",\"msg\":\"hello-from-v1\",\"echo\":\"$canary\"}")
-        http.ClientStubCtrl.on_post("/v2/greet", 200, "{\"version\":\"v2\",\"msg\":\"hello-from-v2\"}")
-        http.ClientStubCtrl.on_post("/mcp", 200, "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"sum\":7}}")
 
         // 1. Disallowed host shell transports must fail fast with 400 and persist zero rows.
         let bad_transports = ["shell", "exec", "bash", "sh", "cmd", "powershell", "subprocess"]
@@ -170,7 +171,7 @@ test "tools_pinned_version_isolation_and_unknown_fails_fast" {
         assert !tools_body_str(denied_inv).contains(canary)
         assert sql"SELECT count(*) FROM events WHERE event_type = ${"secret.revealed"}".scalar<i64>()? == 0
         assert sql"SELECT count(*) FROM events WHERE event_type = ${"policy.deny"}".scalar<i64>()? >= 1
-        assert http.ClientStubCtrl.request_count() == 0
+        assert mcp_stub_req_count(stub) == 0
 
         // Grant tool:invoke on greeter AND secret:reveal on api/tok.
         assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : greeter\",\"actor\":\"admin\"}").status == 201
@@ -186,7 +187,7 @@ test "tools_pinned_version_isolation_and_unknown_fails_fast" {
         let run_id = run_j.str_or("id", "")
 
         // Outbound request MUST have hit /v1/greet (never /v2/greet) with resolved secret header!
-        let reqs = http.ClientStubCtrl.requests()
+        let reqs = mcp_stub_requests(stub)
         assert reqs.len() == 1
         assert reqs[0].url == "http://mock.local/v1/greet"
         assert reqs[0].headers.get("Authorization") == .Some("Bearer $canary")
@@ -200,17 +201,19 @@ test "tools_pinned_version_isolation_and_unknown_fails_fast" {
         assert sql"SELECT count(*) FROM events WHERE event_type = ${"tool.invoked"}".scalar<i64>()? == 1
         assert_no_tool_canary_in_db(canary)?
 
-        // 5. MCP JSON-RPC 2.0 transport via POST /v1/tools/{name}/invoke.
+        // 5. MCP JSON-RPC 2.0 transport via POST /v1/tools/{name}/invoke using official mcp.http.Client.
         let mcp_reg = "{\"name\":\"calc\",\"version\":\"1.0.0\",\"transport_kind\":\"mcp\",\"commands\":{\"url\":\"http://mock.local/mcp\",\"tool_name\":\"add\"}}"
         assert http.call(.Post, "/v1/tools", "", mcp_reg).status == 201
         assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : calc\",\"actor\":\"admin\"}").status == 201
         let mcp_inv = http.call(.Post, "/v1/tools/calc/invoke", "", "{\"version\":\"1.0.0\",\"args\":{\"a\":3,\"b\":4},\"actor\":\"bot\"}")
         assert mcp_inv.status == 200
         assert tools_body_str(mcp_inv).contains("\"sum\":7")
-        let reqs2 = http.ClientStubCtrl.requests()
-        assert reqs2.len() == 2
+        let reqs2 = mcp_stub_requests(stub)
+        assert reqs2.len() == 3
         assert reqs2[1].url == "http://mock.local/mcp"
-        let mcp_sent = client_body_str(reqs2[1].body)
+        assert client_body_str(reqs2[1].body).contains("\"method\":\"server/discover\"")
+        assert reqs2[2].url == "http://mock.local/mcp"
+        let mcp_sent = client_body_str(reqs2[2].body)
         assert mcp_sent.contains("\"jsonrpc\":\"2.0\"")
         assert mcp_sent.contains("\"method\":\"tools/call\"")
         assert mcp_sent.contains("\"name\":\"add\"")
@@ -288,7 +291,7 @@ test "tools_pinned_version_isolation_and_unknown_fails_fast" {
             actor: "cli",
         }, 20_000)?
         assert inv9 is .Ok(_)
-        assert http.ClientStubCtrl.request_count() == 3
+        assert mcp_stub_req_count(stub) == 4
 
         // 10. Console /console/tools markers, labels, accessibility, datastar.lint, and zero canary plaintext.
         let tools_html = tools_body_str(http.call(.Get, "/console/tools"))
