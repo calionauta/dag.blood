@@ -72,11 +72,11 @@ pub fn bench_datastar_sse_writer(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     let kpis = sample_kpis()
     while b.step() {
-        let buf = std.text.Builder.new()
+        let buf = std.bytes.Bytes.new()
         let sig = dagblood.console.build_dash_signals_dto(kpis, 980, 1_700_000_000_000)
         datastar.patch_elements(mut buf, "<div id=\"kpi-runs\">120</div>")
         datastar.patch_signals(mut buf, std.json.encode<dagblood.console.DashSignalsDto>(sig))
-        acc = acc.wrapping_add(buf.finish().len())
+        acc = acc.wrapping_add(buf.into_vec().len())
     }
     acc
 }

@@ -1,6 +1,6 @@
 Package {
     name: "dagblood_cli"
-    version: "0.7.0"
+    version: "0.7.1"
     entry: "dagblood_cli.main"
     deps: [
         Dep { name: "dagblood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

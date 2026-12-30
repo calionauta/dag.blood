@@ -230,9 +230,9 @@ pub fn build_live_ds_buf(
     toast_msg: str,
     toast_err: bool,
     extra_signals_raw: str,
-) -> std.text.Builder needs { sql.Db } fails { sql.Error } {
+) -> std.bytes.Bytes needs { sql.Db } fails { sql.Error } {
     let parts = collect_live_ds_parts(prev_seq, now_ms, toast_msg, toast_err, extra_signals_raw)?
-    let buf = std.text.Builder.new()
+    let buf = std.bytes.Bytes.new()
     datastar.patch_elements(mut buf, parts.approvals_html)
     datastar.patch_elements(mut buf, parts.tasks_html)
     datastar.patch_elements(mut buf, parts.runs_html)
@@ -279,7 +279,7 @@ pub fn handle_ds_live(
         .None => 0
     }
     let w = build_live_ds_buf(prev_seq, now_ms, "", false, "")?
-    redacted_sse_resp(200, w.finish())?
+    redacted_sse_resp(200, w.into_str_lossy())?
 }
 
 /// Handle `POST /console/ds/*action` for all interactive Studio and row actions.
@@ -301,7 +301,7 @@ pub fn handle_ds_action(
         let tz = sig.str_or("trgTz", "UTC")
         match dagblood.cron.preview_times(expr, tz, now_ms, 5) {
             .Ok(times) => {
-                let buf = std.text.Builder.new()
+                let buf = std.bytes.Bytes.new()
                 let f = datastar.begin_patch_elements(mut buf)
                 f.push(mut buf, "<div id=\"cron-preview\" class=\"preview-box\" data-show=\"$$cronPreview !== ''\"><b>Next 5 fires (UTC, evaluated in ")
                 f.push_escaped(mut buf, tz)
@@ -314,7 +314,7 @@ pub fn handle_ds_action(
                 f.push(mut buf, "</div>")
                 f.finish(mut buf)
                 datastar.patch_signals(mut buf, "{\"cronPreview\":\"ok\"}")
-                return redacted_sse_resp(200, buf.finish())?
+                return redacted_sse_resp(200, buf.into_str_lossy())?
             }
             .Err(msg) => {
                 let body_sse = datastar.patch_signals_str("{\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote("Cron error: $msg")},\"_toastErr\":true}")
@@ -382,7 +382,7 @@ pub fn handle_ds_action(
     }
 
     let w = build_live_ds_buf(prev_seq, now_ms, toast_msg, toast_err, extra)?
-    redacted_sse_resp(200, w.finish())?
+    redacted_sse_resp(200, w.into_str_lossy())?
 }
 
 priv fn ds_exec_start_run(sig: dagblood.json.JsonVal, actor: str, now_ms: i64) -> (str, bool) needs { sql.Db, std.sys.Random } fails { sql.Error } {

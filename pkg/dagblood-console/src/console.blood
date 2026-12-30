@@ -301,7 +301,7 @@ pub fn ds_page_response(
             .with_content_type("text/html; charset=utf-8")
             .with_header("Content-Security-Policy", csp)
     }
-    let buf = std.text.Builder.new()
+    let buf = std.bytes.Bytes.new()
     let sync_str = "${fmt_hms_utc(now_ms)} UTC"
     datastar.patch_elements(mut buf, "<title id=\"doc-title\">${dagblood.html.esc(title)} · dagblood</title>")
     datastar.patch_elements(mut buf, "<h1 id=\"page-title\" data-effect=\"if($$title) document.title = $$title + ' · dagblood'\">${dagblood.html.esc(title)}</h1>")
@@ -312,7 +312,7 @@ pub fn ds_page_response(
         ""
     }
     datastar.patch_signals(mut buf, "{\"page\":${dagblood.json.quote(active)},\"title\":${dagblood.json.quote(title)},\"route\":${dagblood.json.quote(route)},\"lastSync\":${dagblood.json.quote(sync_str)}$extra_toast}")
-    let safe = dagblood.store.redact_text(buf.finish())?
+    let safe = dagblood.store.redact_text(buf.into_str_lossy())?
     http.Response.text(200, move safe)
         .with_content_type("text/event-stream; charset=utf-8")
         .with_header("Cache-Control", "no-cache")

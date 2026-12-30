@@ -22,19 +22,19 @@ Lock {
     LockedDep {
       name: "datastar"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.11.2"
-      ref: "refs/tags/v0.11.2"
-      commit: "d3d390393783286b9c43d089f610213d264bc686"
-      hash: "blake3:2fa5535fcce1394bc8f1c842f656a6bc3ab35f3925736439ef644e85a72d4cb9"
+      version: "0.12.0"
+      ref: "refs/tags/v0.12.0"
+      commit: "f681093c0e750bfd94edc0263c7662c648d0f843"
+      hash: "blake3:1bef8e35db0b5c1628a0b9d972942c9b4a82d85947765075885ee295cbe3c8af"
       path: "pkg/datastar"
     }
     LockedDep {
       name: "datastar.lint"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.11.2"
-      ref: "refs/tags/v0.11.2"
-      commit: "d3d390393783286b9c43d089f610213d264bc686"
-      hash: "blake3:b116649ba67b933684b9abd110325b15c57ff4b03289b13dc89e25da832badd4"
+      version: "0.12.0"
+      ref: "refs/tags/v0.12.0"
+      commit: "f681093c0e750bfd94edc0263c7662c648d0f843"
+      hash: "blake3:c8f2038e7a6344fb90fbc4e05a7747d943a973e785024a1dca3ce01f074f41a3"
       path: "pkg/lint"
       deps: ["datastar"]
       test_only: true
