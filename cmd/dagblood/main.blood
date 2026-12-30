@@ -95,7 +95,7 @@ priv fn run_local_tool_invoke(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.s
     try {
         dagblood.store.ensure_db_file_mode(db_path)?
         let is_mem = db_path == ":memory:" || db_path.starts_with("file:")
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), std.sys.SystemFs, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), std.sys.SystemFs, tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             dagblood.store.configure_connection_pragmas(is_mem)
             dagblood.store.migrate()?
             seed_app_settings()?
@@ -192,7 +192,7 @@ pub fn parse_serve_config(args: Vec<str>) -> Result<ServeConfig, str> needs { st
     .Ok(ServeConfig { console, bind_ip, bind_port, auth_mode })
 }
 
-priv fn run_doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn run_doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let (cfg, _, _, _, _) = build_console_config_raw(args)
     let is_mem = cfg.db_path == ":memory:" || cfg.db_path.starts_with("file:")
     let db_exists = is_mem || (try { std.sys.Fs.exists(cfg.db_path)? } catch { std.sys.IoError { .. } => false })
@@ -221,7 +221,7 @@ priv fn run_doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env,
 
 priv fn run_remote_cli(args: Vec<str>, pos: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let server = dagblood_cli.cli.flag_or_env(args, "--server", "DAGBLOOD_SERVER", "http://127.0.0.1:8080")
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let code = try { dagblood_cli.cli.run_remote(args, pos, server)? } catch {
             std.sys.IoError { path, kind, .. } => {
                 std.sys.Stdio.eprintln("io error on $path: $kind")
@@ -353,7 +353,7 @@ priv fn host_tool_drainer_loop(
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, http.SseHub, dagblood.api.SseBus } {
     try {
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }), tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             dagblood.store.configure_connection_pragmas(false)
             loop (backoff: i64 = dagblood.wakeup.BACKOFF_MIN_MS, seen_wake: u64 = dagblood.api.SseBus.tool_wake_seq()) {
                 let done = std.sync.Shared.with(stop, { flag => flag.load(std.sync.Ordering.Acquire) })
@@ -398,6 +398,7 @@ priv fn run_serve(scfg: ServeConfig) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
             sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }),
             dagblood.console.LiveConfig(cfg),
             std.sys.SystemFs,
+            tls.Unaudited,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             http.SseHub.Memory(http.SseHubConfig {}),

@@ -315,6 +315,7 @@ test "checkpoint_multipart_roundtrip_and_retention_compaction" {
         std.sys.Poll.Live,
         std.sys.TlsRoots.Live,
         http.DnsLookup,
+        tls.Disabled,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
     let tmp_dir = "/tmp/dagblood-t8-storage-${std.Uuid.v4()?.text()}"

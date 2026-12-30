@@ -521,6 +521,7 @@ test "flow_live_loopback_tcp_http_and_mcp_tools" {
         std.sys.Poll.Live,
         std.sys.TlsRoots.Live,
         http.DnsLookup,
+        tls.Disabled,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         sql.sqlite.Memory,
     } {

@@ -70,7 +70,7 @@ test "wave1 sqlite hot-path indexes, table list, and default_data_dir" {
     assert dagblood.snapshots.default_data_dir("file:test?mode=memory") == "/tmp/dagblood-mem-data"
     assert dagblood.snapshots.default_data_dir("") == "/tmp/dagblood-mem-data"
 
-    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
         dagblood.store.configure_connection_pragmas(true)
         dagblood.store.migrate()?
         // Calling migrate a second time stays idempotent.
@@ -125,7 +125,7 @@ test "wave1 sqlite hot-path indexes, table list, and default_data_dir" {
 
 test "wave1 redaction index zero-secret fast-path, generation bump, backfill, and isolation" {
     // DB 1: zero-secret fast path.
-    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
         dagblood.store.migrate()?
         let empty_idx = dagblood.store.load_redaction_index()?
         assert empty_idx.is_empty()
@@ -161,7 +161,7 @@ test "wave1 redaction index zero-secret fast-path, generation bump, backfill, an
     }
 
     // DB 2: completely isolated from DB 1 (still zero secrets).
-    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
         dagblood.store.migrate()?
         let iso_idx = dagblood.store.load_redaction_index()?
         assert iso_idx.is_empty()
@@ -176,7 +176,7 @@ test "wave1 redaction index zero-secret fast-path, generation bump, backfill, an
 }
 
 test "wave1 rate_limit_allow batched tx and claim_next_task starvation and paused filtering" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
         dagblood.store.migrate()?
         // Atomic batched rate limit: 5 units allowed out of 7, then 3 denied, then 2 allowed.
         assert dagblood.store.rate_limit_allow("bucket-a", 7, 10_000, 5, 1_000)?
@@ -226,7 +226,7 @@ test "wave1 rate_limit_allow batched tx and claim_next_task starvation and pause
 }
 
 test "wave1 atomic append_stream_event deduplicates without orphan events" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
         dagblood.store.migrate()?
         assert dagblood.secrets.create_secret("stream/tok", "super-secret-stream-val", "op", 1000)? is .Ok(_)
         perf_seed_run("run-stream", "running", 0, 1_000)?
@@ -291,6 +291,7 @@ test "wave1 saga retention, refcount blob GC, zero-copy workspace snapshot, and 
     } {
         provide {
             http.DnsLookup,
+            tls.Disabled,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             sql.sqlite.Memory(),
         } {
@@ -396,7 +397,7 @@ test "wave1 saga retention, refcount blob GC, zero-copy workspace snapshot, and 
 }
 
 test "wave1 incremental sg_bridge record_run_checkpoint preserves full lineage" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory() } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory() } {
         dagblood.store.migrate()?
         perf_seed_run("run-sg", "running", 0, 1_000)?
         perf_seed_step("run-sg", "s1", "t1", "completed", 1_000)?

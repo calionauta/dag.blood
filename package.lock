@@ -3,10 +3,10 @@ Lock {
     LockedDep {
       name: "aiconnect"
       url: "https://github.com/calionauta/aiconnect.blood.git"
-      version: "0.7.4"
-      ref: "refs/tags/v0.7.4"
-      commit: "37d01c9510c9bb8aaab7f84b641d81367784cc50"
-      hash: "blake3:17287260c11ef1ec001573e828c480dbb9955773e43da42c5b24f7911ff539c9"
+      version: "0.7.5"
+      ref: "refs/tags/v0.7.5"
+      commit: "5a7340d9993727a376eecadc997b3b0106f38b5f"
+      hash: "blake3:ee687b198fcc64d5d5e6e32e67e381a2c915f87cc80187125056d94d212bec4e"
       deps: ["http"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     }
@@ -14,27 +14,27 @@ Lock {
       name: "bsqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:bfa154fc1d93e5fe45e89a6c3e4e7de5e4746764765cc8b4b2e58fea6792392b"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:b384f907f1a2b6f68ec445ca25beae2ee83bf6c7c0faadf8254df654b010531c"
       path: "pkg/bsqlite"
-      caps: [.Clock, .Fs, .Stdio]
+      caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {
       name: "datastar"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.10.1"
-      ref: "refs/tags/v0.10.1"
-      commit: "377c80be8d4930af840f660ed51d25e0615136d6"
-      hash: "blake3:4db1002de2bedff9a357a73f0bd029ea5770bc99c703c5c3d340376da26501e7"
+      version: "0.11.0"
+      ref: "refs/tags/v0.11.0"
+      commit: "74b410631e9ff349b24a5edf764b061b3f92c596"
+      hash: "blake3:aa8705f0271353b641a5a57d0d20a1af103683b479115702fa388b8310178de6"
       path: "pkg/datastar"
     }
     LockedDep {
       name: "datastar.lint"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.10.1"
-      ref: "refs/tags/v0.10.1"
-      commit: "377c80be8d4930af840f660ed51d25e0615136d6"
-      hash: "blake3:5583c89a8b14bbe75682e2185899ab1a1af96168ce1f050df61727062a02497f"
+      version: "0.11.0"
+      ref: "refs/tags/v0.11.0"
+      commit: "74b410631e9ff349b24a5edf764b061b3f92c596"
+      hash: "blake3:1c180c8d11b8d9607d6e33946956ba838163735f3f8d2a05ac807fffc16662f6"
       path: "pkg/lint"
       deps: ["datastar"]
       test_only: true
@@ -43,27 +43,27 @@ Lock {
       name: "graph"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:49aa5e2d4081ba4946eca9bfcfef277e06add2889f23ba2ca19c2af9e5c43693"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:68fb89f65d0372cdfd69a59c2d3241ff93ed6dec25b820e12eb761ca70542ad0"
       path: "pkg/graph"
     }
     LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:164602169fc9b3b85f1164b3439c19ad9514f593584e7ec2a5356a5707702b20"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:7b44134901587554e30a2448af4589fe8e8bf7d1c7ee732c5e4f19dc48d4404c"
       path: "pkg/html"
     }
     LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:4132cdf34e913d486bf2e4bfb5faafd99ff349479eca3b72b574b56288dc4b4b"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f5ffc6d8b65db77945d09d02f06f6831aa0c194062d2b468979c3ae94b0bf827"
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -71,27 +71,27 @@ Lock {
     LockedDep {
       name: "live"
       url: "https://github.com/calionauta/live.blood.git"
-      version: "0.1.2"
-      ref: "refs/tags/v0.1.2"
-      commit: "4cb42263f9a3d9d6614c216d90f88c112d389aab"
-      hash: "blake3:184ae58525e178947a11e09f17a281a227b2bf14654c2a6dc3511d3995e85810"
+      version: "0.1.3"
+      ref: "refs/tags/v0.1.3"
+      commit: "f54596090ed5792a6b1c8f26ee0624910126cc84"
+      hash: "blake3:b0b19e4ce571c2d8f2027a4a7351f4c0c357e49205411fb461640812a8e37d99"
     }
     LockedDep {
       name: "metrics"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:1b690e2ab02a78c3f08bd45d361d161d27fbaeaddabad5b9479a77ca197582f5"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:fabb43d0903be3e8d99eee377ccdc0a43bb6b388d7f950d8dcdcd79d94984d42"
       path: "pkg/metrics"
     }
     LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:6c4a18901093f6877cc41058199ca413ae592f0f141721b7e60f6efac0acd288"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f100f2c5ecd7f5d72a682e2fef1eb601c3da48ea545c9463973704b392633b54"
       path: "pkg/schedule"
       caps: [.Clock]
     }
@@ -99,9 +99,9 @@ Lock {
       name: "sql"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:5074926454aa0900626932471f7507b23b9199cf91fd931eaf8a64c43e6b935e"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:7efb306ca9de9fd09325c8bac414d3e7377efff0e469fa869c1299bbddab10f0"
       path: "pkg/sql"
       caps: [.Clock]
     }
@@ -109,28 +109,29 @@ Lock {
       name: "sql.sqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:2bbdfe041f56178571f762276bed48801dc29a8426848869c890bb64817b4531"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:8e431c8f38ad6307a016036d6c73e512cdb8d6a3ed24e1dc820260891cb35df3"
       path: "pkg/sql/sqlite"
       deps: ["bsqlite", "sql"]
-      caps: [.Clock, .Fs, .Stdio]
+      caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {
       name: "stategraph"
       url: "https://github.com/calionauta/stategraph.blood.git"
-      version: "0.2.0"
-      ref: "refs/tags/v0.2.0"
-      commit: "9268cc6fb5f1a1350b7ccdb7a4c0fc9f560f3e19"
-      hash: "blake3:d54b2a3c88666bea862a16e9c45db4b39e9b65db00985b0d4e56749005f1630b"
+      version: "0.2.1"
+      ref: "refs/tags/v0.2.1"
+      commit: "5f520c2a9869a078523bc0060dcaa1155e564086"
+      hash: "blake3:4c80718b8bea86774c3af7cc40a42a4b5c3aba8c582c658686bd944392f3b085"
       path: "pkg/stategraph"
     }
     LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:51a776daeb370556ffca449b970638b07023084b3a419c43ab3a1abe1dbda80f"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e819c8b5ba13c7f8092233cdf04727fa7374ea8a5cf4ad6a2a654943867ce2b1"
       path: "pkg/tls"
       caps: [.Fs]
     }
@@ -138,8 +139,8 @@ Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:0c1048d39067478bd68c443b072b155c0ec3a120415415a8251bda7cf7b6f929"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4e404bf6519c07ed4a0746f857b697c0511b27ac3f58b47780401f0741fff9e1"
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
@@ -147,10 +148,10 @@ Lock {
     LockedDep {
       name: "web"
       url: "https://github.com/calionauta/web.blood.git"
-      version: "0.3.0"
-      ref: "refs/tags/v0.3.0"
-      commit: "7ea415f3a5d85aa27783f38150629b785994c8c8"
-      hash: "blake3:58dc8bcffe56f583286b88ad2bdbb791830ffda088558c3d19d7d412aac2e3e6"
+      version: "0.3.1"
+      ref: "refs/tags/v0.3.1"
+      commit: "bba7704fb76b19abcfe2057a6148bb9cf0209bb2"
+      hash: "blake3:3520b670098661b6e68a8375260970879f0f1fce90e20de5f99f7723c173a3aa"
     }
   ]
 }

@@ -88,7 +88,7 @@ test "wave3_api_fork_simulate_v1_aliases_and_etag" {
     let data_dir = tmp.path().clone()
     let cfg = w3_loopback_data_layer(data_dir.clone())
 
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, dagblood.console.LiveConfig(cfg), dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, dagblood.console.LiveConfig(cfg), dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         dagblood.store.app_setting_put("dagblood_data_dir", data_dir.clone())?
         dagblood.store.app_setting_put("env", "dev")?
@@ -204,7 +204,7 @@ test "wave3_api_fork_simulate_v1_aliases_and_etag" {
 
 test "wave3_auth_csp_worker_tokens_and_error_contracts" {
     // A. Real Content-Security-Policy header matching nonce on /console/ + worker_tokens enforcement.
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
 
         let dash = http.call(.Get, "/console/")
@@ -262,7 +262,7 @@ test "wave3_auth_csp_worker_tokens_and_error_contracts" {
     }
 
     // B. Read-only mode returns 403 on all mutating /v1/* governance endpoints.
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, W3ReadOnlyCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, W3ReadOnlyCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         assert http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : x\"}").status == 403
         assert http.call(.Post, "/v1/authority/cards/c1/revoke", "", "{}").status == 403
@@ -275,7 +275,7 @@ test "wave3_auth_csp_worker_tokens_and_error_contracts" {
     }
 
     // C. Basic-auth non-loopback returns 401 + WWW-Authenticate on mutating /v1/* governance endpoints.
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, W3BasicAuthCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, W3BasicAuthCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let r1 = http.call(.Post, "/v1/authority/cards", "", "{\"grant\":\"tool(*) @ * : invoke : x\"}")
         assert r1.status == 401
@@ -296,7 +296,7 @@ test "wave3_auth_mode_and_http_echo_trigger" {
     assert dagblood.console.effective_auth_mode(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080" }) == "disabled"
 
     // Adaptive-backoff synchronous HTTP trigger `/api/*path` still completes cleanly.
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let echo_wf = "{\"name\":\"w3echo\",\"version\":\"1.0\",\"triggers\":[{\"id\":\"w3echo-t\",\"kind\":\"http\",\"config\":{\"method\":\"POST\",\"path\":\"w3-echo\",\"timeout\":\"5s\"}}],\"steps\":[{\"id\":\"resp\",\"type\":\"respond\",\"config\":{\"status\":200,\"content_type\":\"application/json\",\"body_from\":\"body\"}}]}"
         assert http.call(.Post, "/v1/workflows", "", echo_wf).status == 201
@@ -307,7 +307,7 @@ test "wave3_auth_mode_and_http_echo_trigger" {
 }
 
 test "workflow summary projection ndjson exports and strict bad_json diagnostics" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
 
         // Duplicate key and unknown key return 400 with actionable diagnostics.

@@ -292,6 +292,7 @@ test "shipped examples validate, register, and execute end-to-end" {
             std.sys.Poll.Live,
             std.sys.TlsRoots.Live,
             http.DnsLookup,
+            tls.Disabled,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             sql.sqlite.Memory,
             CliLoopbackCfg,
@@ -539,6 +540,7 @@ priv fn serve_loopback_task(
                 sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000 }),
                 CliLoopbackCfg,
                 http.DnsLookup,
+                tls.Disabled,
                 http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
                 dagblood.api.DagBloodApp,
             } {
@@ -571,6 +573,7 @@ test "cli run_remote exercises core commands against live loopback server" {
         std.sys.Clock.Live,
         std.sys.Random.Live,
         http.DnsLookup,
+        tls.Disabled,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let dir = std.r#test.TempDir.with_prefix("dagblood-cli-remote")?

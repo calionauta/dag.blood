@@ -280,7 +280,7 @@ priv fn gov_verify_simulate_crash_enabled_fenced() needs { sql.Db, http.App } fa
 test "run_governance_table" {
     gov_verify_env_parser()
 
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovDefaultCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovDefaultCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         gov_verify_migration_and_pause_resume()?
         gov_verify_revert_retains_history()?
@@ -291,7 +291,7 @@ test "run_governance_table" {
         assert sql"SELECT count(*) FROM audit_log WHERE action = ${"governance.revert"}".scalar<i64>()? == 1
     }
 
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovAllowCrashCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovAllowCrashCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         gov_verify_simulate_crash_enabled_fenced()?
     }

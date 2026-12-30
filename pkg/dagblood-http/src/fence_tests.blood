@@ -41,6 +41,7 @@ test "fence_stale_worker_rejected_no_side_effects" {
         std.sys.Poll.Live,
         std.sys.TlsRoots.Live,
         http.DnsLookup,
+        tls.Disabled,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         sql.sqlite.Memory,
         FenceLoopbackCfg,
@@ -208,6 +209,7 @@ test "fence_v1_v2_compat_and_unknown_version" {
         std.sys.Poll.Live,
         std.sys.TlsRoots.Live,
         http.DnsLookup,
+        tls.Disabled,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         sql.sqlite.Memory,
         FenceLoopbackCfg,
@@ -336,7 +338,7 @@ test "fence_v1_v2_compat_and_unknown_version" {
 }
 
 test "schema_migrate_existing_db_adds_columns_idempotently" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.with_prefix("fence-schema")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db_path = std.r#test.TempDir.join(dir, "old.db")?

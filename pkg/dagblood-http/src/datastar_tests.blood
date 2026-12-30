@@ -18,7 +18,7 @@ priv fn ds_probe_body(r: http.Response) -> str {
     }
 }
 
-test "datastar v0.10 integration with http request header and embedded bundle" {
+test "datastar v0.11 integration with http request header and embedded bundle" {
     let js = datastar.DATASTAR_JS
     assert !js.is_empty()
     assert !datastar.DATASTAR_JS_HASH.is_empty()
@@ -36,10 +36,10 @@ test "datastar v0.10 integration with http request header and embedded bundle" {
     assert datastar.read_signals_raw("GET", "datastar=%7B%22selectedWf%22%3A%22wf1%22%7D", "") == "{\"selectedWf\":\"wf1\"}"
     assert datastar.read_signals_raw("POST", "", "{\"tab\":\"trigger\"}") == "{\"tab\":\"trigger\"}"
 
-    let w = datastar.SseWriter.new()
-    w.patch_elements_outer("<div id=\"a\"><span>hi</span></div>")
-    w.patch_signals("{\"count\":42}", datastar.PatchSignalsOptions { only_if_missing: true })
-    let out = w.finish()
+    let buf = std.text.Builder.new()
+    datastar.patch_elements(mut buf, "<div id=\"a\"><span>hi</span></div>")
+    datastar.patch_signals(mut buf, "{\"count\":42}", datastar.PatchSignalsOptions { only_if_missing: true })
+    let out = buf.finish()
     assert out.contains("event: datastar-patch-elements\ndata: elements <div id=\"a\"><span>hi</span></div>\n\n")
     assert out.contains("event: datastar-patch-signals\ndata: onlyIfMissing true\ndata: signals {\"count\":42}\n\n")
 }

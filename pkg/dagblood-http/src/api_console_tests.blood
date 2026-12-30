@@ -41,7 +41,7 @@ priv fn resp_body_str(r: http.Response) -> str {
 }
 
 test "api rest workflow run worker bridge webhook durable endpoint metrics and console" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
 
         // Health, ready, openapi, docs, metrics
@@ -238,7 +238,7 @@ test "api rest workflow run worker bridge webhook durable endpoint metrics and c
 
 test "console auth disabled non-loopback returns 503" {
     // Non-loopback without auth returns 503 on HTML, live JSON API, and Datastar SSE routes
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, NonLoopbackNoAuthCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, NonLoopbackNoAuthCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         assert http.call(.Get, "/console/").status == 503
         assert http.call(.Get, "/console/api/live").status == 503
@@ -249,7 +249,7 @@ test "console auth disabled non-loopback returns 503" {
 
 test "console readonly rejects mutations but allows preview" {
     // Readonly rejects POST console actions with 403, while allowing read-only cron-preview
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, ReadOnlyCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, ReadOnlyCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         assert http.call(.Post, "/console/actions/run/start", "", "workflow=x").status == 403
         assert http.call(.Post, "/console/ds/run", "", "{\"runWf\":\"x\"}").status == 403
@@ -290,7 +290,7 @@ priv fn console_lint_cfg(move allows: Vec<datastar.lint.LintAllow>) -> datastar.
 }
 
 test "console html and datastar sse pass datastar.lint with zero errors" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let wf_json = "{\"name\":\"apiwf\",\"steps\":[{\"id\":\"s1\",\"task\":\"api.echo\"}]}"
         assert http.call(.Post, "/workflows", "", wf_json).status == 201
@@ -370,7 +370,7 @@ test "console html and datastar sse pass datastar.lint with zero errors" {
 }
 
 test "authority_routes_and_console" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
 
         // OpenAPI lists authority routes
@@ -473,7 +473,7 @@ test "authority_routes_and_console" {
     }
 
     // Readonly console disables UI controls and rejects POST mutations with 403
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, ReadOnlyCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, ReadOnlyCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let ro_page = http.call(.Get, "/console/authority")
         assert ro_page.status == 200
@@ -485,7 +485,7 @@ test "authority_routes_and_console" {
     }
 
     // Non-loopback without auth returns 503 for /console/authority
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, NonLoopbackNoAuthCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, NonLoopbackNoAuthCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         assert http.call(.Get, "/console/authority").status == 503
     }
@@ -546,7 +546,7 @@ priv fn gov_console_parse_json(raw: str) -> dagblood.json.JsonVal {
 
 test "run_detail_governance_actions_and_lineage" {
     // Default config: simulate-crash disabled/hidden, governance forms labelled, lineage visible, datastar.lint clean.
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let wf = http.call(.Post, "/workflows", "", "{\"name\":\"cgovwf\",\"steps\":[{\"id\":\"s1\",\"task\":\"cgov.s1\"}]}")
         assert wf.status == 201
@@ -575,7 +575,7 @@ test "run_detail_governance_actions_and_lineage" {
     }
 
     // Enabled simulate-crash config: renders form with empty password nonce input, NEVER exposes DB nonce!
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleAllowCrashCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleAllowCrashCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         assert http.call(.Post, "/workflows", "", "{\"name\":\"cgov2\",\"steps\":[{\"id\":\"s1\",\"task\":\"cgov2.s1\"}]}").status == 201
         let rr = http.call(.Post, "/runs", "", "{\"workflow\":\"cgov2\",\"input\":{}}")
@@ -597,7 +597,7 @@ test "run_detail_governance_actions_and_lineage" {
     }
 
     // Readonly mode: disables governance controls and rejects all 5 governance POST actions with 403!
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         assert dagblood.engine.register_workflow("{\"name\":\"cgovro\",\"steps\":[{\"id\":\"s1\",\"task\":\"cgovro.s1\"}]}", "test", 1_000)? is .Ok(_)
         let run_id = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "cgovro", actor: "test" }, 1_001)? {
@@ -734,7 +734,7 @@ priv fn gov_surface_pages(run_id: str) -> Vec<str> {
 }
 
 test "openapi_lists_all_new_routes" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let api_src = try {
             std.sys.Fs.read_text("pkg/dagblood-http/src/api.blood")?
@@ -845,7 +845,7 @@ priv fn seed_console_gov_fixture() -> (str, str, str) needs { sql.Db, std.sys.Ra
 
 test "console_governance_pages_modes_table" {
     // Mode 1: loopback (200 SSR + partial SSE, 18 sidebar links, 5 run-detail tabs, CSP nonce, datastar.lint, zero leaks)
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let (run_id, canary, nonce) = seed_console_gov_fixture()?
         let dash_html = resp_body_str(http.call(.Get, "/console/"))
@@ -881,7 +881,7 @@ test "console_governance_pages_modes_table" {
     }
 
     // Mode 2: readonly (200 GETs with banner + disabled controls, 403 POST mutations)
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let (run_id, canary, nonce) = seed_console_gov_fixture()?
         for path in gov_surface_pages(run_id.clone()) {
@@ -903,7 +903,7 @@ test "console_governance_pages_modes_table" {
     }
 
     // Mode 3: basic auth (401 unauth, 200 with valid Basic credentials)
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovBasicAuthCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovBasicAuthCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let (run_id, canary, nonce) = seed_console_gov_fixture()?
         for path in gov_surface_pages(run_id.clone()) {
@@ -917,7 +917,7 @@ test "console_governance_pages_modes_table" {
     }
 
     // Mode 4: forward auth (401 missing header, 200 with X-Forwarded-User)
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovForwardAuthCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovForwardAuthCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let (run_id, canary, nonce) = seed_console_gov_fixture()?
         for path in gov_surface_pages(run_id.clone()) {
@@ -931,7 +931,7 @@ test "console_governance_pages_modes_table" {
     }
 
     // Mode 5: disabled non-loopback (503 on every governance console surface)
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, NonLoopbackNoAuthCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, NonLoopbackNoAuthCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         let (run_id, _, _) = seed_console_gov_fixture()?
         for path in gov_surface_pages(run_id.clone()) {
@@ -941,7 +941,7 @@ test "console_governance_pages_modes_table" {
 }
 
 test "console_governance_accessibility_and_states_table" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         assert http.call(.Post, "/workflows", "", "{\"name\":\"a11ywf\",\"steps\":[{\"id\":\"s1\",\"task\":\"a11y.s1\"}]}").status == 201
         let rr = http.call(.Post, "/runs", "", "{\"workflow\":\"a11ywf\",\"input\":{}}")
@@ -985,7 +985,7 @@ test "console_governance_accessibility_and_states_table" {
     }
 
     // Readonly disables controls on form-bearing governance pages
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleReadOnlyCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         assert dagblood.engine.register_workflow("{\"name\":\"a11yro\",\"steps\":[{\"id\":\"s1\",\"task\":\"a11y.s1\"}]}", "test", 1_000)? is .Ok(_)
         let run_id = match dagblood.engine.start_run(dagblood.engine.StartRunRequest { workflow_name: "a11yro", actor: "test" }, 1_001)? {

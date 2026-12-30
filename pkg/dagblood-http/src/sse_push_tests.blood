@@ -176,6 +176,7 @@ priv fn run_test_exchange_server(
             sql.sqlite.Memory,
             GovConsoleAllowCrashCfg,
             http.DnsLookup,
+            tls.Disabled,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             http.WorkerLane.None,
             http.PipeLane.None,

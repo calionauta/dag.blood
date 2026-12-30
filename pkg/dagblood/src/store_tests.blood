@@ -1,7 +1,7 @@
 namespace dagblood.tests
 
 test "sqlite schema migrate events leases and task queue" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         dagblood.store.migrate()?
         assert dagblood.store.count_table("runs")? == 0
 

@@ -179,9 +179,6 @@ priv fn read_ds_signals(method: http.Method, query: str, body: str) -> str {
     if raw.trim().is_empty() { "{}" } else { raw }
 }
 
-priv fn ds_patch_opts() -> datastar.PatchSignalsOptions {
-    datastar.PatchSignalsOptions { only_if_missing: false }
-}
 
 priv struct LiveDsParts {
     approvals_html: str,
@@ -226,23 +223,23 @@ priv fn collect_live_ds_parts(
     }
 }
 
-/// Build a Datastar SSE writer containing morphed dashboard HTML fragments and live signals.
+/// Build a Datastar SSE buffer containing morphed dashboard HTML fragments and live signals.
 pub fn build_live_ds_writer(
     prev_seq: i64,
     now_ms: i64,
     toast_msg: str,
     toast_err: bool,
     extra_signals_raw: str,
-) -> datastar.SseWriter needs { sql.Db } fails { sql.Error } {
+) -> std.text.Builder needs { sql.Db } fails { sql.Error } {
     let parts = collect_live_ds_parts(prev_seq, now_ms, toast_msg, toast_err, extra_signals_raw)?
-    let w = datastar.SseWriter.new()
-    w.patch_elements_outer(parts.approvals_html)
-    w.patch_elements_outer(parts.tasks_html)
-    w.patch_elements_outer(parts.runs_html)
-    w.patch_elements_outer(parts.triggers_html)
-    w.patch_elements_outer(parts.events_html)
-    w.patch_signals(parts.signals_json, ds_patch_opts())
-    move w
+    let buf = std.text.Builder.new()
+    datastar.patch_elements(mut buf, parts.approvals_html)
+    datastar.patch_elements(mut buf, parts.tasks_html)
+    datastar.patch_elements(mut buf, parts.runs_html)
+    datastar.patch_elements(mut buf, parts.triggers_html)
+    datastar.patch_elements(mut buf, parts.events_html)
+    datastar.patch_signals(mut buf, parts.signals_json)
+    move buf
 }
 
 /// Build structured Datastar SSE events for pushing dashboard updates through `http.SseHub`.
@@ -251,14 +248,13 @@ pub fn build_live_ds_events(
     now_ms: i64,
 ) -> Vec<datastar.SseEvent> needs { sql.Db } fails { sql.Error } {
     let parts = collect_live_ds_parts(prev_seq, now_ms, "", false, "")?
-    let el_opts = datastar.PatchElementsOptions {}
     let events: Vec<datastar.SseEvent> = []
-    datastar.push_patch_elements_sse_event(mut events, parts.approvals_html, el_opts)
-    datastar.push_patch_elements_sse_event(mut events, parts.tasks_html, el_opts)
-    datastar.push_patch_elements_sse_event(mut events, parts.runs_html, el_opts)
-    datastar.push_patch_elements_sse_event(mut events, parts.triggers_html, el_opts)
-    datastar.push_patch_elements_sse_event(mut events, parts.events_html, el_opts)
-    datastar.push_patch_signals_sse_event(mut events, parts.signals_json, ds_patch_opts())
+    events.push(datastar.patch_elements_event(parts.approvals_html))
+    events.push(datastar.patch_elements_event(parts.tasks_html))
+    events.push(datastar.patch_elements_event(parts.runs_html))
+    events.push(datastar.patch_elements_event(parts.triggers_html))
+    events.push(datastar.patch_elements_event(parts.events_html))
+    events.push(datastar.patch_signals_event(parts.signals_json))
     move events
 }
 
@@ -305,26 +301,28 @@ pub fn handle_ds_action(
         let tz = sig.str_or("trgTz", "UTC")
         match dagblood.cron.preview_times(expr, tz, now_ms, 5) {
             .Ok(times) => {
-                let pb = std.text.Builder.new()
-                pb.push_str("<div id=\"cron-preview\" class=\"preview-box\" data-show=\"$$cronPreview !== ''\"><b>Next 5 fires (UTC, evaluated in ${dagblood.html.esc(tz)}):</b><br>")
+                let buf = std.text.Builder.new()
+                let f = datastar.begin_patch_elements(mut buf)
+                f.push(mut buf, "<div id=\"cron-preview\" class=\"preview-box\" data-show=\"$$cronPreview !== ''\"><b>Next 5 fires (UTC, evaluated in ")
+                f.push_escaped(mut buf, tz)
+                f.push(mut buf, "):</b><br>")
                 for ts in times {
-                    pb.push_str("• ${dagblood.cron.format_iso_utc(ts)}<br>")
+                    f.push(mut buf, "• ${dagblood.cron.format_iso_utc(ts)}<br>")
                 }
-                pb.push_str("</div>")
-                let w = datastar.SseWriter.new()
-                w.patch_elements_outer(pb.finish())
-                w.patch_signals("{\"cronPreview\":\"ok\"}", ds_patch_opts())
-                return redacted_sse_resp(200, w.finish())?
+                f.push(mut buf, "</div>")
+                f.finish(mut buf)
+                datastar.patch_signals(mut buf, "{\"cronPreview\":\"ok\"}")
+                return redacted_sse_resp(200, buf.finish())?
             }
             .Err(msg) => {
-                let body_sse = datastar.patch_signals_event("{\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote("Cron error: $msg")},\"_toastErr\":true}", ds_patch_opts())
+                let body_sse = datastar.patch_signals_str("{\"_toastSeq\":$now_ms,\"_toastMsg\":${dagblood.json.quote("Cron error: $msg")},\"_toastErr\":true}")
                 return redacted_sse_resp(200, body_sse)?
             }
         }
     }
 
     if cfg.readonly {
-        let body_sse = datastar.patch_signals_event("{\"_toastSeq\":$now_ms,\"_toastMsg\":\"Read-only mode: mutations are disabled\",\"_toastErr\":true}", ds_patch_opts())
+        let body_sse = datastar.patch_signals_str("{\"_toastSeq\":$now_ms,\"_toastMsg\":\"Read-only mode: mutations are disabled\",\"_toastErr\":true}")
         return redacted_sse_resp(403, body_sse)?
     }
 

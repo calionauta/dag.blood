@@ -26,7 +26,7 @@ priv fn w4_hdr(r: http.Response, name: str) -> str {
 }
 
 test "wave4_console_mission_control_cmdk_and_ux_fixes" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleAllowCrashCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, GovConsoleAllowCrashCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
 
         // Seed workflow with a pending wait_for_event signal future (0 terminal runs!)
@@ -171,7 +171,7 @@ test "wave4_console_mission_control_cmdk_and_ux_fixes" {
 
 test "wave4_console_actions_fork_signal_and_simulate" {
     // Writable mode: fork creates child run, future-signal resolves pending signal future, authority-simulate writes zero events
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, LoopbackCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
 
         // A. Run fork action from revision 0
@@ -210,7 +210,7 @@ test "wave4_console_actions_fork_signal_and_simulate" {
     }
 
     // Readonly mode: mutating fork & future-signal return 403, while dry-run authority-simulate succeeds (200) with zero events!
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, ReadOnlyCfg, dagblood.api.DagBloodApp } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Memory, ReadOnlyCfg, dagblood.api.DagBloodApp } {
         dagblood.store.migrate()?
         assert http.call(.Post, "/console/actions/run-fork", "", "run_id=r1&revision=0").status == 403
         assert http.call(.Post, "/console/actions/future-signal", "", "run_id=r1&signal=go&payload=%7B%7D").status == 403

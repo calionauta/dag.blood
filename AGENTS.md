@@ -7,6 +7,8 @@ Run `blood lint` on edited files and resolve warnings and applicable advice; kee
 
 - Reuse `stategraph`'s pure Sans-I/O core (`SCHEMA_SQL`, `Graph`, `step`, `plan_time_travel`, `build_lineage`, `build_revision_chain`) over `dag.blood`'s single SQLite database (`sql.Db`) — never instantiate `stategraph.sqlite.SqliteStore`.
 - Keep all code, identifiers, filenames, comments, and documentation in **English**.
+- **Scope & stdlib first:** Check `blood guide packages`, `std.sig`, and `pkg.sig` before writing helpers — never duplicate official Blood primitives (`html`, `std.Redacted`, `std.enc`, `std.url`, `std.bytes` SIMD), and keep test-only or optional tooling in separate `pkg/*` workspace members (`test_deps`).
+- **Orthogonal, immediate-mode APIs:** Keep one primary verb per operation — let Blood carry the semantics (`mut buf`, defaulted `options = ...` with struct labels, `Vec.push`, `linear` frame tokens) instead of adding single-field wrappers, preset variants, or intermediate trees/buffers that force double passes.
 
 ## Testing Standards (High-Value Only)
 
