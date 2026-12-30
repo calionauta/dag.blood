@@ -1,6 +1,6 @@
 Package {
     name: "dagblood"
-    version: "0.7.4"
+    version: "0.7.5"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
@@ -15,6 +15,6 @@ Package {
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "stategraph", source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.2", path: "pkg/stategraph" }, caps: [] }
+        Dep { name: "stategraph", source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.3", path: "pkg/stategraph" }, caps: [] }
     ]
 }

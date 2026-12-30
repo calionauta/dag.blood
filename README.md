@@ -89,7 +89,7 @@ flowchart LR
         API["http.Exchange + http.SseHub (DagBloodExchange)"]
         ENG["DAG Engine, Triggers & Scheduler"]
         GOV["Authority · Secrets · Tools · Policy · Metering"]
-        SG["Cyclic StateGraph (stategraph.blood v0.2.2)"]
+        SG["Cyclic StateGraph (stategraph.blood v0.2.3)"]
         DS["Datastar v1.0.5 + live.blood Push SSE"]
     end
 
@@ -122,7 +122,7 @@ flowchart LR
 | Realtime Console | **[`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.12.1`** | Zero-dep (`path: "pkg/datastar"`, `deps: []`, `caps: []`) Datastar v1 SDK with embedded v1.0.5 bundle (`pkg/lint` in `test_deps`) |
 | Asset Fingerprinting | **[`calionauta/web.blood`](https://github.com/calionauta/web.blood) `v0.3.2`** | Zero-dep (`deps: []`, `caps: []`) in-memory BLAKE3 `AssetManifest` and ETag matching |
 | Typed Live Streams | **[`calionauta/live.blood`](https://github.com/calionauta/live.blood) `v0.1.6`** | Zero-dep (`deps: []`, `caps: []`) typed SSE wire codecs (`.Datastar` & `.Native`) for `/console/live` |
-| Cyclic Graphs | **[`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) `v0.2.2`** | Zero-cap Sans-I/O core (`path: "pkg/stategraph"`, `deps: []`, `caps: []`) + optional `pkg/stategraph-sqlite` |
+| Cyclic Graphs | **[`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) `v0.2.3`** | Zero-cap Sans-I/O core (`path: "pkg/stategraph"`, `deps: []`, `caps: []`) + optional `pkg/stategraph-sqlite` |
 | AI Agent Example | **[`calionauta/aiconnect.blood`](https://github.com/calionauta/aiconnect.blood) `v0.8.0`** | Offline-tested `examples/durable-ai-agent` bridging `AiObserver`, `ToolOutcome.Pause`, `stategraph`, and `live.blood` |
 | External Runtime Deps | **None** | Single binary + SQLite file + optional local blob/workspace directory |
 
@@ -259,14 +259,14 @@ let wf_json = wf.to_json()
 
 ### 1. Standalone Cyclic `StateGraph` (`calionauta/stategraph.blood`) — Ready via `.Git`
 
-[`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) `v0.2.2` is a 3-member workspace (`pkg/stategraph`, `pkg/stategraph-sqlite`, `bench`). The pure Sans-I/O core (`pkg/stategraph`) declares **`deps: []`, `caps: []`** (zero clock, FS, random, or SQLite dependencies), and `pkg/stategraph-sqlite` supplies the optional WAL `SqliteStore`. `dag.blood` embeds the pure core directly over `dag.blood`'s single SQLite database without opening a second connection.
+[`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) `v0.2.3` is a 3-member workspace (`pkg/stategraph`, `pkg/stategraph-sqlite`, `bench`). The pure Sans-I/O core (`pkg/stategraph`) declares **`deps: []`, `caps: []`** (zero clock, FS, random, or SQLite dependencies), and `pkg/stategraph-sqlite` supplies the optional WAL `SqliteStore`. `dag.blood` embeds the pure core directly over `dag.blood`'s single SQLite database without opening a second connection.
 
 For the pure zero-cap core:
 
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.2", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.3", path: "pkg/stategraph" }
     caps: []
 }
 ```
@@ -276,7 +276,7 @@ Or add the optional SQLite adapter (`pkg/stategraph-sqlite`) with its transitive
 ```blood
 Dep {
     name: "stategraph.sqlite"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.2", path: "pkg/stategraph-sqlite" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.3", path: "pkg/stategraph-sqlite" }
     caps: [.Clock, .Fs, .Random, .Stdio]
 }
 grants: [
@@ -304,7 +304,7 @@ provide { stategraph.sqlite.SqliteStore("./state.db") } {
 
 You can run the full DAG engine, SQLite store, and embedded workers inside your own Blood binary — with **no HTTP server, no Datastar console, and no separate process** — by composing `dagblood.store`, `dagblood.engine`, `dagblood.testing`, and a custom `dagblood.worker.TaskHandler` layer (the same pattern used in [`cmd/dagblood/src/demo.blood`](cmd/dagblood/src/demo.blood) and [`examples/durable-ai-agent`](examples/durable-ai-agent/)).
 
-`dag.blood` is structured as a 6-member workspace (`pkg/dagblood`, `pkg/dagblood-console`, `pkg/dagblood-http`, `cmd/dagblood`, `bench`, `examples/durable-ai-agent`) consuming standalone [`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) `v0.2.2` (`path: "pkg/stategraph"`, `caps: []`), [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.12.1` (`path: "pkg/datastar"`, `pkg/lint` in `test_deps`), [`calionauta/web.blood`](https://github.com/calionauta/web.blood) `v0.3.2`, [`calionauta/live.blood`](https://github.com/calionauta/live.blood) `v0.1.6`, and [`calionauta/aiconnect.blood`](https://github.com/calionauta/aiconnect.blood) `v0.8.0` via `.Git`. Add `dagblood` (plus `sql` / `sql.sqlite`) and the minimal transitive `grants` to your `package.blood` (or root `workspace.blood`):
+`dag.blood` is structured as a 6-member workspace (`pkg/dagblood`, `pkg/dagblood-console`, `pkg/dagblood-http`, `cmd/dagblood`, `bench`, `examples/durable-ai-agent`) consuming standalone [`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) `v0.2.3` (`path: "pkg/stategraph"`, `caps: []`), [`calionauta/datastar.blood`](https://github.com/calionauta/datastar.blood) `v0.12.1` (`path: "pkg/datastar"`, `pkg/lint` in `test_deps`), [`calionauta/web.blood`](https://github.com/calionauta/web.blood) `v0.3.2`, [`calionauta/live.blood`](https://github.com/calionauta/live.blood) `v0.1.6`, and [`calionauta/aiconnect.blood`](https://github.com/calionauta/aiconnect.blood) `v0.8.0` via `.Git`. Add `dagblood` (plus `sql` / `sql.sqlite`) and the minimal transitive `grants` to your `package.blood` (or root `workspace.blood`):
 
 ```blood
 Package {
@@ -315,7 +315,7 @@ Package {
     deps: [
         Dep {
             name: "dagblood"
-            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.7.4", path: "pkg/dagblood" }
+            source: .Git { url: "https://github.com/calionauta/dag.blood.git", tag: "v0.7.5", path: "pkg/dagblood" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -418,7 +418,7 @@ Standalone cyclic graphs live in [`calionauta/stategraph.blood`](https://github.
 | HTTP API, Push SSE & OpenAPI (`dagblood.http`) | `pkg/dagblood-http/src/{api,api_helpers,api_runs,api_gov,api_workers,openapi,sse_bus}.blood`, `pkg/dagblood/src/metrics_store.blood` |
 | Benchmarks (`dagblood_bench`) | `bench/src/bench.blood` |
 | Durable AI agent example (`durable_ai_agent`) | `examples/durable-ai-agent/src/{agent,agent_tests}.blood` |
-| Standalone cyclic graphs | [`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) (`v0.2.2`, `path: "pkg/stategraph"`, `caps: []`) |
+| Standalone cyclic graphs | [`calionauta/stategraph.blood`](https://github.com/calionauta/stategraph.blood) (`v0.2.3`, `path: "pkg/stategraph"`, `caps: []`) |
 | Examples & verification | `examples/*.json`, `scripts/check-readme-surfaces.sh` |
 
 ### HTTP Status & Error Contract
