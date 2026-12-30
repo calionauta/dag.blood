@@ -316,8 +316,7 @@ priv fn serve_console_asset(req: http.Request, file: str, cfg: dagblood.console.
 }
 
 priv fn parse_live_codec(query: str) -> live.Codec {
-    let raw = (dagblood.html.query_param(query, "codec") ?? "datastar").trim().clone()
-    if raw == "native" { live.Codec.Native } else { live.Codec.Datastar }
+    live.Codec.from_str(dagblood.html.query_param(query, "codec") ?? "datastar") ?? live.Codec.Datastar
 }
 
 priv fn execute_app_request(

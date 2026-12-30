@@ -212,10 +212,6 @@ pub fn build_live_typed_frame(now_ms: i64, codec: live.Codec) -> str needs { sql
 pub fn build_live_typed_sse_frame(now_ms: i64, codec: live.Codec) -> http.SseFrame needs { sql.Db } fails { sql.Error } {
     let dto = build_live_telemetry_dto(now_ms)?
     let seq_id = if dto.max_event_seq > 0 { "${dto.max_event_seq}" } else { "" }
-    let json = std.json.encode<LiveTelemetryDto>(dto)
-    let data = match codec {
-        .Native => move json
-        .Datastar => "signals $json"
-    }
+    let data = live.encode_data<LiveTelemetryDto>(dto, codec)
     http.SseFrame { event: codec.event_name(), id: seq_id, data }
 }
