@@ -1051,7 +1051,7 @@ priv fn claim_next_host_tool_task(now_ms: i64) -> Option<dagblood.store.TaskRow>
 pub fn drain_host_tool_tasks(
     now_ms: i64,
     max_steps: i64 = 16,
-) -> i64 needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> i64 needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
     let limit = if max_steps <= 0 { 16 } else { max_steps }
     let processed: i64 = 0
     while processed < limit {

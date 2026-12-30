@@ -46,14 +46,14 @@ priv fn gsec_verify_secret_reveal_auth(secret_name: str) needs { sql.Db, std.sys
         assert http.call(.Post, path, "", "{\"revision\":1,\"actor\":\"ops\"}").status == 503
     }
     // Basic-auth mode: missing -> 401, bad bearer -> 401, valid worker bearer -> 200, valid basic -> 200.
-    provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: "secret" }), dagblood.api.DagBloodApp } {
+    provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: std.Redacted.new("secret") }), dagblood.api.DagBloodApp } {
         assert http.call(.Post, path, "", "{\"revision\":1,\"actor\":\"ops\"}").status == 401
         assert http.call(.Post, path, bad_bearer, "{\"revision\":1,\"actor\":\"ops\"}").status == 401
         assert http.call(.Post, path, bearer, "{\"revision\":1,\"actor\":\"w1\"}").status == 200
         assert http.call(.Post, path, GSEC_BASIC_HDR, "{\"revision\":1,\"actor\":\"ops\"}").status == 200
     }
     // Readonly mode: disables worker bearer (falls through to operator auth -> 401) and rejects Basic operator auth (403).
-    provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: "secret", readonly: true }), dagblood.api.DagBloodApp } {
+    provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: std.Redacted.new("secret"), readonly: true }), dagblood.api.DagBloodApp } {
         assert http.call(.Post, path, bearer, "{\"revision\":1,\"actor\":\"w1\"}").status == 401
         assert http.call(.Post, path, GSEC_BASIC_HDR, "{\"revision\":1,\"actor\":\"ops\"}").status == 403
     }
@@ -642,12 +642,12 @@ test "e2e_workspace_time_travel_pause_migrate_crash_and_gov_auth" {
                 assert http.call(.Post, rt, "", "{}").status == 503
             }
         }
-        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: "secret" }), dagblood.api.DagBloodApp } {
+        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: std.Redacted.new("secret") }), dagblood.api.DagBloodApp } {
             for rt in gov_routes {
                 assert http.call(.Post, rt, "", "{}").status == 401
             }
         }
-        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: "secret", readonly: true }), dagblood.api.DagBloodApp } {
+        provide { dagblood.console.LiveConfig(dagblood.console.ConsoleConfig { bind_addr: "0.0.0.0:8080", db_path: ":memory:", password: std.Redacted.new("secret"), readonly: true }), dagblood.api.DagBloodApp } {
             for rt in gov_routes {
                 assert http.call(.Post, rt, GSEC_BASIC_HDR, "{}").status == 403
             }

@@ -166,16 +166,7 @@ priv fn join_path(base: str, rel: str) -> str {
 }
 
 priv fn parent_dir_of(full_path: str) -> str {
-    let bs = std.bytes.of_str(full_path)
-    let i = bs.len()
-    while i > 0 {
-        i -= 1
-        if bs.byte(i) == '/' {
-            if i == 0 { return "/" }
-            return full_path[0..i].clone()
-        }
-    }
-    "."
+    try { std.path.parent_in(.Posix, full_path)? } catch { _ => "." }
 }
 
 /// Compute `<data_dir>/workspaces/<run_id>` after validating `data_dir` and `run_id`.
@@ -243,8 +234,7 @@ priv fn verify_resolved_inside(
     let tgt_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(existing_path)
     let .Ok(resolved_tgt_raw) = tgt_res else { return .Ok(()) }
     let resolved_tgt = trim_trailing_slash(resolved_tgt_raw)
-    let prefix = if resolved_root == "/" { "/" } else { "${resolved_root}/" }
-    if resolved_tgt != resolved_root && !resolved_tgt.starts_with(prefix) {
+    if resolved_tgt != resolved_root && !std.path.is_under_in(.Posix, resolved_tgt, resolved_root) {
         return .Err(dagblood.errors.EngineError.forbidden_code("workspace_path_escape", "resolved path escapes workspace root"))
     }
     .Ok(())

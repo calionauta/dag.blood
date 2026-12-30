@@ -200,36 +200,10 @@ priv fn validate_http_url(url: str) -> Result<(), dagblood.errors.EngineError> {
     if url.trim().is_empty() {
         return .Err(dagblood.errors.EngineError.bad_request("commands.url is required for http/mcp transport"))
     }
-    let raw_bytes = std.bytes.of_str(url)
-    for b in raw_bytes.view_of() {
-        if b <= 32u8 || b == 127u8 {
-            return .Err(dagblood.errors.EngineError.bad_request("commands.url must not contain whitespace or control characters"))
-        }
+    match dagblood.text.check_http_url(url) {
+        .Ok(()) => .Ok(())
+        .Err(m) => .Err(dagblood.errors.EngineError.bad_request("commands.$m"))
     }
-    let rest = if url.starts_with("http://") {
-        url[7..url.len()]
-    } else if url.starts_with("https://") {
-        url[8..url.len()]
-    } else {
-        return .Err(dagblood.errors.EngineError.bad_request("commands.url must use http:// or https://"))
-    }
-    let slash_opt: Option<u64> = try rest.find("/")
-    let q_opt: Option<u64> = try rest.find("?")
-    let h_opt: Option<u64> = try rest.find("#")
-    let end_idx = rest.len()
-    if slash_opt is .Some(s) && s < end_idx { end_idx = s }
-    if q_opt is .Some(q) && q < end_idx { end_idx = q }
-    if h_opt is .Some(h) && h < end_idx { end_idx = h }
-    let authority = rest[0..end_idx]
-    let colon_opt: Option<u64> = try authority.find(":")
-    let host = match colon_opt {
-        .Some(c) => authority[0..c]
-        .None => authority
-    }
-    if host.is_empty() {
-        return .Err(dagblood.errors.EngineError.bad_request("commands.url must include a non-empty host"))
-    }
-    .Ok(())
 }
 
 priv fn validate_http_method(method: str) -> Result<str, dagblood.errors.EngineError> {
@@ -937,29 +911,112 @@ priv fn exec_http_transport(
     .Ok(TransportOutcome { status: resp.status, body_text: bld.finish() })
 }
 
+priv fn parse_mcp_protocol_mode(raw: str) -> mcp.client.ProtocolMode {
+    match ascii_lower(raw.trim()) {
+        "modern" => .Modern
+        "legacy" => .Legacy
+        _ => .Auto
+    }
+}
+
+priv fn build_mcp_headers(
+    headers_opt: Option<dagblood.json.JsonVal>,
+) -> Result<Vec<mcp.http.Header>, dagblood.errors.EngineError> {
+    let out: Vec<mcp.http.Header> = []
+    if headers_opt is .Some(.Obj(entries)) {
+        for entry in entries {
+            let hv = match entry.1 {
+                .Str(s) => s.clone()
+                other => other.to_json()
+            }
+            let hdr = try { mcp.http.Header.new(entry.0.clone(), hv)? } catch {
+                _ => return .Err(dagblood.errors.EngineError.bad_request("invalid header '${entry.0}'"))
+            }
+            out.push(move hdr)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn map_mcp_client_err(e: mcp.http.Client.Error) -> dagblood.errors.EngineError {
+    let status: u16 = match e.inner.kind {
+        .Http { status, .. } if status >= 400u16 => status
+        _ => 502u16
+    }
+    dagblood.errors.EngineError {
+        status,
+        code: "transport_error",
+        message: "mcp transport failed: ${e.inner.message}",
+    }
+}
+
+priv fn mcp_result_body_text(res: mcp.client.ToolResult) -> str {
+    if res.structured is .Some(sv) {
+        return sv.as_str().to_owned()
+    }
+    for item in res.content {
+        if item is .Text { text } {
+            return text.clone()
+        }
+    }
+    res.raw.as_str().to_owned()
+}
+
 priv fn exec_mcp_transport(
     rev: dagblood.store.ToolRevisionRow,
     cmd_val: dagblood.json.JsonVal,
     args_val: dagblood.json.JsonVal,
-) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { http.Client, std.sys.Random } {
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { http.Client, std.sys.Clock } {
     let url = apply_args_template(cmd_val.str_or("url", ""), args_val)
     if validate_http_url(url) is .Err(e) {
         return .Err(e)
     }
-    let remote_tool = cmd_val.str_or("tool_name", rev.name.clone())
-    let rpc_id = dagblood.store.gen_id("mcp")
-    let rpc_body = "{\"jsonrpc\":\"2.0\",\"id\":${dagblood.json.quote(rpc_id)},\"method\":\"tools/call\",\"params\":{\"name\":${dagblood.json.quote(remote_tool)},\"arguments\":${args_val.to_json()}}}"
-    let req0 = http.ClientRequest.new(.Post, url).with_json_body(rpc_body)
-    let req1 = match apply_headers_from_json(move req0, cmd_val.get("headers")) {
-        .Ok(r) => move r
+    let remote_tool = cmd_val.str_or("tool_name", rev.name)
+    let hdrs = match build_mcp_headers(cmd_val.get("headers")) {
+        .Ok(h) => h
         .Err(e) => return .Err(e)
     }
-    let resp = try { http.Client.execute(req1)? } catch {
-        e => return .Err(dagblood.errors.EngineError { status: 502, code: "transport_error", message: "mcp transport failed: $e" })
+    let mode = parse_mcp_protocol_mode(cmd_val.str_or("protocol_mode", "auto"))
+    let inner_cfg = mcp.client.Client.Config {
+        mode,
+        ..mcp.client.Client.Config.new("dagblood", "0.7.0")
     }
-    let bld = std.text.Builder.new()
-    bld.push_utf8_lossy(resp.body.view_of())
-    .Ok(TransportOutcome { status: resp.status, body_text: bld.finish() })
+    let client_cfg = mcp.http.Client.Config {
+        endpoint: url,
+        client: inner_cfg,
+        headers: move hdrs,
+        retry: mcp.client.RetryPolicy.disabled(),
+    }
+    let client = try { mcp.http.Client.connect(move client_cfg)? } catch {
+        e => return .Err(map_mcp_client_err(e))
+    }
+    defer client.close()
+    let args_obj: Option<mcp.JsonObject> = if args_val is .Obj(_) {
+        try { .Some(mcp.JsonObject.parse(args_val.to_json())?) } catch {
+            mcp.Error { message, .. } => return .Err(dagblood.errors.EngineError.bad_request("invalid MCP arguments: $message"))
+        }
+    } else {
+        .None
+    }
+    let outcome = try { client.call_tool(remote_tool, args_obj)? } catch {
+        e => return .Err(map_mcp_client_err(e))
+    }
+    match move outcome {
+        .Complete { result } => {
+            let st: u16 = if result.is_error { 502u16 } else { 200u16 }
+            .Ok(TransportOutcome { status: st, body_text: mcp_result_body_text(result) })
+        }
+        .InputRequired { .. } => {
+            .Err(dagblood.errors.EngineError {
+                status: 422,
+                code: "mcp_input_required",
+                message: "remote MCP tool requested interactive input",
+            })
+        }
+        .Other { raw, .. } => {
+            .Ok(TransportOutcome { status: 200u16, body_text: raw.as_str().to_owned() })
+        }
+    }
 }
 
 priv fn enqueue_worker_group_tool(
@@ -1000,7 +1057,7 @@ priv fn exec_http_or_mcp_once(
     rev: dagblood.store.ToolRevisionRow,
     r_cmd: dagblood.json.JsonVal,
     r_args: dagblood.json.JsonVal,
-) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { std.sys.Random, http.Client } {
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { std.sys.Random, http.Client, std.sys.Clock } {
     if rev.transport_kind == "http" {
         exec_http_transport(r_cmd, r_args)
     } else {
@@ -1014,7 +1071,7 @@ priv fn exec_http_or_mcp_and_emit(
     r_cmd: dagblood.json.JsonVal,
     r_args: dagblood.json.JsonVal,
     now_ms: i64,
-) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
     let outcome = exec_http_or_mcp_once(rev.clone(), r_cmd.clone(), r_args)
     if rev.transport_kind == "mcp" {
         let st: u16 = match outcome {
@@ -1040,7 +1097,7 @@ priv fn step_http_or_mcp_journal(
     max_retries: i64,
     backoff_ms: i64,
     now_ms: i64,
-) -> JournalRetryStep needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> JournalRetryStep needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
     let outcome = exec_http_or_mcp_and_emit(req, rev.clone(), r_cmd.clone(), r_args.clone(), now_ms)?
     let next_bo_raw = dagblood.wakeup.next_backoff_ms(backoff_ms)
     let next_bo: i64 = if next_bo_raw > 40 { 40 } else { next_bo_raw }
@@ -1110,7 +1167,7 @@ priv fn run_journal_loop_no_sleep(
     eff_key: str,
     max_retries: i64,
     now_ms: i64,
-) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
     loop (backoff_ms = dagblood.wakeup.BACKOFF_MIN_MS) {
         match step_http_or_mcp_journal(req, rev, r_cmd, r_args, eff_key, max_retries, backoff_ms, now_ms)? {
             .Done(res) => return res
@@ -1125,7 +1182,7 @@ priv fn exec_http_or_mcp_with_journal(
     r_cmd: dagblood.json.JsonVal,
     r_args: dagblood.json.JsonVal,
     now_ms: i64,
-) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> Result<TransportOutcome, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
     if !tool_journal_enabled(req, rev) {
         let out = exec_http_or_mcp_and_emit(req, rev.clone(), r_cmd, r_args, now_ms)?
         stage_emit_effect_journal(req, rev, "skipped", now_ms)?
@@ -1302,7 +1359,7 @@ priv fn run_prepared_worker_group(
 pub fn invoke_tool(
     req: InvokeToolRequest,
     now_ms: i64,
-) -> Result<InvokeToolResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> Result<InvokeToolResult, dagblood.errors.EngineError> needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
     match prepare_tool_invocation(req, now_ms)? {
         .Err(e) => .Err(e)
         .Ok(.Replayed(r)) => .Ok(r)

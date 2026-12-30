@@ -69,14 +69,10 @@ priv fn validate_mcp_transport_field(obj: dagblood.json.JsonVal, ctx: str) -> Re
 }
 
 priv fn validate_mcp_url(url: str, server_name: str) -> Result<(), str> {
-    let trimmed = url.trim()
-    if trimmed.is_empty() {
-        return .Err("MCP server '$server_name' url must not be empty")
+    match dagblood.text.check_http_url(url.trim()) {
+        .Ok(()) => .Ok(())
+        .Err(m) => .Err("MCP server '$server_name' $m")
     }
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return .Err("MCP server '$server_name' url must start with http:// or https:// (shell/stdio/file URLs are forbidden)")
-    }
-    .Ok(())
 }
 
 priv fn validate_optional_schema_obj(obj: dagblood.json.JsonVal, key: str, ctx: str) -> Result<str, str> {
@@ -256,14 +252,6 @@ pub fn list_configured_mcp_servers() -> Vec<McpServerConfig> needs { sql.Db } fa
     }
 }
 
-priv fn jsonrpc_ok(id_raw: str, result_json: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
-}
-
-priv fn jsonrpc_err(id_raw: str, code: i64, message: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${dagblood.json.quote(message)}}}"
-}
-
 priv fn emit_mcp_export_event(
     tool_name: str,
     actor: str,
@@ -275,11 +263,6 @@ priv fn emit_mcp_export_event(
 ) needs { sql.Db } fails { sql.Error } {
     let payload = "{\"direction\":\"export\",\"tool\":${dagblood.json.quote(tool_name)},\"actor\":${dagblood.json.quote(actor)},\"allowed\":$allowed,\"status\":$status}"
     dagblood.store.append_event(run_id, step_id, "mcp.call", 0, 0, payload, now_ms)?
-}
-
-priv fn mcp_tool_result(data_json: str, is_error: bool = false) -> str {
-    let text_json = dagblood.json.quote(data_json)
-    "{\"content\":[{\"type\":\"text\",\"text\":$text_json}],\"isError\":$is_error,\"data\":$data_json}"
 }
 
 priv fn is_builtin_mcp_tool(name: str) -> bool {
@@ -315,20 +298,58 @@ priv struct McpHostTaskRow {
     payload_json: str,
 }
 
-priv fn build_mcp_tools_list_json() -> str needs { sql.Db } fails { sql.Error } {
-    let items: Vec<str> = [
-        "{\"name\":\"workflows.list\",\"description\":\"List registered workflows\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}",
-        "{\"name\":\"workflows.start\",\"description\":\"Start a workflow run\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"workflow\"],\"properties\":{\"workflow\":{\"type\":\"string\"},\"input\":{\"type\":\"object\"}}}}",
-        "{\"name\":\"runs.list\",\"description\":\"List workflow runs\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workflow\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}",
-        "{\"name\":\"runs.get\",\"description\":\"Inspect a run and its step states\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"run_id\"],\"properties\":{\"run_id\":{\"type\":\"string\"}}}}",
-        "{\"name\":\"approvals.resolve\",\"description\":\"Approve or reject a waiting approval step\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"run_id\",\"step_id\"],\"properties\":{\"run_id\":{\"type\":\"string\"},\"step_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"approve\",\"reject\"]}}}}",
+/// Official `mcp.Session.Config` identifying this `dagblood` MCP server.
+pub fn build_mcp_session_config() -> mcp.Session.Config {
+    mcp.Session.Config.new("dagblood", "0.7.0")
+}
+
+priv fn parse_mcp_schema_or_empty(raw: str) -> mcp.Schema {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return mcp.Schema.empty_object()
+    }
+    try {
+        mcp.Schema.parse(trimmed)?
+    } catch {
+        _ => mcp.Schema.empty_object(),
+    }
+}
+
+priv fn make_mcp_tool(
+    name: str,
+    description: str,
+    schema_json: str,
+    read_only: bool,
+    destructive: bool,
+) -> mcp.Tool {
+    mcp.Tool.new(name.clone(), description.clone(), parse_mcp_schema_or_empty(schema_json))
+        .with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(read_only),
+            destructive_hint: .Some(destructive),
+        })
+}
+
+priv fn build_mcp_catalog_tools() -> Vec<mcp.Tool> needs { sql.Db } fails { sql.Error } {
+    let tools: Vec<mcp.Tool> = [
+        make_mcp_tool("workflows.list", "List registered workflows", "{\"type\":\"object\",\"properties\":{}}", true, false),
+        make_mcp_tool("workflows.start", "Start a workflow run", "{\"type\":\"object\",\"required\":[\"workflow\"],\"properties\":{\"workflow\":{\"type\":\"string\"},\"input\":{\"type\":\"object\"}}}", false, false),
+        make_mcp_tool("runs.list", "List workflow runs", "{\"type\":\"object\",\"properties\":{\"workflow\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}", true, false),
+        make_mcp_tool("runs.get", "Inspect a run and its step states", "{\"type\":\"object\",\"required\":[\"run_id\"],\"properties\":{\"run_id\":{\"type\":\"string\"}}}", true, false),
+        make_mcp_tool("approvals.resolve", "Approve or reject a waiting approval step", "{\"type\":\"object\",\"required\":[\"run_id\",\"step_id\"],\"properties\":{\"run_id\":{\"type\":\"string\"},\"step_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"approve\",\"reject\"]}}}", false, true),
     ]
     let rows = sql"SELECT t.name AS name, t.description AS description, coalesce(r.options_json, '{}') AS options_json FROM tools t LEFT JOIN tools_revisions r ON r.name = t.name AND r.version = t.latest_version ORDER BY t.name ASC".query_as<McpToolListRow>()?
     for t in rows {
-        let schema = if !t.options_json.trim().is_empty() { t.options_json } else { "{}" }
-        items.push("{\"name\":${dagblood.json.quote(t.name)},\"description\":${dagblood.json.quote(t.description)},\"inputSchema\":$schema}")
+        if is_builtin_mcp_tool(t.name) {
+            continue
+        }
+        tools.push(make_mcp_tool(t.name, t.description, t.options_json, false, false))
     }
-    "{\"tools\":${dagblood.json.raw_array_json(items)}}"
+    move tools
+}
+
+/// Build an official `mcp.Catalog` containing built-in dagblood tools plus all registered tools.
+pub fn build_mcp_catalog() -> mcp.Catalog needs { sql.Db } fails { sql.Error, mcp.Error } {
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: build_mcp_catalog_tools()? })?
 }
 
 priv fn mcp_run_to_json(r: dagblood.store.RunRow) -> str {
@@ -359,7 +380,7 @@ priv fn drain_host_tool_tasks_for_run(
     run_id: str,
     now_ms: i64,
     max_steps: i64 = 16,
-) -> i64 needs { sql.Db, std.sys.Random, http.Client } fails { sql.Error } {
+) -> i64 needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
     let limit = if max_steps <= 0 { 16 } else { max_steps }
     let processed: i64 = 0
     while processed < limit {
@@ -593,43 +614,37 @@ priv fn exec_builtin_mcp_tool(
     }
 }
 
-priv fn handle_mcp_tools_call(
-    id_raw: str,
-    params: dagblood.json.JsonVal,
+priv enum McpCallReply {
+    Tool { result: mcp.Tool.Result },
+    RpcErr { http_status: u16, error: jsonrpc.RpcError },
+}
+
+priv fn make_tool_result(data_json: str, is_error: bool) -> mcp.Tool.Result {
+    let structured: Option<mcp.JsonValue> = try { .Some(mcp.JsonValue.parse(data_json)?) } catch { _ => .None }
+    let status: mcp.Tool.Status = if is_error { .Error } else { .Ok }
+    mcp.Tool.Result {
+        content: [.Text { text: data_json.clone() }],
+        structured,
+        status,
+    }
+}
+
+priv fn execute_non_builtin_mcp_tool(
+    call: mcp.Tool.Call,
+    args: dagblood.json.JsonVal,
     actor: str,
-    readonly: bool,
     env: str,
     now_ms: i64,
-    data_dir: str = "",
-) -> (u16, str) needs { sql.Db, std.sys.Random, http.Client, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    let tool_name = params.str_or("name", "").trim().clone()
-    if tool_name.is_empty() {
-        return (200, jsonrpc_err(id_raw, -32602, "missing required params.name"))
-    }
-    let args = match params.get("arguments") {
-        .Some(v) => v
-        .None => dagblood.json.JsonVal.Obj([])
-    }
-    if readonly && is_mutating_mcp_tool(tool_name) {
-        emit_mcp_export_event(tool_name, actor, false, 403, "", "", now_ms)?
-        return (403, jsonrpc_err(id_raw, -32003, "console is in read-only mode"))
-    }
-    if is_builtin_mcp_tool(tool_name) {
-        let (data_or_err, is_err, _http_st, rpc_code, _rid, _sid) = exec_builtin_mcp_tool(tool_name, args, actor, env, now_ms, data_dir)?
-        if is_err {
-            return (200, jsonrpc_err(id_raw, rpc_code, data_or_err))
+) -> McpCallReply needs { sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error } {
+    if dagblood.tools.get_tool(call.name)? is .Err(_) {
+        return .RpcErr {
+            http_status: 200u16,
+            error: jsonrpc.RpcError.new(-32602i32, "unknown tool: ${call.name}"),
         }
-        let safe = dagblood.store.redact_text(data_or_err)?
-        return (200, jsonrpc_ok(id_raw, mcp_tool_result(safe, false)))
-    }
-    // Non-builtin: delegate strictly through dagblood.tools.invoke_tool (zero bypass).
-    let version = params.str_or("version", args.str_or("version", ""))
-    if dagblood.tools.get_tool(tool_name)? is .Err(_) {
-        return (200, jsonrpc_err(id_raw, -32601, "unknown MCP tool '$tool_name'"))
     }
     let inv_req = dagblood.tools.InvokeToolRequest {
-        name: tool_name.clone(),
-        version,
+        name: call.name.clone(),
+        version: args.str_or("version", ""),
         args_json: args.to_json(),
         actor: actor.clone(),
         env: env.clone(),
@@ -639,63 +654,277 @@ priv fn handle_mcp_tools_call(
     match dagblood.tools.invoke_tool(inv_req, now_ms)? {
         .Ok(res) => {
             if res.transport != "mcp" {
-                emit_mcp_export_event(tool_name, actor, true, res.status, "", "", now_ms)?
+                emit_mcp_export_event(call.name, actor, true, res.status, "", "", now_ms)?
             }
             dagblood.store.record_audit(actor, "mcp.tools.call", "tool", "${res.tool}@${res.version}", "{\"status\":${res.status},\"transport\":${dagblood.json.quote(res.transport)}}", now_ms)?
             let safe = dagblood.store.redact_text(res.body_json)?
-            (200, jsonrpc_ok(id_raw, mcp_tool_result(safe, res.status >= 400)))
+            .Tool { result: make_tool_result(safe, res.status >= 400u16) }
         }
         .Err(e) => {
-            if e.status == 403 {
-                emit_mcp_export_event(tool_name, actor, false, 403, "", "", now_ms)?
-                return (200, jsonrpc_err(id_raw, -32003, e.message))
+            if e.status == 403u16 {
+                emit_mcp_export_event(call.name, actor, false, 403u16, "", "", now_ms)?
+                return .RpcErr { http_status: 200u16, error: jsonrpc.RpcError.new(-32003i32, e.message) }
             }
-            emit_mcp_export_event(tool_name, actor, true, e.status, "", "", now_ms)?
-            let rpc_code: i64 = if e.status == 404 { -32601 } else { -32602 }
-            (200, jsonrpc_err(id_raw, rpc_code, e.message))
+            emit_mcp_export_event(call.name, actor, true, e.status, "", "", now_ms)?
+            let rpc_code: i32 = if e.status == 404u16 { -32601i32 } else { -32602i32 }
+            .RpcErr { http_status: 200u16, error: jsonrpc.RpcError.new(rpc_code, e.message) }
         }
     }
 }
 
-/// Thin JSON-RPC 2.0 MCP export adapter (`POST /mcp`).
-/// Caller must enforce operator auth (`console.check_auth`) before invoking.
-pub fn handle_jsonrpc_request(
+priv fn execute_mcp_tool_call(
+    call: mcp.Tool.Call,
+    actor: str,
+    readonly: bool,
+    env: str,
+    now_ms: i64,
+    data_dir: str,
+) -> McpCallReply needs { sql.Db, std.sys.Random, http.Client, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let args = try { dagblood.json.parse(call.arguments_raw)? } catch { _ => dagblood.json.JsonVal.Obj([]) }
+    if readonly && is_mutating_mcp_tool(call.name) {
+        emit_mcp_export_event(call.name, actor, false, 403u16, "", "", now_ms)?
+        return .RpcErr { http_status: 403u16, error: jsonrpc.RpcError.new(-32003i32, "console is in read-only mode") }
+    }
+    if is_builtin_mcp_tool(call.name) {
+        let (data_or_err, is_err, _http_st, rpc_code, _rid, _sid) = exec_builtin_mcp_tool(call.name, args, actor, env, now_ms, data_dir)?
+        if is_err {
+            return .RpcErr { http_status: 200u16, error: jsonrpc.RpcError.new(rpc_code.to_i32(), data_or_err) }
+        }
+        let safe = dagblood.store.redact_text(data_or_err)?
+        return .Tool { result: make_tool_result(safe, false) }
+    }
+    execute_non_builtin_mcp_tool(call, args, actor, env, now_ms)?
+}
+
+priv fn prime_legacy_session(mut s: mcp.Session) {
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"dagblood-compat\",\"version\":\"0.7.0\"}}}"
+    let _ = s.feed(std.bytes.of_str(init).view_of())
+    let _ = s.take_outbound()
+    let ready = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let _ = s.feed(std.bytes.of_str(ready).view_of())
+    let _ = s.take_outbound()
+}
+
+priv fn session_error_http_status(raw: [u8]) -> u16 {
+    let txt = dagblood.text.bytes_to_str(raw)
+    if txt.contains("\"code\":-32700") || txt.contains("\"code\":-32600") {
+        400u16
+    } else {
+        200u16
+    }
+}
+
+priv fn outbound_to_http_response(
+    outbound: Vec<mcp.Outbound>,
+    override_status: Option<u16>,
+) -> http.Response {
+    if outbound.is_empty() {
+        return http.Response.empty(202u16)
+    }
+    let body_bytes: Vec<u8> = []
+    body_bytes.push_bytes(outbound[0].bytes.view_of())
+    let status = override_status ?? session_error_http_status(body_bytes.view_of())
+    http.Response.bytes(status, move body_bytes).with_content_type("application/json")
+}
+
+priv fn json_val_to_rpc_id(v: Option<dagblood.json.JsonVal>) -> jsonrpc.Id {
+    match v {
+        .Some(.Int(n)) => jsonrpc.Id.int(n)
+        .Some(.Str(s)) => jsonrpc.Id.str(s.clone())
+        _ => jsonrpc.Id.null()
+    }
+}
+
+priv fn handle_bare_init_or_notif(
+    parsed_opt: Option<dagblood.json.JsonVal>,
+    mut sess: mcp.Session,
+) -> Option<http.Response> {
+    let .Some(parsed) = parsed_opt else { return .None }
+    if !(parsed is .Obj(_)) {
+        return .None
+    }
+    if parsed.get_str("jsonrpc") != .Some("2.0") {
+        return .None
+    }
+    let method = parsed.str_or("method", "")
+    if method == "initialize" {
+        let params_opt = parsed.get("params")
+        let has_pv = match params_opt {
+            .Some(p) => p.get_str("protocolVersion") is .Some(_)
+            .None => false
+        }
+        if !has_pv {
+            let id_raw = match parsed.get("id") {
+                .Some(v) => v.to_json()
+                .None => "null"
+            }
+            let norm = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"compat\",\"version\":\"0\"}}}"
+            let _ = sess.feed(std.bytes.of_str(norm).view_of())
+            return .Some(outbound_to_http_response(sess.take_outbound(), .None))
+        }
+    }
+    if method == "notifications/initialized" {
+        if parsed.get("id") is .None {
+            return .Some(http.Response.empty(202u16))
+        }
+        let rpc_id = json_val_to_rpc_id(parsed.get("id"))
+        let encoded = try { jsonrpc.encode_response(jsonrpc.Response.ok_raw(rpc_id, "{}")?)? } catch { _ => return .None }
+        return .Some(http.Response.text(200u16, move encoded).with_content_type("application/json"))
+    }
+    .None
+}
+
+priv fn handle_session_mcp_body(
     body: str,
     actor: str,
     readonly: bool,
     env: str,
     now_ms: i64,
-    data_dir: str = "",
-) -> (u16, str) needs { sql.Db, std.sys.Random, http.Client, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    let parsed = try { dagblood.json.parse_strict(body)? } catch {
-        dagblood.json.JsonError { message } => return (400, jsonrpc_err("null", -32700, "parse error: $message"))
+    data_dir: str,
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let tools = build_mcp_catalog_tools()?
+    let sess = try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+        mcp.Session.new(build_mcp_session_config(), move catalog)?
+    } catch {
+        e => return http.Response.text(500u16, "{\"error\":\"mcp_session_error\",\"message\":${dagblood.json.quote(e.message)}}").with_content_type("application/json")
     }
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse_strict(body)
+    if handle_bare_init_or_notif(parsed_opt, mut sess) is .Some(resp) {
+        return resp
+    }
+    prime_legacy_session(mut sess)
+    let ev = sess.feed(std.bytes.of_str(body).view_of())
+    let override_status: Option<u16> = .None
+    if ev is .Some(.CallTool { call }) {
+        match execute_mcp_tool_call(call, actor, readonly, env, now_ms, data_dir)? {
+            .Tool { result } => {
+                let _ = sess.reply_tool(call.id, move result)
+            }
+            .RpcErr { http_status, error } => {
+                let _ = sess.reply_error(call.id, move error)
+                if http_status != 200u16 {
+                    override_status = .Some(http_status)
+                }
+            }
+        }
+    }
+    outbound_to_http_response(sess.take_outbound(), override_status)
+}
+
+priv fn handle_modern_or_handshake_http(
+    req: http.Request,
+    actor: str,
+    readonly: bool,
+    env: str,
+    now_ms: i64,
+    data_dir: str,
+    is_loopback: bool,
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let origin: mcp.http.OriginPolicy = if is_loopback { .LoopbackOnly } else { .AllowAny }
+    let srv_cfg = mcp.http.Server.Config {
+        session: build_mcp_session_config(),
+        origin,
+        require_standard_headers: .IfPresent,
+        era: .Dual,
+    }
+    let tools = build_mcp_catalog_tools()?
+    let srv = try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+        mcp.http.Server.new(move srv_cfg, move catalog)?
+    } catch {
+        mcp.Error { message, .. } => return http.Response.text(500u16, "{\"error\":\"mcp_server_error\",\"message\":${dagblood.json.quote(message)}}").with_content_type("application/json")
+        mcp.http.Error { message, .. } => return http.Response.text(500u16, "{\"error\":\"mcp_server_error\",\"message\":${dagblood.json.quote(message)}}").with_content_type("application/json")
+    }
+    let outcome = try { srv.handle_http(req)? } catch {
+        mcp.http.Error { message, .. } => return http.Response.text(400u16, "{\"error\":\"mcp_http_error\",\"message\":${dagblood.json.quote(message)}}").with_content_type("application/json")
+        err => return http.Response.text(500u16, "{\"error\":\"mcp_os_error\",\"message\":${dagblood.json.quote("$err")}}").with_content_type("application/json")
+    }
+    let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+    let override_status: Option<u16> = .None
+    if event is .Some(.CallTool { call }) {
+        if stream_id is .Some(sid) {
+            match execute_mcp_tool_call(call, actor, readonly, env, now_ms, data_dir)? {
+                .Tool { result } => {
+                    let _ = srv.reply_tool(sid, move result)
+                }
+                .RpcErr { http_status, error } => {
+                    let _ = srv.reply_error(sid, move error)
+                    if http_status != 200u16 {
+                        override_status = .Some(http_status)
+                    }
+                }
+            }
+        }
+    }
+    let out = srv.finish_http_response(move response)
+    if override_status is .Some(st) {
+        http.Response { status: st, ..out }
+    } else {
+        out
+    }
+}
+
+priv fn should_use_http_server(
+    proto_hdr: Option<str>,
+    mcp_method_hdr: Option<str>,
+    body: str,
+) -> bool {
+    if proto_hdr is .Some(_) || mcp_method_hdr is .Some(_) {
+        return true
+    }
+    let parsed_opt: Option<dagblood.json.JsonVal> = try dagblood.json.parse_strict(body)
+    let .Some(parsed) = parsed_opt else { return false }
     if !(parsed is .Obj(_)) {
-        return (400, jsonrpc_err("null", -32600, "expected JSON-RPC 2.0 object"))
-    }
-    let id_raw = match parsed.get("id") {
-        .Some(v) => v.to_json()
-        .None => "null".clone()
-    }
-    if parsed.str_or("jsonrpc", "") != "2.0" {
-        return (400, jsonrpc_err(id_raw, -32600, "jsonrpc must be '2.0'"))
+        return false
     }
     let method = parsed.str_or("method", "")
-    let params = match parsed.get("params") {
-        .Some(v) => v
-        .None => dagblood.json.JsonVal.Obj([])
+    if method == "server/discover" {
+        return true
     }
-    match method {
-        "initialize" => {
-            (200, jsonrpc_ok(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"dagblood\",\"version\":\"0.5.0\"}}"))
+    let params_opt = parsed.get("params")
+    if method == "initialize" {
+        return match params_opt {
+            .Some(p) => p.get_str("protocolVersion") is .Some(_)
+            .None => false
         }
-        "notifications/initialized" => (200, jsonrpc_ok(id_raw, "{}"))
-        "tools/list" => {
-            let tools_json = build_mcp_tools_list_json()?
-            (200, jsonrpc_ok(id_raw, tools_json))
-        }
-        "tools/call" => handle_mcp_tools_call(id_raw, params, actor, readonly, env, now_ms, data_dir)?
-        "" => (400, jsonrpc_err(id_raw, -32600, "missing JSON-RPC method"))
-        other => (200, jsonrpc_err(id_raw, -32601, "method not found: $other")),
     }
+    if params_opt is .Some(p) {
+        if p.get("_meta") is .Some(m) {
+            return m.get_str("io.modelcontextprotocol/protocolVersion") is .Some(_)
+        }
+    }
+    false
+}
+
+/// Official `pkg/mcp` + `pkg/mcp/http` export adapter (`POST /mcp`).
+/// Supports dual-era Streamable HTTP (`2026-07-28` and `2025-11-25`) plus stateless legacy callers.
+/// Caller must enforce operator auth (`console.check_auth`) before invoking.
+pub fn handle_http_mcp_request(
+    req: http.Request,
+    actor: str,
+    readonly: bool,
+    env: str,
+    now_ms: i64,
+    data_dir: str = "",
+    is_loopback: bool = true,
+) -> http.Response needs { sql.Db, std.sys.Random, http.Client, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let proto_hdr = req.header("MCP-Protocol-Version")
+    let sess_hdr = req.header("Mcp-Session-Id")
+    let mcp_method_hdr = req.header("Mcp-Method")
+    let body = dagblood.text.bytes_to_str(req.body_bytes())
+    let is_modern_proto = match proto_hdr {
+        .Some(v) => v == "2026-07-28"
+        .None => false
+    }
+    if sess_hdr is .Some(sid) && !is_modern_proto {
+        if !mcp.http.is_valid_session_id(sid) {
+            return http.Response.text(400u16, "{\"error\":\"invalid_session_id\"}").with_content_type("application/json")
+        }
+        return handle_session_mcp_body(body, actor, readonly, env, now_ms, data_dir)?
+    }
+    if should_use_http_server(proto_hdr, mcp_method_hdr, body) {
+        return handle_modern_or_handshake_http(req, actor, readonly, env, now_ms, data_dir, is_loopback)?
+    }
+    handle_session_mcp_body(body, actor, readonly, env, now_ms, data_dir)?
 }

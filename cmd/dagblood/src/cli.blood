@@ -163,6 +163,10 @@ FLAGS:
 ")?
 }
 
+priv fn safe_term(s: str) -> str {
+    std.text.escape_term_hazards(s)
+}
+
 priv fn format_array_summary(cmd: str, arr: Vec<dagblood.json.JsonVal>) -> str {
     if arr.is_empty() {
         return "($cmd: empty)"
@@ -171,30 +175,30 @@ priv fn format_array_summary(cmd: str, arr: Vec<dagblood.json.JsonVal>) -> str {
     for item in arr {
         match cmd {
             "workflow" => {
-                b.push_str("${item.str_or("name", "?")}@${item.str_or("version", "?")}\t${item.str_or("def_hash", "")}\n")
+                b.push_str("${safe_term(item.str_or("name", "?"))}@${safe_term(item.str_or("version", "?"))}\t${safe_term(item.str_or("def_hash", ""))}\n")
             }
             "run" => {
-                b.push_str("${item.str_or("id", "?")}\t${item.str_or("workflow", "?")}\t${item.str_or("status", "?")}\n")
+                b.push_str("${safe_term(item.str_or("id", "?"))}\t${safe_term(item.str_or("workflow", "?"))}\t${safe_term(item.str_or("status", "?"))}\n")
             }
             "authority" => {
                 let st = if item.bool_or("revoked", false) { "revoked" } else { "active" }
-                b.push_str("${item.str_or("id", "?")}\t$st\t${item.str_or("grant", "")}\n")
+                b.push_str("${safe_term(item.str_or("id", "?"))}\t$st\t${safe_term(item.str_or("grant", ""))}\n")
             }
             "secret" => {
-                b.push_str("${item.str_or("name", "?")}\trev=${item.i64_or("latest_revision", 0)}\t${item.str_or("handle", "")}\n")
+                b.push_str("${safe_term(item.str_or("name", "?"))}\trev=${item.i64_or("latest_revision", 0)}\t${safe_term(item.str_or("handle", ""))}\n")
             }
             "workers" => {
-                b.push_str("${item.str_or("worker_id", "?")}\t${item.str_or("protocol_version", "v1")}\t${item.str_or("status", "online")}\n")
+                b.push_str("${safe_term(item.str_or("worker_id", "?"))}\t${safe_term(item.str_or("protocol_version", "v1"))}\t${safe_term(item.str_or("status", "online"))}\n")
             }
             "dlq" => {
-                b.push_str("#${item.i64_or("seq", 0)}\t${item.str_or("run_id", "?")}/${item.str_or("step_id", "?")}\t${item.str_or("error", "")}\n")
+                b.push_str("#${item.i64_or("seq", 0)}\t${safe_term(item.str_or("run_id", "?"))}/${safe_term(item.str_or("step_id", "?"))}\t${safe_term(item.str_or("error", ""))}\n")
             }
             "trigger" => {
                 let en = if item.bool_or("enabled", false) { "enabled" } else { "disabled" }
-                b.push_str("${item.str_or("id", "?")}\t${item.str_or("kind", "?")}\t${item.str_or("workflow_name", "?")}\t$en\n")
+                b.push_str("${safe_term(item.str_or("id", "?"))}\t${safe_term(item.str_or("kind", "?"))}\t${safe_term(item.str_or("workflow_name", "?"))}\t$en\n")
             }
             _ => {
-                b.push_str("${item.to_json()}\n")
+                b.push_str("${safe_term(item.to_json())}\n")
             }
         }
     }
@@ -203,29 +207,32 @@ priv fn format_array_summary(cmd: str, arr: Vec<dagblood.json.JsonVal>) -> str {
 
 /// Format a CLI response body as raw JSON (`want_json == true`) or a compact human-readable summary.
 pub fn format_cli_output(cmd: str, sub: str, status: u16, body: str, want_json: bool) -> str {
-    if want_json || status >= 400 {
+    if want_json {
         return body.clone()
+    }
+    if status >= 400 {
+        return safe_term(body)
     }
     let parsed_res: Result<dagblood.json.JsonVal, dagblood.json.JsonError> = try dagblood.json.parse(body)
     let .Ok(val) = parsed_res else {
-        return body.clone()
+        return safe_term(body)
     }
     if val is .Arr(arr) {
         return format_array_summary(cmd, arr)
     }
     if cmd == "status" && val is .Obj(_) {
-        return "status: ${val.str_or("status", "?")} (engine: ${val.str_or("engine", "sqlite")})"
+        return "status: ${safe_term(val.str_or("status", "?"))} (engine: ${safe_term(val.str_or("engine", "sqlite"))})"
     }
     if cmd == "storage" && sub == "stats" && val is .Obj(_) {
-        return "data_dir: ${val.str_or("data_dir", "")}\nblobs: ${val.i64_or("blob_count", 0)} (${val.i64_or("total_bytes", 0)} bytes)\nretention_keep_events: ${val.i64_or("retention_keep_events", 0)} (pruned_total: ${val.i64_or("retention_pruned_events_total", 0)})"
+        return "data_dir: ${safe_term(val.str_or("data_dir", ""))}\nblobs: ${val.i64_or("blob_count", 0)} (${val.i64_or("total_bytes", 0)} bytes)\nretention_keep_events: ${val.i64_or("retention_keep_events", 0)} (pruned_total: ${val.i64_or("retention_pruned_events_total", 0)})"
     }
     if cmd == "authority" && sub == "simulate" && val is .Obj(_) {
         let verdict = if val.bool_or("allowed", false) { "ALLOW" } else { "DENY" }
         let sug = val.str_or("suggested_grant", "")
-        let base = "decision: $verdict\nblocking_layer: ${val.str_or("blocking_layer", "none")}\nreason: ${val.str_or("reason", "")}\nmatched_card_id: ${val.str_or("matched_card_id", "-")}"
-        return if sug.is_empty() { base } else { "$base\nsuggested_grant: $sug" }
+        let base = "decision: $verdict\nblocking_layer: ${safe_term(val.str_or("blocking_layer", "none"))}\nreason: ${safe_term(val.str_or("reason", ""))}\nmatched_card_id: ${safe_term(val.str_or("matched_card_id", "-"))}"
+        return if sug.is_empty() { base } else { "$base\nsuggested_grant: ${safe_term(sug)}" }
     }
-    body.clone()
+    safe_term(body)
 }
 
 priv fn dispatch_remote_gov(
@@ -583,7 +590,7 @@ pub fn run_tool_invoke(
     pos: Vec<str>,
     env: str,
     now_ms: i64,
-) -> i32 needs { sql.Db, std.sys.Stdio, std.sys.Random, http.Client } fails { std.sys.IoError, sql.Error } {
+) -> i32 needs { sql.Db, std.sys.Stdio, std.sys.Random, http.Client, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     if pos.len() < 3 {
         std.sys.Stdio.eprintln("usage: dagblood tool invoke <name> [--version=<v>] [args-json]")
         return 1
@@ -660,17 +667,17 @@ pub fn run_doctor(
     let lines: Vec<str> = []
 
     match parse_bind_addr(cfg.bind_addr) {
-        .Ok((_, port)) => lines.push("PASS  bind_addr: '${cfg.bind_addr}' (port $port)")
+        .Ok((_, port)) => lines.push("PASS  bind_addr: '${safe_term(cfg.bind_addr)}' (port $port)")
         .Err(e) => {
             failures += 1
-            lines.push("FAIL  bind_addr: $e; fix: pass --addr 127.0.0.1:8080 or set DAGBLOOD_HTTP_ADDR")
+            lines.push("FAIL  bind_addr: ${safe_term(e)}; fix: pass --addr 127.0.0.1:8080 or set DAGBLOOD_HTTP_ADDR")
         }
     }
 
     let auth_mode = dagblood.console.effective_auth_mode(cfg)
     if auth_mode == "disabled" {
         failures += 1
-        lines.push("FAIL  auth: non-loopback bind '${cfg.bind_addr}' has auth disabled; fix: set DAGBLOOD_CONSOLE_PASSWORD or DAGBLOOD_CONSOLE_TRUST_FORWARDED_AUTH=true")
+        lines.push("FAIL  auth: non-loopback bind '${safe_term(cfg.bind_addr)}' has auth disabled; fix: set DAGBLOOD_CONSOLE_PASSWORD or DAGBLOOD_CONSOLE_TRUST_FORWARDED_AUTH=true")
     } else {
         lines.push("PASS  auth: mode='$auth_mode' readonly=${cfg.readonly}")
     }
@@ -678,14 +685,14 @@ pub fn run_doctor(
     if cfg.env.trim().is_empty() {
         lines.push("WARN  DAGBLOOD_ENV: unset (fail-closed for ?env placeholders); fix: export DAGBLOOD_ENV=dev|staging|prod")
     } else {
-        lines.push("PASS  DAGBLOOD_ENV: '${cfg.env.trim()}'")
+        lines.push("PASS  DAGBLOOD_ENV: '${safe_term(cfg.env.trim())}'")
     }
 
     match dagblood.policy.parse_and_validate_env_middleware(cfg.middleware) {
         .Ok(_) => lines.push("PASS  DAGBLOOD_MIDDLEWARE: valid")
         .Err(e) => {
             failures += 1
-            lines.push("FAIL  DAGBLOOD_MIDDLEWARE: $e; fix: pass a valid JSON array of middleware specs")
+            lines.push("FAIL  DAGBLOOD_MIDDLEWARE: ${safe_term(e)}; fix: pass a valid JSON array of middleware specs")
         }
     }
 
@@ -693,22 +700,22 @@ pub fn run_doctor(
         .Ok(_) => lines.push("PASS  DAGBLOOD_MCP_SERVERS: valid")
         .Err(e) => {
             failures += 1
-            lines.push("FAIL  DAGBLOOD_MCP_SERVERS: $e; fix: pass a valid JSON array of MCP server definitions")
+            lines.push("FAIL  DAGBLOOD_MCP_SERVERS: ${safe_term(e)}; fix: pass a valid JSON array of MCP server definitions")
         }
     }
 
     let eff_dir = if !cfg.data_dir.trim().is_empty() { cfg.data_dir.trim().clone() } else { dagblood.snapshots.default_data_dir(cfg.db_path) }
-    lines.push("PASS  data_dir: '$eff_dir'")
+    lines.push("PASS  data_dir: '${safe_term(eff_dir)}'")
 
     let (file_lvl, file_msg) = check_doctor_db_file(cfg.db_path)
     if file_lvl == "FAIL" { failures += 1 }
-    lines.push("$file_lvl  $file_msg")
+    lines.push("$file_lvl  ${safe_term(file_msg)}")
 
     if db_ok {
-        lines.push("PASS  sqlite_schema: healthy ($table_count managed tables) $db_detail")
+        lines.push("PASS  sqlite_schema: healthy ($table_count managed tables) ${safe_term(db_detail)}")
     } else {
         failures += 1
-        lines.push("FAIL  sqlite_schema: $db_detail; fix: verify DB file integrity or permissions")
+        lines.push("FAIL  sqlite_schema: ${safe_term(db_detail)}; fix: verify DB file integrity or permissions")
     }
 
     let out = std.text.Builder.new()

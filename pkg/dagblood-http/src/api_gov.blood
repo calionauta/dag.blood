@@ -618,9 +618,9 @@ pub fn handle_catalog_invoke(
     }
 }
 
-/// `POST /mcp` (operator auth required; readonly enforced inside `handle_jsonrpc_request`).
+/// `POST /mcp` (operator auth required; dual-era `mcp.http.Server` and stateless `mcp.Session`).
 pub fn handle_mcp_post(
-    body: str,
+    req: http.Request,
     auth_hdr: Option<str>,
     fwd_user: Option<str>,
     cfg: dagblood.console.ConsoleConfig,
@@ -631,6 +631,6 @@ pub fn handle_mcp_post(
         .Err(r) => return r
     }
     let data_dir = dagblood.snapshots.effective_data_dir(cfg.data_dir)?
-    let (status, payload) = dagblood.mcp.handle_jsonrpc_request(body, actor, cfg.readonly, cfg.env, now, data_dir)?
-    json_resp(status, payload)
+    let is_loop = dagblood.console.is_loopback_bind(cfg.bind_addr)
+    dagblood.mcp.handle_http_mcp_request(req, actor, cfg.readonly, cfg.env, now, data_dir, is_loop)?
 }

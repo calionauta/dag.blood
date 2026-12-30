@@ -696,3 +696,15 @@ test "cli run_remote exercises core commands against live loopback server" {
     }
 }
 
+test "cli format_cli_output escapes terminal hazards in human summaries and preserves raw json" {
+    let payload = "[{\"seq\":7,\"run_id\":\"r\\u001b[31m\",\"step_id\":\"s1\",\"error\":\"boom\\u001b]0;pwn\\u0007\"}]"
+    let human = dagblood_cli.cli.format_cli_output("dlq", "list", 200u16, payload, false)
+    let raw_esc = std.text.from_utf8_slice([0x1bu8]) ?? ""
+    assert !raw_esc.is_empty()
+    assert !human.contains(raw_esc)
+    assert human.contains("#7")
+    assert human.contains("boom")
+    let raw_json = dagblood_cli.cli.format_cli_output("dlq", "list", 200u16, payload, true)
+    assert raw_json == payload
+}
+

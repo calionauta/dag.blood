@@ -1168,3 +1168,9 @@ pub fn verify_worker_bearer_token(
     }
     matched
 }
+
+/// Export the active SQLite database connection as an in-memory binary snapshot image
+/// suitable for `sql.sqlite.OpenBytes`.
+pub fn export_db_bytes() -> Vec<u8> needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.export_bytes()?
+}

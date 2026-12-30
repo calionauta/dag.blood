@@ -15,7 +15,7 @@ layer FlowBasicCfg: dagblood.console.RuntimeConfig {
         dagblood.console.ConsoleConfig {
             bind_addr: "0.0.0.0:8080",
             db_path: ":memory:",
-            password: "secret",
+            password: std.Redacted.new("secret"),
         }
     }
 }
@@ -371,6 +371,10 @@ test "flow_remote_worker_protocol_v2_and_bearer_auth" {
 }
 
 test "flow_mcp_jsonrpc_and_catalog_e2e" {
+    let stub = mcp_stub_new()
+    defer std.sync.Shared.release_mutex(move stub)
+    mcp_stub_add_server(stub, "/mcp-ext", "add", "{\"sum\":9}")?
+
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("dagblood-fi-mcp")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -381,14 +385,12 @@ test "flow_mcp_jsonrpc_and_catalog_e2e" {
             std.sys.Poll.Live,
             std.sys.TlsRoots.Live,
             http.DnsLookup,
-            http.Client.Stub(http.ClientStubConfig.empty()),
+            McpStubClient(stub),
             sql.sqlite.Memory,
             FlowDirCfg(dir.clone()),
             dagblood.api.DagBloodApp,
         } {
             dagblood.store.migrate()?
-            http.ClientStubCtrl.clear_routes()
-            http.ClientStubCtrl.on_post("/mcp-ext", 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"sum\\\":9}\"}],\"isError\":false}}")
 
             // Register external MCP tool, seeded workflow with pinned host tool, and approval workflow.
             assert http.call(.Post, "/v1/tools", "", "{\"name\":\"ext.add\",\"version\":\"1.0.0\",\"transport_kind\":\"mcp\",\"commands\":{\"url\":\"http://mock.local/mcp-ext\",\"tool_name\":\"add\"}}").status == 201
@@ -403,7 +405,7 @@ test "flow_mcp_jsonrpc_and_catalog_e2e" {
             assert fi_body(http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}")).contains("-32602")
             assert fi_body(http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"runs.get\",\"arguments\":{\"run_id\":\"missing\"}}}")).contains("-32004")
 
-            // Invoke external MCP tool via POST /mcp (mcp.blood:619-651) and verify audit_log entry.
+            // Invoke external MCP tool via POST /mcp and verify audit_log entry.
             let tcall = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ext.add\",\"arguments\":{\"a\":4,\"b\":5}}}")
             assert tcall.status == 200 && fi_body(tcall).contains("sum")
             assert sql"SELECT count(*) FROM audit_log WHERE action = ${"mcp.tools.call"}".scalar<i64>()? == 1
@@ -411,7 +413,7 @@ test "flow_mcp_jsonrpc_and_catalog_e2e" {
             // workflows.start materializes workspace seed file onto disk and drains pinned host tool inline.
             let ws_r = http.call(.Post, "/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"workflows.start\",\"arguments\":{\"workflow\":\"mcp-seed-wf\",\"input\":{\"a\":4,\"b\":5}}}}")
             assert ws_r.status == 200
-            let ws_data = (fi_json(fi_body(ws_r)).get("result") ?? .Null).get("data") ?? .Null
+            let ws_data = (fi_json(fi_body(ws_r)).get("result") ?? .Null).get("structuredContent") ?? .Null
             let seed_run_id = ws_data.str_or("id", "")
             assert ws_data.str_or("status", "") == "completed"
             assert fi_read_disk("${dir}/workspaces/$seed_run_id/note.txt")? == "seeded-by-mcp"
@@ -449,7 +451,7 @@ test "flow_mcp_jsonrpc_and_catalog_e2e" {
             std.sys.Poll.Live,
             std.sys.TlsRoots.Live,
             http.DnsLookup,
-            http.Client.Stub(http.ClientStubConfig.empty()),
+            McpStubClient(stub),
             sql.sqlite.Memory,
             FlowReadOnlyCfg(dir),
             dagblood.api.DagBloodApp,
@@ -462,7 +464,9 @@ test "flow_mcp_jsonrpc_and_catalog_e2e" {
     }
 }
 
-layer MockToolServerApp: http.App {
+layer MockToolServerApp(
+    mcp_srv: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>,
+): http.App needs { std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, "/tool-echo", 1)?
         b.add(.Post, "/mcp-rpc", 2)?
@@ -471,7 +475,25 @@ layer MockToolServerApp: http.App {
     fn handle(mut req: http.Request) -> http.Response {
         match req.route_id {
             1 => http.Response.text(200, "{\"live\":\"http-ok\"}").with_content_type("application/json")
-            2 => http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"live\\\":\\\"mcp-ok\\\"}\"}],\"isError\":false}}").with_content_type("application/json")
+            2 => std.sync.Shared.with_mutex<mcp.http.Server, http.Response>(mcp_srv) { mut srv =>
+                try {
+                    let outcome = srv.handle_http(req)?
+                    let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+                    if event is .Some(.CallTool { .. }) {
+                        if stream_id is .Some(sid) {
+                            let reply = "{\"live\":\"mcp-ok\"}"
+                            let structured: Option<mcp.JsonValue> = try { .Some(mcp.JsonValue.parse(reply)?) } catch { _ => .None }
+                            let _ = srv.reply_tool(sid, mcp.Tool.Result {
+                                content: [.Text { text: reply }],
+                                structured,
+                            })
+                        }
+                    }
+                    srv.finish_http_response(move response)
+                } catch {
+                    _ => http.Response.status(500),
+                }
+            }
             _ => http.Response.empty(404)
         }
     }
@@ -480,15 +502,17 @@ layer MockToolServerApp: http.App {
 priv fn fi_serve_mock_tool_task(
     move port_sink: std.sync.Sink<u16>,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let bind_res: Result<(), str> = try {
         let listener = http.listen_on(http.LOOPBACK, 0u16)?
         defer { std.sys.Net.close(move listener) ?? () }
         let port = std.sys.Net.local_port(listener)?
         let _ = port_sink.try_send(move port)
         std.sync.Sink.close(port_sink)
+        let mcp_srv = std.sync.Shared.new_mutex<mcp.http.Server>(make_test_mcp_server("echo", "loopback echo")?)
+        defer std.sync.Shared.release_mutex(move mcp_srv)
         let serve_res: Result<(), str> = try {
-            provide { MockToolServerApp } {
+            provide { MockToolServerApp(mcp_srv) } {
                 let opts = http.ServeOptions { addr: http.LOOPBACK, tick_ms: .Some(20) }
                 http.serve_on(listener, opts, { _ =>
                     let done = std.sync.Shared.with(stop, { f => f.load(std.sync.Ordering.Acquire) })
@@ -502,7 +526,9 @@ priv fn fi_serve_mock_tool_task(
         }
         serve_res
     } catch {
-        io_err => .Err("mock bind failed: $io_err")
+        std.sys.IoError { kind, path } => .Err("mock bind failed: $kind ($path)"),
+        mcp.Error { message, .. } => .Err("mock mcp error: $message"),
+        mcp.http.Error { message, .. } => .Err("mock mcp http error: $message"),
     }
     std.sync.Sink.close(port_sink)
     std.sync.Sink.release(move port_sink)

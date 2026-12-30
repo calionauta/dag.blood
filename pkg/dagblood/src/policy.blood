@@ -406,9 +406,11 @@ pub fn validate_path_containment(
     if rel_norm.is_empty() {
         return .Ok(root_base)
     }
-    let joined = if root_base == "/" { "/$rel_norm" } else { "$root_base/$rel_norm" }
-    let expected_prefix = if root_base == "/" { "/" } else { "$root_base/" }
-    if !joined.starts_with(expected_prefix) {
+    if root_base == "." {
+        return .Ok(rel_norm)
+    }
+    let joined = std.path.anchor_in(.Posix, root_base, rel_norm)
+    if joined != root_base && !std.path.is_under_in(.Posix, joined, root_base) {
         return .Err(dagblood.errors.EngineError.forbidden("path_policy escape outside root directory"))
     }
     .Ok(joined)

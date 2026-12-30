@@ -218,22 +218,11 @@ pub fn is_valid_blake3_hex(h: str) -> bool {
 }
 
 pub fn trim_trailing_slash(p: str) -> str {
-    let s = p.trim()
-    let bs = std.bytes.of_str(s)
-    let end = bs.len()
-    while end > 1 && bs.byte(end - 1) == '/' {
-        end -= 1
-    }
-    s[0..end].clone()
+    std.path.trim_dir_in(.Posix, p.trim())
 }
 
 pub fn join_path(base: str, rel: str) -> str {
-    let b = trim_trailing_slash(base)
-    if b == "/" {
-        "/$rel"
-    } else {
-        "$b/$rel"
-    }
+    std.path.anchor_in(.Posix, trim_trailing_slash(base), rel)
 }
 
 priv fn expected_rel_path(hash: str) -> str {

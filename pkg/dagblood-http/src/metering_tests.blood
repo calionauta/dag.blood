@@ -150,7 +150,7 @@ priv fn mt_test_warn_once_force_stop_and_fence() needs { http.App, sql.Db, std.s
     assert after_check is .Err(e) && e.status == 429
 }
 
-priv fn mt_test_attribution_tool_model_and_quota_enforce() needs { http.App, sql.Db, std.sys.Random, http.Client } fails { sql.Error, dagblood.json.JsonError } {
+priv fn mt_test_attribution_tool_model_and_quota_enforce() needs { http.App, sql.Db, std.sys.Random, http.Client, std.sys.Clock } fails { sql.Error, dagblood.json.JsonError } {
     // Register a workflow with tight call quota (calls=2) and an agent_loop step.
     let wf = "{\"name\":\"attrwf\",\"quotas\":{\"calls\":2},\"steps\":[{\"id\":\"work\",\"type\":\"agent_loop\",\"task\":\"mt.work\",\"config\":{\"max_iterations\":3}}]}"
     assert http.call(.Post, "/workflows", "", wf).status == 201
