@@ -284,15 +284,20 @@ pub fn fork_via_stategraph(
     plan_against_db(source_run_id, target_revision, .Fork { new_run_id: new_run_id.clone() }, now_ms)?
 }
 
-priv fn load_ancestry(run_id: str, include_checkpoints: bool) -> (Vec<stategraph.RunRecord>, Vec<i64>, Vec<stategraph.CheckpointRecord>) needs { sql.Db } fails { sql.Error } {
+priv fn load_ancestry_from(
+    start_id: str,
+    move initial_seen: Set<str>,
+    include_checkpoints: bool,
+    start_depth: i64 = 0,
+) -> (Vec<stategraph.RunRecord>, Vec<i64>, Vec<stategraph.CheckpointRecord>) needs { sql.Db } fails { sql.Error } {
     let runs: Vec<stategraph.RunRecord> = []
     let counts: Vec<i64> = []
     let all_cks: Vec<stategraph.CheckpointRecord> = []
-    let seen = Set.new<str>()
-    let cur_id = run_id.clone()
-    let depth: i64 = 0
+    let seen = move initial_seen
+    let cur_id = start_id.clone()
+    let depth: i64 = start_depth
     while !cur_id.is_empty() && depth <= stategraph.MAX_LINEAGE_DEPTH {
-        if !seen.insert(cur_id.clone()) { break }
+        if !seen.insert_str_view(cur_id) { break }
         let .Some(r) = load_sg_run(cur_id)? else { break }
         let cnt: i64 = if include_checkpoints {
             let cks = list_sg_checkpoints(r.id)?
@@ -310,19 +315,26 @@ priv fn load_ancestry(run_id: str, include_checkpoints: bool) -> (Vec<stategraph
     (runs, counts, all_cks)
 }
 
-/// Inspect full governance revision lineage via pure `stategraph.build_lineage`.
+/// Inspect full governance revision lineage via pure `stategraph.build_lineage` without reloading `run_id`.
 pub fn inspect_run_lineage(run_id: str) -> Option<stategraph.RunLineage> needs { sql.Db } {
     if run_id.trim().is_empty() { return .None }
     let root_opt: Option<stategraph.RunRecord> = try { load_sg_run(run_id)? } catch { _ => .None }
     let .Some(root) = root_opt else { return .None }
     let cks_opt: Option<Vec<stategraph.CheckpointRecord>> = try { .Some(list_sg_checkpoints(run_id)?) } catch { _ => .None }
     let .Some(cks) = cks_opt else { return .None }
+    let seen = Set.new<str>()
+    let _ = seen.insert_str_view(root.id)
+    let parent_start = if root.parent_run_id != root.id { root.parent_run_id.clone() } else { "" }
     let anc_opt: Option<(Vec<stategraph.RunRecord>, Vec<i64>, Vec<stategraph.CheckpointRecord>)> = try {
-        .Some(load_ancestry(run_id, false)?)
+        .Some(load_ancestry_from(parent_start, move seen, false, 1)?)
     } catch {
         _ => .None
     }
-    let .Some((anc_runs, anc_counts, _)) = anc_opt else { return .None }
+    let .Some((parent_runs, parent_counts, _)) = anc_opt else { return .None }
+    let anc_runs: Vec<stategraph.RunRecord> = [root.clone()]
+    let anc_counts: Vec<i64> = [cks.len().to_i64()]
+    for r in parent_runs { anc_runs.push(r.clone()) }
+    for c in parent_counts { anc_counts.push(c) }
     .Some(stategraph.build_lineage(root, cks, anc_runs, anc_counts))
 }
 
@@ -331,7 +343,7 @@ pub fn trace_run_revision_chain(
     run_id: str,
     from_revision: i64,
 ) -> Result<Vec<stategraph.RevisionNode>, stategraph.GraphError> needs { sql.Db } fails { sql.Error } {
-    let (_, _, all_cks) = load_ancestry(run_id, true)?
+    let (_, _, all_cks) = load_ancestry_from(run_id, move Set.new<str>(), true, 0)?
     try {
         .Ok(stategraph.build_revision_chain(all_cks, run_id, from_revision)?)
     } catch {

@@ -170,10 +170,10 @@ Lock {
     LockedDep {
       name: "stategraph"
       url: "https://github.com/calionauta/stategraph.blood.git"
-      version: "0.2.3"
-      ref: "refs/tags/v0.2.3"
-      commit: "7203335b6dd49d97b13f849acbfdb2663b7ef166"
-      hash: "blake3:9df810acfd3a583757c629ff24806ddf5bba96c4a80677d97cf86a3240cb7b55"
+      version: "0.2.4"
+      ref: "refs/tags/v0.2.4"
+      commit: "924fb3ab51d21d6f9aae3bc47b13bfa799b71899"
+      hash: "blake3:d87b93900741ec87889281ca81f8df924a6156cd15668ccc6704c70a28baaf5b"
       path: "pkg/stategraph"
     }
     LockedDep {

@@ -1,11 +1,11 @@
 Package {
     name: "durable_ai_agent"
-    version: "0.7.5"
+    version: "0.7.6"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "dagblood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "stategraph", source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.3", path: "pkg/stategraph" }, caps: [] }
+        Dep { name: "stategraph", source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.4", path: "pkg/stategraph" }, caps: [] }
         Dep { name: "aiconnect", source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.8.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.6" }, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
