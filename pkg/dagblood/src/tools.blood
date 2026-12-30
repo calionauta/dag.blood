@@ -979,7 +979,7 @@ priv fn exec_mcp_transport(
     let mode = parse_mcp_protocol_mode(cmd_val.str_or("protocol_mode", "auto"))
     let inner_cfg = mcp.client.Client.Config {
         mode,
-        ..mcp.client.Client.Config.new("dagblood", "0.7.3")
+        ..mcp.client.Client.Config.new("dagblood", "0.7.4")
     }
     let client_cfg = mcp.http.Client.Config {
         endpoint: url,

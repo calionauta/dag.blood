@@ -80,10 +80,10 @@ Lock {
     LockedDep {
       name: "live"
       url: "https://github.com/calionauta/live.blood.git"
-      version: "0.1.5"
-      ref: "refs/tags/v0.1.5"
-      commit: "b71c37ecb29a5b5002271df909502a9e409fe37c"
-      hash: "blake3:41b7238d80f1bcba995da13a17f545d9c833debfc67efffd531b2f311d4a8f59"
+      version: "0.1.6"
+      ref: "refs/tags/v0.1.6"
+      commit: "b6ad6482b0eb7bf7055ef6f321e41bcceb92e189"
+      hash: "blake3:3037682bc0d3302b29ef135d7546fdd14fa516e9d139664f7ca077f97f6a0c19"
     }
     LockedDep {
       name: "mcp"

@@ -155,13 +155,16 @@ pub fn publish_live_updates(now_ms: i64, force: bool = false) needs { sql.Db, ht
             let _ = http.SseHub.publish(TOPIC_CONSOLE_DASH, http.SseFrame { event: frame.event, id: frame.id, data: safe_data })
         }
     }
-    if http.SseHub.subscriber_count(TOPIC_CONSOLE_LIVE_DS) > 0u64 {
-        let frame = dagblood.console.build_live_typed_sse_frame(now_ms, .Datastar)?
-        let _ = http.SseHub.publish(TOPIC_CONSOLE_LIVE_DS, frame)
-    }
-    if http.SseHub.subscriber_count(TOPIC_CONSOLE_LIVE_NATIVE) > 0u64 {
-        let frame = dagblood.console.build_live_typed_sse_frame(now_ms, .Native)?
-        let _ = http.SseHub.publish(TOPIC_CONSOLE_LIVE_NATIVE, frame)
+    let want_ds = http.SseHub.subscriber_count(TOPIC_CONSOLE_LIVE_DS) > 0u64
+    let want_nat = http.SseHub.subscriber_count(TOPIC_CONSOLE_LIVE_NATIVE) > 0u64
+    if want_ds || want_nat {
+        let dto = dagblood.console.build_live_telemetry_dto(now_ms)?
+        if want_ds {
+            let _ = http.SseHub.publish(TOPIC_CONSOLE_LIVE_DS, dagblood.console.encode_live_typed_sse_frame(dto, .Datastar))
+        }
+        if want_nat {
+            let _ = http.SseHub.publish(TOPIC_CONSOLE_LIVE_NATIVE, dagblood.console.encode_live_typed_sse_frame(dto, .Native))
+        }
     }
     if http.SseHub.subscriber_count(TOPIC_EVENTS_ALL) > 0u64 && cur_seq > old_seq {
         let fresh = sql"SELECT seq, run_id, step_id, event_type, attempt, iteration, payload_json, trace_parent, created_at_ms FROM events WHERE seq > $old_seq ORDER BY seq ASC LIMIT 100".query_as<dagblood.store.EventRow>()?
