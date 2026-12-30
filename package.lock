@@ -22,19 +22,19 @@ Lock {
     LockedDep {
       name: "datastar"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.12.0"
-      ref: "refs/tags/v0.12.0"
-      commit: "f681093c0e750bfd94edc0263c7662c648d0f843"
-      hash: "blake3:1bef8e35db0b5c1628a0b9d972942c9b4a82d85947765075885ee295cbe3c8af"
+      version: "0.12.1"
+      ref: "refs/tags/v0.12.1"
+      commit: "b2661de8dd83d58c326b12d3b07cb4f6121a5b4f"
+      hash: "blake3:495dec6680d9adb0e2ea2026db064b92d1b6fc48b8ddde864ffa9eaf1dfbfa7e"
       path: "pkg/datastar"
     }
     LockedDep {
       name: "datastar.lint"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.12.0"
-      ref: "refs/tags/v0.12.0"
-      commit: "f681093c0e750bfd94edc0263c7662c648d0f843"
-      hash: "blake3:c8f2038e7a6344fb90fbc4e05a7747d943a973e785024a1dca3ce01f074f41a3"
+      version: "0.12.1"
+      ref: "refs/tags/v0.12.1"
+      commit: "b2661de8dd83d58c326b12d3b07cb4f6121a5b4f"
+      hash: "blake3:ef2df3a03123f2702da221d51d657a55c3959072fbd5d8a133169e0cde07b8e8"
       path: "pkg/lint"
       deps: ["datastar"]
       test_only: true
