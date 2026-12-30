@@ -224,7 +224,7 @@ priv fn collect_live_ds_parts(
 }
 
 /// Build a Datastar SSE buffer containing morphed dashboard HTML fragments and live signals.
-pub fn build_live_ds_writer(
+pub fn build_live_ds_buf(
     prev_seq: i64,
     now_ms: i64,
     toast_msg: str,
@@ -278,7 +278,7 @@ pub fn handle_ds_live(
         .Some(v) => v.i64_or("lastSeq", 0)
         .None => 0
     }
-    let w = build_live_ds_writer(prev_seq, now_ms, "", false, "")?
+    let w = build_live_ds_buf(prev_seq, now_ms, "", false, "")?
     redacted_sse_resp(200, w.finish())?
 }
 
@@ -307,7 +307,9 @@ pub fn handle_ds_action(
                 f.push_escaped(mut buf, tz)
                 f.push(mut buf, "):</b><br>")
                 for ts in times {
-                    f.push(mut buf, "• ${dagblood.cron.format_iso_utc(ts)}<br>")
+                    f.push(mut buf, "• ")
+                    f.push(mut buf, dagblood.cron.format_iso_utc(ts))
+                    f.push(mut buf, "<br>")
                 }
                 f.push(mut buf, "</div>")
                 f.finish(mut buf)
@@ -379,7 +381,7 @@ pub fn handle_ds_action(
         toast_err = true
     }
 
-    let w = build_live_ds_writer(prev_seq, now_ms, toast_msg, toast_err, extra)?
+    let w = build_live_ds_buf(prev_seq, now_ms, toast_msg, toast_err, extra)?
     redacted_sse_resp(200, w.finish())?
 }
 

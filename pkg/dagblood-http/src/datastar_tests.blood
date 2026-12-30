@@ -38,10 +38,23 @@ test "datastar v0.11 integration with http request header and embedded bundle" {
 
     let buf = std.text.Builder.new()
     datastar.patch_elements(mut buf, "<div id=\"a\"><span>hi</span></div>")
-    datastar.patch_signals(mut buf, "{\"count\":42}", datastar.PatchSignalsOptions { only_if_missing: true })
+    datastar.patch_signals(mut buf, "{\"count\":42}", only_if_missing: true)
     let out = buf.finish()
     assert out.contains("event: datastar-patch-elements\ndata: elements <div id=\"a\"><span>hi</span></div>\n\n")
     assert out.contains("event: datastar-patch-signals\ndata: onlyIfMissing true\ndata: signals {\"count\":42}\n\n")
+
+    let fbuf = std.text.Builder.new()
+    let f = datastar.begin_patch_elements(mut fbuf, selector: "#rows", mode: .Inner)
+    f.push(mut fbuf, "<li>")
+    f.push_escaped(mut fbuf, "a&b")
+    f.push(mut fbuf, ":")
+    f.push_u64(mut fbuf, 7u64)
+    f.push(mut fbuf, "</li>")
+    f.finish(mut fbuf)
+    assert fbuf.finish() == "event: datastar-patch-elements\ndata: selector #rows\ndata: mode inner\ndata: elements <li>a&amp;b:7</li>\n\n"
+
+    let ev = datastar.patch_elements_event("<div id=\"a\">ok</div>")
+    assert ev.to_str() == datastar.patch_elements_str("<div id=\"a\">ok</div>")
 }
 
 
