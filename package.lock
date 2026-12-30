@@ -3,10 +3,10 @@ Lock {
     LockedDep {
       name: "aiconnect"
       url: "https://github.com/calionauta/aiconnect.blood.git"
-      version: "0.7.5"
-      ref: "refs/tags/v0.7.5"
-      commit: "5a7340d9993727a376eecadc997b3b0106f38b5f"
-      hash: "blake3:ee687b198fcc64d5d5e6e32e67e381a2c915f87cc80187125056d94d212bec4e"
+      version: "0.8.0"
+      ref: "refs/tags/v0.8.0"
+      commit: "118f8af674888f2f498386c280a8c1397dcd9eb8"
+      hash: "blake3:3f15f6e1e412c7612f463d5e9d7a7e17d1d9b2a24bc62b284f449b980829b4f3"
       deps: ["http"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     }
@@ -22,19 +22,19 @@ Lock {
     LockedDep {
       name: "datastar"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.11.1"
-      ref: "refs/tags/v0.11.1"
-      commit: "16f478837800308726985beee1498f83ebfa9646"
-      hash: "blake3:a628c9754bbebe0b6a71bd689ee276dd5dd9daf53f5c186a1526f8be59c7711b"
+      version: "0.11.2"
+      ref: "refs/tags/v0.11.2"
+      commit: "d3d390393783286b9c43d089f610213d264bc686"
+      hash: "blake3:2fa5535fcce1394bc8f1c842f656a6bc3ab35f3925736439ef644e85a72d4cb9"
       path: "pkg/datastar"
     }
     LockedDep {
       name: "datastar.lint"
       url: "https://github.com/calionauta/datastar.blood.git"
-      version: "0.11.1"
-      ref: "refs/tags/v0.11.1"
-      commit: "16f478837800308726985beee1498f83ebfa9646"
-      hash: "blake3:449115514f504cb91c83695a2d5a57b9d2ebbd994c5b2ff674b0470930e1a7fa"
+      version: "0.11.2"
+      ref: "refs/tags/v0.11.2"
+      commit: "d3d390393783286b9c43d089f610213d264bc686"
+      hash: "blake3:b116649ba67b933684b9abd110325b15c57ff4b03289b13dc89e25da832badd4"
       path: "pkg/lint"
       deps: ["datastar"]
       test_only: true
@@ -80,10 +80,10 @@ Lock {
     LockedDep {
       name: "live"
       url: "https://github.com/calionauta/live.blood.git"
-      version: "0.1.3"
-      ref: "refs/tags/v0.1.3"
-      commit: "f54596090ed5792a6b1c8f26ee0624910126cc84"
-      hash: "blake3:b0b19e4ce571c2d8f2027a4a7351f4c0c357e49205411fb461640812a8e37d99"
+      version: "0.1.4"
+      ref: "refs/tags/v0.1.4"
+      commit: "04879e503bdc484221d771db13f4863d92484a53"
+      hash: "blake3:cdcc05de8c6cd7b79762a3e10f1958df34135f7309531af2c43906673c3ecb1f"
     }
     LockedDep {
       name: "mcp"
@@ -170,10 +170,10 @@ Lock {
     LockedDep {
       name: "stategraph"
       url: "https://github.com/calionauta/stategraph.blood.git"
-      version: "0.2.1"
-      ref: "refs/tags/v0.2.1"
-      commit: "5f520c2a9869a078523bc0060dcaa1155e564086"
-      hash: "blake3:4c80718b8bea86774c3af7cc40a42a4b5c3aba8c582c658686bd944392f3b085"
+      version: "0.2.2"
+      ref: "refs/tags/v0.2.2"
+      commit: "78dab4cd0cb5c9c9f0d0ba7c5acd150f9e0c088d"
+      hash: "blake3:b0fe511f72df0a5c24b4b975dbfa797509c90a8f25142d9dab53f59193dac270"
       path: "pkg/stategraph"
     }
     LockedDep {
@@ -211,10 +211,10 @@ Lock {
     LockedDep {
       name: "web"
       url: "https://github.com/calionauta/web.blood.git"
-      version: "0.3.1"
-      ref: "refs/tags/v0.3.1"
-      commit: "bba7704fb76b19abcfe2057a6148bb9cf0209bb2"
-      hash: "blake3:3520b670098661b6e68a8375260970879f0f1fce90e20de5f99f7723c173a3aa"
+      version: "0.3.2"
+      ref: "refs/tags/v0.3.2"
+      commit: "f54edf6ccbcec6714ea890f4532802baaaec4d46"
+      hash: "blake3:fbc1402539eda0c765f1b86ba908726d4bf98ba0fb6e79bc75649ffb56b44439"
     }
   ]
 }

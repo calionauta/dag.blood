@@ -6,7 +6,7 @@ priv fn stub_model() -> aiconnect.Model {
         provider_id: "openai",
         pricing_provider: "openai",
         model: "gpt-4o-mini",
-        api_key: "stub-offline-key",
+        api_key: std.Redacted.new("stub-offline-key"),
         max_retries: 0,
     }
 }
