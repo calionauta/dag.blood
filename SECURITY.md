@@ -14,4 +14,4 @@ Include reproduction steps, affected version, and impact if known. Do not open p
 
 ## Pre-Alpha Blood Notice
 
-This project targets pre-alpha Blood (`0.0.28`). Per upstream Blood guidance, the compiler, ownership checker, cryptography, and TLS are unaudited and should not be assumed production-hardened.
+This project targets pre-alpha Blood (`0.0.30`). Per upstream Blood guidance, the compiler, ownership checker, cryptography, and TLS are unaudited and should not be assumed production-hardened.

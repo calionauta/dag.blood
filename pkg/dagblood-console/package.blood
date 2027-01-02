@@ -1,15 +1,15 @@
 Package {
     name: "dagblood.console"
-    version: "0.7.6"
+    version: "0.7.7"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "dagblood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "html", source: .Blood, caps: [] }
-        Dep { name: "datastar", source: .Git { url: "https://github.com/calionauta/datastar.blood.git", tag: "v0.12.1", path: "pkg/datastar" }, caps: [] }
-        Dep { name: "web", source: .Git { url: "https://github.com/calionauta/web.blood.git", tag: "v0.3.2" }, caps: [] }
-        Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.6" }, caps: [] }
-        Dep { name: "stategraph", source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.4", path: "pkg/stategraph" }, caps: [] }
+        Dep { name: "datastar", source: .Git { url: "https://github.com/calionauta/datastar.blood.git", tag: "v0.13.2", path: "pkg/datastar" }, caps: [] }
+        Dep { name: "web", source: .Git { url: "https://github.com/calionauta/web.blood.git", tag: "v0.3.3" }, caps: [] }
+        Dep { name: "live", source: .Git { url: "https://github.com/calionauta/live.blood.git", tag: "v0.1.7" }, caps: [] }
+        Dep { name: "stategraph", source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.5", path: "pkg/stategraph" }, caps: [] }
     ]
 }

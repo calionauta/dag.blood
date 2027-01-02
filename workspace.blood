@@ -1,6 +1,6 @@
 Workspace {
     members: ["pkg/dagblood", "pkg/dagblood-console", "pkg/dagblood-http", "cmd/dagblood", "bench", "examples/durable-ai-agent"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     grants: [
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
         Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
